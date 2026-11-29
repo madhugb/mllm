@@ -1,0 +1,6 @@
+/target
+/models
+*.safetensors
+*.gguf
+*.metallib
+.DS_Store
