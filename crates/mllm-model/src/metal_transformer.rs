@@ -114,6 +114,7 @@ struct MetalScratchPad {
     argmax_vals: MetalBuffer,
     argmax_idxs: MetalBuffer,
     argmax_out: MetalBuffer,
+    dequant_scratch: Option<MetalBuffer>,
 }
 
 impl MetalScratchPad {
@@ -145,7 +146,23 @@ impl MetalScratchPad {
             argmax_vals: ctx.alloc_f32(logits_cap * 256)?,
             argmax_idxs: ctx.alloc_u32(logits_cap * 256)?,
             argmax_out: ctx.alloc_u32(logits_cap)?,
+            dequant_scratch: None,
         })
+    }
+
+    fn ensure_dequant_scratch(&mut self, ctx: &MetalContext, cfg: &ModelConfig) -> Result<()> {
+        if self.dequant_scratch.is_some() {
+            return Ok(());
+        }
+        let h = cfg.hidden_size;
+        let q_dim = cfg.num_attention_heads * cfg.head_dim();
+        let ff = cfg.intermediate_size;
+        let max_elems = (ff * h).max(q_dim * h);
+        // Cap scratchpad at 6M FP16 elems (12 MB) so every dequantized strip stays
+        // 100% resident in Apple Silicon L2 cache with zero DRAM round-trips!
+        let target_elems = max_elems.min(6 * 1024 * 1024);
+        self.dequant_scratch = Some(ctx.alloc_f16(target_elems)?);
+        Ok(())
     }
 
     fn ensure_logits_capacity(&mut self, ctx: &MetalContext, cfg: &ModelConfig, rows: usize) -> Result<()> {
@@ -389,6 +406,14 @@ impl MetalTransformerModel {
         self.scratch.ensure_capacity(&self.ctx, &self.config, seq_len)?;
         self.scratch
             .ensure_logits_capacity(&self.ctx, &self.config, logits_rows)?;
+        if seq_len >= 128 {
+            self.scratch.ensure_dequant_scratch(&self.ctx, &self.config)?;
+        }
+        let dq_scratch = if seq_len >= 128 {
+            self.scratch.dequant_scratch.as_ref()
+        } else {
+            None
+        };
         if gpu_in_slot.is_none() {
             self.scratch.token_ids.as_u32_slice_mut()[..seq_len].copy_from_slice(tokens);
         }
@@ -462,26 +487,29 @@ impl MetalTransformerModel {
                     &self.scratch.v,
                 ))
             {
-                batch.encode_linear(
+                batch.encode_linear_with_scratch(
                     &self.scratch.normed,
                     seq_len,
                     &layer.q_proj,
                     layer.q_bias.as_ref(),
                     &self.scratch.q,
+                    dq_scratch,
                 );
-                batch.encode_linear(
+                batch.encode_linear_with_scratch(
                     &self.scratch.normed,
                     seq_len,
                     &layer.k_proj,
                     layer.k_bias.as_ref(),
                     &self.scratch.k,
+                    dq_scratch,
                 );
-                batch.encode_linear(
+                batch.encode_linear_with_scratch(
                     &self.scratch.normed,
                     seq_len,
                     &layer.v_proj,
                     layer.v_bias.as_ref(),
                     &self.scratch.v,
+                    dq_scratch,
                 );
             }
             batch.barrier();
@@ -566,12 +594,13 @@ impl MetalTransformerModel {
             batch.barrier();
 
             // Attention output projection
-            batch.encode_linear(
+            batch.encode_linear_with_scratch(
                 &self.scratch.attn_out,
                 seq_len,
                 &layer.o_proj,
                 layer.o_bias.as_ref(),
                 &self.scratch.proj_out,
+                dq_scratch,
             );
             batch.barrier();
 
@@ -598,19 +627,21 @@ impl MetalTransformerModel {
             {
                 batch.barrier();
             } else {
-                batch.encode_linear(
+                batch.encode_linear_with_scratch(
                     &self.scratch.normed,
                     seq_len,
                     &layer.gate_proj,
                     None,
                     &self.scratch.gate,
+                    dq_scratch,
                 );
-                batch.encode_linear(
+                batch.encode_linear_with_scratch(
                     &self.scratch.normed,
                     seq_len,
                     &layer.up_proj,
                     None,
                     &self.scratch.up,
+                    dq_scratch,
                 );
                 batch.barrier();
 
@@ -623,12 +654,13 @@ impl MetalTransformerModel {
             }
 
             // Down projection (residual add fused into next layer's RMSNorm or final norm)
-            batch.encode_linear(
+            batch.encode_linear_with_scratch(
                 &self.scratch.gate,
                 seq_len,
                 &layer.down_proj,
                 None,
                 &self.scratch.proj_out,
+                dq_scratch,
             );
             batch.barrier();
         }

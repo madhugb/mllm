@@ -275,6 +275,14 @@ pub struct MetalContext {
     p_qmm_mlx_q4_bf16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_qmm_mlx_q4_f32out: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_qmm_mlx_q4_bf16_f32out: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    #[cfg(mllm_metal4)]
+    p_dequant_q4_to_f16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    #[cfg(mllm_metal4)]
+    p_dequant_q4_to_f16_bf16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    #[cfg(mllm_metal4)]
+    p_gemm_f16_m4: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    #[cfg(mllm_metal4)]
+    p_gemm_f16_m4_f32out: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_linear_dense: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_linear_dense_f32out: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_sdpa_causal: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -365,6 +373,14 @@ impl MetalContext {
             p_qmm_mlx_q4_bf16: make_pipeline("qmm_mlx_q4_bf16")?,
             p_qmm_mlx_q4_f32out: make_pipeline("qmm_mlx_q4_f32out")?,
             p_qmm_mlx_q4_bf16_f32out: make_pipeline("qmm_mlx_q4_bf16_f32out")?,
+            #[cfg(mllm_metal4)]
+            p_dequant_q4_to_f16: make_pipeline("dequant_q4_to_f16")?,
+            #[cfg(mllm_metal4)]
+            p_dequant_q4_to_f16_bf16: make_pipeline("dequant_q4_to_f16_bf16")?,
+            #[cfg(mllm_metal4)]
+            p_gemm_f16_m4: make_pipeline("gemm_f16_m4")?,
+            #[cfg(mllm_metal4)]
+            p_gemm_f16_m4_f32out: make_pipeline("gemm_f16_m4_f32out")?,
             p_linear_dense: make_pipeline("linear_dense")?,
             p_linear_dense_f32out: make_pipeline("linear_dense_f32out")?,
             p_sdpa_causal: make_pipeline("sdpa_causal")?,
@@ -1015,7 +1031,22 @@ impl<'a> MetalBatch<'a> {
         bias: Option<&MetalBuffer>,
         out: &MetalBuffer,
     ) {
-        self.encode_linear_impl(x, seq_len, weight, bias, out, false);
+        self.encode_linear_impl(x, seq_len, weight, bias, out, false, None);
+    }
+
+    /// Linear projection with an optional FP16 dequantization scratch buffer for long prefill.
+    /// On Metal 4 (M5) with `seq_len >= 128`, dequantizes 4-bit weights once into `dequant_scratch`
+    /// and executes Apple's single-shot `K=dynamic_extent` Neural Accelerator GEMM.
+    pub fn encode_linear_with_scratch(
+        &self,
+        x: &MetalBuffer,
+        seq_len: usize,
+        weight: &MetalWeightMatrix,
+        bias: Option<&MetalBuffer>,
+        out: &MetalBuffer,
+        dequant_scratch: Option<&MetalBuffer>,
+    ) {
+        self.encode_linear_impl(x, seq_len, weight, bias, out, false, dequant_scratch);
     }
 
     pub fn encode_linear_f32out(
@@ -1026,9 +1057,10 @@ impl<'a> MetalBatch<'a> {
         bias: Option<&MetalBuffer>,
         out: &MetalBuffer,
     ) {
-        self.encode_linear_impl(x, seq_len, weight, bias, out, true);
+        self.encode_linear_impl(x, seq_len, weight, bias, out, true, None);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_linear_impl(
         &self,
         x: &MetalBuffer,
@@ -1037,6 +1069,7 @@ impl<'a> MetalBatch<'a> {
         bias: Option<&MetalBuffer>,
         out: &MetalBuffer,
         out_f32: bool,
+        dequant_scratch: Option<&MetalBuffer>,
     ) {
         let bias_buf = bias.unwrap_or(&self.ctx.dummy_buf);
         let has_linear_bias = u32::from(bias.is_some());
@@ -1065,6 +1098,94 @@ impl<'a> MetalBatch<'a> {
                     has_linear_bias,
                 };
 
+                #[cfg(mllm_metal4)]
+                if *bits == 4 && seq_len >= 128 {
+                    if let Some(w_f16) = dequant_scratch {
+                        let max_rows_in_scratch = w_f16.len / (in_features * 2);
+                        // Align chunk height to 64 rows so every interior tile is full BN=64
+                        let chunk_rows = if max_rows_in_scratch >= *out_features {
+                            *out_features
+                        } else {
+                            (max_rows_in_scratch / 64) * 64
+                        };
+                        if chunk_rows >= 64 {
+                            #[repr(C)]
+                            #[derive(Clone, Copy)]
+                            struct DequantChunkParams {
+                                n_offset: u32,
+                                n_len: u32,
+                            }
+
+                            let dq_pipe = if *scale_is_bf16 != 0 {
+                                &self.ctx.p_dequant_q4_to_f16_bf16
+                            } else {
+                                &self.ctx.p_dequant_q4_to_f16
+                            };
+                            let gemm_pipe = if out_f32 {
+                                &self.ctx.p_gemm_f16_m4_f32out
+                            } else {
+                                &self.ctx.p_gemm_f16_m4
+                            };
+                            let quads_per_row = in_features / 32;
+
+                            let mut n_offset = 0usize;
+                            while n_offset < *out_features {
+                                let n_len = (*out_features - n_offset).min(chunk_rows);
+                                let cparams = DequantChunkParams {
+                                    n_offset: n_offset as u32,
+                                    n_len: n_len as u32,
+                                };
+
+                                // Stage 1: Coalesced 4-bit -> L2-resident FP16 strip (32 weights/thread)
+                                self.encoder.setComputePipelineState(dq_pipe);
+                                self.set_buf(weight, 0);
+                                self.set_buf(scales, 1);
+                                self.set_buf(biases, 2);
+                                self.set_buf(w_f16, 3);
+                                self.set_bytes(&params, 4);
+                                self.set_bytes(&cparams, 5);
+                                self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                                    MTLSize {
+                                        width: quads_per_row.div_ceil(32),
+                                        height: n_len.div_ceil(8),
+                                        depth: 1,
+                                    },
+                                    MTLSize {
+                                        width: 32,
+                                        height: 8,
+                                        depth: 1,
+                                    },
+                                );
+                                self.barrier();
+
+                                // Stage 2: Single-shot K=dynamic_extent M5 Neural Accelerator GEMM (64x64, 4sg)
+                                self.encoder.setComputePipelineState(gemm_pipe);
+                                self.set_buf(x, 0);
+                                self.set_buf(w_f16, 1);
+                                self.set_buf(bias_buf, 2);
+                                self.set_buf(out, 3);
+                                self.set_bytes(&params, 4);
+                                self.set_bytes(&cparams, 5);
+                                self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                                    MTLSize {
+                                        width: n_len.div_ceil(64),
+                                        height: seq_len.div_ceil(64),
+                                        depth: 1,
+                                    },
+                                    MTLSize {
+                                        width: 128,
+                                        height: 1,
+                                        depth: 1,
+                                    },
+                                );
+                                self.barrier();
+                                n_offset += n_len;
+                            }
+                            return;
+                        }
+                    }
+                }
+
                 if *bits == 4 && seq_len > 8 {
                     let pipe = match (*scale_is_bf16 != 0, out_f32) {
                         (false, false) => &self.ctx.p_qmm_mlx_q4,
@@ -1081,15 +1202,19 @@ impl<'a> MetalBatch<'a> {
                     self.set_buf(out, 5);
                     self.set_bytes(&params, 6);
 
-                    let tile: usize = if cfg!(mllm_metal4) { 64 } else { 32 };
+                    let (tile_m, tile_n, threads) = if cfg!(mllm_metal4) {
+                        (128usize, 64usize, 256usize)
+                    } else {
+                        (32usize, 32usize, 128usize)
+                    };
                     self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
                         MTLSize {
-                            width: out_features.div_ceil(tile),
-                            height: seq_len.div_ceil(tile),
+                            width: out_features.div_ceil(tile_n),
+                            height: seq_len.div_ceil(tile_m),
                             depth: 1,
                         },
                         MTLSize {
-                            width: 128,
+                            width: threads,
                             height: 1,
                             depth: 1,
                         },
@@ -1773,8 +1898,9 @@ mod tests {
         let bias: Vec<f32> = (0..out_features).map(|i| (i as f32) * 0.01 - 0.3).collect();
         let m_bias = ctx.from_f32_slice(&bias).unwrap();
 
-        // Test decode (seq_len=1 -> qmv_mlx_q4), speculative verify (seq_len=6 -> qmv_mlx_q4_batched), and prefill (seq_len=19 -> Metal 4 BK=64 qmm_mlx_q4)
-        for seq_len in [1usize, 6usize, 19usize] {
+        // Test decode (seq_len=1 -> qmv_mlx_q4), speculative verify (seq_len=6 -> qmv_mlx_q4_batched),
+        // edge prefill (seq_len=19), and multi-tile prefill (seq_len=133 -> full 128-row + edge tile)
+        for seq_len in [1usize, 6usize, 19usize, 133usize] {
             let x: Vec<f32> = (0..seq_len * in_features)
                 .map(|i| ((i as f32) * 0.073).sin() * 0.5)
                 .collect();
@@ -1797,6 +1923,43 @@ mod tests {
                 max_err < 2e-2,
                 "seq_len={seq_len} q4 linear parity failed: max_err={max_err}"
             );
+
+            if seq_len >= 128 {
+                // Test chunked two-stage dequant+gemm_f16_m4 BOTH with bias (cT path)
+                // and without bias (direct op.run(tA, tB, tC) fast path), with multi-chunk N!
+                let dq_buf = ctx.alloc_f16(64 * in_features).unwrap();
+                let m_y2 = ctx.alloc_f16(seq_len * out_features).unwrap();
+                let batch2 = ctx.begin_batch().unwrap();
+                batch2.encode_linear_with_scratch(&m_x, seq_len, &m_wm, Some(&m_bias), &m_y2, Some(&dq_buf));
+                batch2.commit_and_wait();
+                let y_gpu2 = m_y2.to_f32_vec_from_f16();
+                let max_err2 = y_cpu
+                    .iter()
+                    .zip(y_gpu2.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_err2 < 2e-2,
+                    "seq_len={seq_len} two-stage (with bias) parity failed: max_err={max_err2}"
+                );
+
+                let mut y_cpu_nb = vec![0.0f32; seq_len * out_features];
+                cpu_ops::linear(&x, seq_len, &wm, None, &mut y_cpu_nb).unwrap();
+                let m_y3 = ctx.alloc_f16(seq_len * out_features).unwrap();
+                let batch3 = ctx.begin_batch().unwrap();
+                batch3.encode_linear_with_scratch(&m_x, seq_len, &m_wm, None, &m_y3, Some(&dq_buf));
+                batch3.commit_and_wait();
+                let y_gpu3 = m_y3.to_f32_vec_from_f16();
+                let max_err3 = y_cpu_nb
+                    .iter()
+                    .zip(y_gpu3.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_err3 < 2.5e-2,
+                    "seq_len={seq_len} two-stage (no-bias direct tC) parity failed: max_err={max_err3}"
+                );
+            }
         }
 
         // Test GQA-Grouped Split-KV FlashDecoding parity vs CPU at long context (140 tokens, head_dim=128)

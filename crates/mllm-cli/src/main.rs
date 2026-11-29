@@ -419,9 +419,9 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                             .map(|i| ((i * 13 + 7) % model.config.vocab_size.max(1)) as u32)
                             .collect();
 
-                        // Warmup pass
+                        // Warmup pass (full prompt_len so scratchpads & Metal 4 prefill pipelines are warm)
                         let _ = model.generate(
-                            &prompt_tokens[..prompt_len.min(16)],
+                            &prompt_tokens,
                             4,
                             0.0,
                             1.0,

@@ -912,12 +912,69 @@ kernel void qmv_mlx_q8_f32out(
 }
 
 // ============================================================================
-// 5. Metal 4 M5 GPU Neural Accelerator Quantized GEMM (qmm_mlx_q4)
-//    BM=64, BN=64, BK=64 (1 FULL quantization group per K step = 2x fewer barriers,
-//    1 scale+bias load per 64 weights, native half4 input loads, M5 Neural Accel!)
+// 5. Metal 4 M5 GPU Neural Accelerator Software-Pipelined Quantized GEMM (qmm_mlx_q4)
+//    BM=128, BN=64, BK=64, 8 simdgroups (256 threads):
+//    - Direct device tensor<half> tA (ZERO As threadgroup copy, L1/L2 cached!)
+//    - Double-buffered Bs[2][64*64] (16 KB total, ONLY 1 barrier per K=64!)
+//    - 2x weight reuse (BM=128) & 1 uint2 (16 weights) dequantized per thread!
+//    - Overlaps M5 Neural Accelerator op.run with next-tile dequantization!
 // ============================================================================
 
 #if __METAL_VERSION__ >= 400
+
+template <typename SBType>
+inline half sb_to_half(SBType v) {
+    return half(v);
+}
+
+template <>
+inline half sb_to_half<bfloat>(bfloat v) {
+    return half(float(v));
+}
+
+template <typename SBType>
+inline void dequant_q4_tile_64x64(
+    const device uint2* w_pairs,
+    const device SBType* scales,
+    const device SBType* biases,
+    threadgroup half* Bs_dst,
+    uint n_base,
+    uint k_base,
+    uint out_features,
+    uint pairs_per_row,
+    uint groups_per_row,
+    uint group_shift,
+    uint tid
+) {
+    // 256 threads -> EXACTLY 1 uint2 (16 weights) per thread for 64 rows x 4 uint2s (BK=64)!
+    uint ln = tid >> 2u;      // 0..63
+    uint lp = tid & 3u;       // 0..3
+    uint gn = n_base + ln;
+    uint gp = (k_base >> 4u) + lp;
+    uint lk_base = lp << 4u;
+    threadgroup half4* dst4 = (threadgroup half4*)(Bs_dst + ln * 64u + lk_base);
+
+    if (gn < out_features && gp < pairs_per_row) {
+        uint2 wp = w_pairs[gn * pairs_per_row + gp];
+        uint g = (k_base + lk_base) >> group_shift;
+        half s = sb_to_half(scales[gn * groups_per_row + g]);
+        half b = sb_to_half(biases[gn * groups_per_row + g]);
+
+        ushort w0 = ushort(wp.x);
+        ushort w1 = ushort(wp.x >> 16u);
+        ushort w2 = ushort(wp.y);
+        ushort w3 = ushort(wp.y >> 16u);
+        dst4[0] = fma(half4(w0 & 0xFu, (w0 >> 4u) & 0xFu, (w0 >> 8u) & 0xFu, w0 >> 12u), s, b);
+        dst4[1] = fma(half4(w1 & 0xFu, (w1 >> 4u) & 0xFu, (w1 >> 8u) & 0xFu, w1 >> 12u), s, b);
+        dst4[2] = fma(half4(w2 & 0xFu, (w2 >> 4u) & 0xFu, (w2 >> 8u) & 0xFu, w2 >> 12u), s, b);
+        dst4[3] = fma(half4(w3 & 0xFu, (w3 >> 4u) & 0xFu, (w3 >> 8u) & 0xFu, w3 >> 12u), s, b);
+    } else {
+        dst4[0] = half4(0.0h);
+        dst4[1] = half4(0.0h);
+        dst4[2] = half4(0.0h);
+        dst4[3] = half4(0.0h);
+    }
+}
 
 template <typename SBType, typename OutType>
 inline void qmm_mlx_q4_m4_impl(
@@ -928,81 +985,73 @@ inline void qmm_mlx_q4_m4_impl(
     const device float* lin_bias,
     device OutType* out,
     constant LinearQuantParams& p,
-    threadgroup half* As,
     threadgroup half* Bs,
     uint2 tgid,
     uint tid
 ) {
-    constexpr int BM = 64;
+    constexpr int BM = 128;
     constexpr int BN = 64;
     constexpr int BK = 64;
 
     uint m_base = tgid.y * uint(BM);
     uint n_base = tgid.x * uint(BN);
-    uint pairs_per_row = p.in_features / 16u;
-    uint groups_per_row = p.in_features / p.group_size;
+    if (m_base >= p.seq_len || n_base >= p.out_features) return;
+
+    uint pairs_per_row = p.in_features >> 4u;
+    uint group_shift = ctz(p.group_size);
+    uint groups_per_row = p.in_features >> group_shift;
     const device uint2* w_pairs = (const device uint2*)weight;
+    device half* xd = const_cast<device half*>(x);
 
     constexpr auto desc = matmul2d_descriptor(
         BM, BN, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<desc, execution_simdgroups<4>> op;
+    matmul2d<desc, execution_simdgroups<8>> op;
 
-    auto tA = tensor<threadgroup half, extents<int, BK, BM>, tensor_inline>(As, extents<int, BK, BM>());
-    auto tB = tensor<threadgroup half, extents<int, BK, BN>, tensor_inline>(Bs, extents<int, BK, BN>());
-    auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    using StaticTA = tensor<device half, extents<int, BK, BM>, tensor_inline>;
+    using StaticTB = tensor<threadgroup half, extents<int, BK, BN>, tensor_inline>;
+    auto cT = op.template get_destination_cooperative_tensor<StaticTA, StaticTB, float>();
 
     #pragma unroll
     for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
         if (cT.is_valid_element(i)) cT[i] = 0.0f;
     }
 
+    bool full_m = (m_base + uint(BM) <= p.seq_len);
+    int m_rem = int(min(uint(BM), p.seq_len - m_base));
+    int stride_k = int(p.in_features);
+
+    // Prologue: dequantize first K=64 tile into Bs[0]
+    dequant_q4_tile_64x64<SBType>(
+        w_pairs, scales, biases, Bs, n_base, 0u,
+        p.out_features, pairs_per_row, groups_per_row, group_shift, tid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint buf = 0u;
     for (uint k_base = 0u; k_base < p.in_features; k_base += uint(BK)) {
-        // 1. Load As[64, 64] = 1024 half4s across 128 threads (8 half4s/thread, zero float->half conv!)
-        for (uint v = tid; v < (uint(BM) * uint(BK)) / 4u; v += 128u) {
-            uint lm = v / 16u;
-            uint lk = (v % 16u) * 4u;
-            uint gm = m_base + lm;
-            uint gk = k_base + lk;
-            half4 hv = (gm < p.seq_len && gk < p.in_features)
-                ? *((const device half4*)(x + gm * p.in_features + gk))
-                : half4(0.0h);
-            *((threadgroup half4*)(As + lm * uint(BK) + lk)) = hv;
+        uint next_k = k_base + uint(BK);
+        StaticTB tB(Bs + buf * uint(BN * BK), extents<int, BK, BN>());
+
+        // Issue M5 Neural Accelerator matmul on current tile Bs[buf]
+        if (full_m && next_k <= p.in_features) {
+            StaticTA tA(xd + m_base * p.in_features + k_base,
+                        extents<int, BK, BM>(), array<int, 2>{1, stride_k});
+            op.run(tA, tB, cT);
+        } else {
+            int k_rem = int(min(uint(BK), p.in_features - k_base));
+            auto tA = tensor<device half, dextents<int, 2>, tensor_inline>(
+                xd + m_base * p.in_features + k_base,
+                dextents<int, 2>(k_rem, m_rem), array<int, 2>{1, stride_k});
+            op.run(tA, tB, cT);
         }
 
-        // 2. Dequantize Bs[64, 64] = 64 rows x 4 uint2s = 256 uint2s (2 uint2s/thread!)
-        for (uint idx = tid; idx < 256u; idx += 128u) {
-            uint ln = idx / 4u;    // 0..63
-            uint lp = idx % 4u;    // 0..3 (each uint2 = 16 weights)
-            uint gn = n_base + ln;
-            uint gp = (k_base / 16u) + lp;
-            uint lk_base = lp * 16u;
-            threadgroup half4* dst4 = (threadgroup half4*)(Bs + ln * uint(BK) + lk_base);
-
-            if (gn < p.out_features && gp < pairs_per_row) {
-                uint2 wp = w_pairs[gn * pairs_per_row + gp];
-                uint g = (k_base + lk_base) / p.group_size;
-                half s = half(sb_to_float(scales[gn * groups_per_row + g]));
-                half b = half(sb_to_float(biases[gn * groups_per_row + g]));
-
-                ushort w0 = ushort(wp.x);
-                ushort w1 = ushort(wp.x >> 16u);
-                ushort w2 = ushort(wp.y);
-                ushort w3 = ushort(wp.y >> 16u);
-                dst4[0] = fma(half4(w0 & 0xFu, (w0 >> 4u) & 0xFu, (w0 >> 8u) & 0xFu, w0 >> 12u), s, b);
-                dst4[1] = fma(half4(w1 & 0xFu, (w1 >> 4u) & 0xFu, (w1 >> 8u) & 0xFu, w1 >> 12u), s, b);
-                dst4[2] = fma(half4(w2 & 0xFu, (w2 >> 4u) & 0xFu, (w2 >> 8u) & 0xFu, w2 >> 12u), s, b);
-                dst4[3] = fma(half4(w3 & 0xFu, (w3 >> 4u) & 0xFu, (w3 >> 8u) & 0xFu, w3 >> 12u), s, b);
-            } else {
-                dst4[0] = half4(0.0h);
-                dst4[1] = half4(0.0h);
-                dst4[2] = half4(0.0h);
-                dst4[3] = half4(0.0h);
-            }
+        // Software-pipelined dequantization of next K=64 tile into Bs[buf ^ 1]
+        if (next_k < p.in_features) {
+            dequant_q4_tile_64x64<SBType>(
+                w_pairs, scales, biases, Bs + (buf ^ 1u) * uint(BN * BK), n_base, next_k,
+                p.out_features, pairs_per_row, groups_per_row, group_shift, tid);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        op.run(tA, tB, cT);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        buf ^= 1u;
     }
 
     #pragma unroll
@@ -1012,7 +1061,7 @@ inline void qmm_mlx_q4_m4_impl(
             uint gn = n_base + uint(idx[0]);
             uint gm = m_base + uint(idx[1]);
             if (gm < p.seq_len && gn < p.out_features) {
-                float val = cT[i] + (p.has_linear_bias ? lin_bias[gn] : 0.0f);
+                float val = float(cT[i]) + (p.has_linear_bias ? lin_bias[gn] : 0.0f);
                 out[gm * p.out_features + gn] = OutType(val);
             }
         }
@@ -1030,9 +1079,8 @@ kernel void qmm_mlx_q4(
     uint2 tgid                       [[threadgroup_position_in_grid]],
     uint tid                         [[thread_index_in_threadgroup]]
 ) {
-    threadgroup half As[64 * 64];
-    threadgroup half Bs[64 * 64];
-    qmm_mlx_q4_m4_impl<half, half>(x, weight, scales, biases, lin_bias, out, p, As, Bs, tgid, tid);
+    threadgroup half Bs[2 * 64 * 64];
+    qmm_mlx_q4_m4_impl<half, half>(x, weight, scales, biases, lin_bias, out, p, Bs, tgid, tid);
 }
 
 kernel void qmm_mlx_q4_bf16(
@@ -1046,9 +1094,8 @@ kernel void qmm_mlx_q4_bf16(
     uint2 tgid                       [[threadgroup_position_in_grid]],
     uint tid                         [[thread_index_in_threadgroup]]
 ) {
-    threadgroup half As[64 * 64];
-    threadgroup half Bs[64 * 64];
-    qmm_mlx_q4_m4_impl<bfloat, half>(x, weight, scales, biases, lin_bias, out, p, As, Bs, tgid, tid);
+    threadgroup half Bs[2 * 64 * 64];
+    qmm_mlx_q4_m4_impl<bfloat, half>(x, weight, scales, biases, lin_bias, out, p, Bs, tgid, tid);
 }
 
 kernel void qmm_mlx_q4_f32out(
@@ -1062,9 +1109,8 @@ kernel void qmm_mlx_q4_f32out(
     uint2 tgid                       [[threadgroup_position_in_grid]],
     uint tid                         [[thread_index_in_threadgroup]]
 ) {
-    threadgroup half As[64 * 64];
-    threadgroup half Bs[64 * 64];
-    qmm_mlx_q4_m4_impl<half, float>(x, weight, scales, biases, lin_bias, out, p, As, Bs, tgid, tid);
+    threadgroup half Bs[2 * 64 * 64];
+    qmm_mlx_q4_m4_impl<half, float>(x, weight, scales, biases, lin_bias, out, p, Bs, tgid, tid);
 }
 
 kernel void qmm_mlx_q4_bf16_f32out(
@@ -1078,9 +1124,183 @@ kernel void qmm_mlx_q4_bf16_f32out(
     uint2 tgid                       [[threadgroup_position_in_grid]],
     uint tid                         [[thread_index_in_threadgroup]]
 ) {
-    threadgroup half As[64 * 64];
-    threadgroup half Bs[64 * 64];
-    qmm_mlx_q4_m4_impl<bfloat, float>(x, weight, scales, biases, lin_bias, out, p, As, Bs, tgid, tid);
+    threadgroup half Bs[2 * 64 * 64];
+    qmm_mlx_q4_m4_impl<bfloat, float>(x, weight, scales, biases, lin_bias, out, p, Bs, tgid, tid);
+}
+
+// ============================================================================
+// 5b. Metal 4 Long-Prefill Two-Stage Accelerator (dequant_q4_to_f16 + gemm_f16_m4)
+//     For long prompts (seq_len >= 128), dequantizes each weight matrix ONCE into
+//     a reusable FP16 scratchpad (fits in M5 L2 on 0.5B!), then runs Apple's
+//     single-shot K=dynamic_extent M5 Neural Accelerator GEMM with zero user
+//     barriers and full FP32 accumulation!
+// ============================================================================
+
+struct DequantChunkParams {
+    uint n_offset;
+    uint n_len;
+};
+
+template <typename SBType>
+inline void dequant_q4_to_f16_impl(
+    const device uint* weight,
+    const device SBType* scales,
+    const device SBType* biases,
+    device half* dst,
+    constant LinearQuantParams& p,
+    constant DequantChunkParams& c,
+    uint2 gid
+) {
+    // 1 thread = 1 uint4 (32 weights = 8 half4s = 64 bytes coalesced write; 2x fewer scale/bias loads!)
+    uint quads_per_row = p.in_features >> 5u;
+    uint q_col = gid.x;
+    uint local_row = gid.y;
+    if (q_col >= quads_per_row || local_row >= c.n_len) return;
+
+    uint row = c.n_offset + local_row;
+    uint group_shift = ctz(p.group_size);
+    uint groups_per_row = p.in_features >> group_shift;
+    uint k_base = q_col << 5u;
+    uint g = k_base >> group_shift;
+
+    const device uint4* w_quads = (const device uint4*)weight;
+    uint4 wq = w_quads[row * quads_per_row + q_col];
+    half s = sb_to_half(scales[row * groups_per_row + g]);
+    half b = sb_to_half(biases[row * groups_per_row + g]);
+
+    device half4* out4 = (device half4*)(dst + local_row * p.in_features + k_base);
+    uint words[4] = {wq.x, wq.y, wq.z, wq.w};
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        ushort lo = ushort(words[i]);
+        ushort hi = ushort(words[i] >> 16u);
+        out4[i * 2u]      = fma(half4(lo & 0xFu, (lo >> 4u) & 0xFu, (lo >> 8u) & 0xFu, lo >> 12u), s, b);
+        out4[i * 2u + 1u] = fma(half4(hi & 0xFu, (hi >> 4u) & 0xFu, (hi >> 8u) & 0xFu, hi >> 12u), s, b);
+    }
+}
+
+kernel void dequant_q4_to_f16(
+    const device uint* weight        [[buffer(0)]],
+    const device half* scales        [[buffer(1)]],
+    const device half* biases        [[buffer(2)]],
+    device half* dst                 [[buffer(3)]],
+    constant LinearQuantParams& p    [[buffer(4)]],
+    constant DequantChunkParams& c   [[buffer(5)]],
+    uint2 gid                        [[thread_position_in_grid]]
+) {
+    dequant_q4_to_f16_impl<half>(weight, scales, biases, dst, p, c, gid);
+}
+
+kernel void dequant_q4_to_f16_bf16(
+    const device uint* weight        [[buffer(0)]],
+    const device bfloat* scales      [[buffer(1)]],
+    const device bfloat* biases      [[buffer(2)]],
+    device half* dst                 [[buffer(3)]],
+    constant LinearQuantParams& p    [[buffer(4)]],
+    constant DequantChunkParams& c   [[buffer(5)]],
+    uint2 gid                        [[thread_position_in_grid]]
+) {
+    dequant_q4_to_f16_impl<bfloat>(weight, scales, biases, dst, p, c, gid);
+}
+
+template <typename OutType>
+inline void gemm_f16_m4_impl(
+    const device half* x,
+    const device half* w,
+    const device float* lin_bias,
+    device OutType* out,
+    constant LinearQuantParams& p,
+    constant DequantChunkParams& c,
+    uint2 tgid
+) {
+    constexpr int BM = 64;
+    constexpr int BN = 64;
+
+    uint m_base = tgid.y * uint(BM);
+    uint local_n_base = tgid.x * uint(BN);
+    if (m_base >= p.seq_len || local_n_base >= c.n_len) return;
+
+    device half* xd = const_cast<device half*>(x);
+    device half* wd = const_cast<device half*>(w);
+    int K = int(p.in_features);
+
+    constexpr auto desc = matmul2d_descriptor(
+        BM, BN, static_cast<int>(dynamic_extent),
+        false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+
+    bool interior = (m_base + uint(BM) <= p.seq_len) && (local_n_base + uint(BN) <= c.n_len);
+    using StaticTA = tensor<device half, extents<int, dynamic_extent, BM>, tensor_inline>;
+    using StaticTB = tensor<device half, extents<int, dynamic_extent, BN>, tensor_inline>;
+
+    if (!p.has_linear_bias && interior) {
+        StaticTA tA(xd + m_base * p.in_features,
+                    extents<int, dynamic_extent, BM>(K), array<int, 2>{1, K});
+        StaticTB tB(wd + local_n_base * p.in_features,
+                    extents<int, dynamic_extent, BN>(K), array<int, 2>{1, K});
+        auto tC = tensor<device OutType, extents<int, BN, BM>, tensor_inline>(
+            out + m_base * p.out_features + (c.n_offset + local_n_base),
+            extents<int, BN, BM>(), array<int, 2>{1, int(p.out_features)});
+        op.run(tA, tB, tC);
+        return;
+    }
+
+    auto cT = op.template get_destination_cooperative_tensor<StaticTA, StaticTB, float>();
+
+    if (interior) {
+        StaticTA tA(xd + m_base * p.in_features,
+                    extents<int, dynamic_extent, BM>(K), array<int, 2>{1, K});
+        StaticTB tB(wd + local_n_base * p.in_features,
+                    extents<int, dynamic_extent, BN>(K), array<int, 2>{1, K});
+        op.run(tA, tB, cT);
+    } else {
+        int m_rem = int(min(uint(BM), p.seq_len - m_base));
+        int n_rem = int(min(uint(BN), c.n_len - local_n_base));
+        auto tA = tensor<device half, dextents<int, 2>, tensor_inline>(
+            xd + m_base * p.in_features, dextents<int, 2>(K, m_rem), array<int, 2>{1, K});
+        auto tB = tensor<device half, dextents<int, 2>, tensor_inline>(
+            wd + local_n_base * p.in_features, dextents<int, 2>(K, n_rem), array<int, 2>{1, K});
+        op.run(tA, tB, cT);
+    }
+
+    uint gn_base = c.n_offset + local_n_base;
+    #pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto idx = cT.get_multidimensional_index(i);
+            uint local_n = local_n_base + uint(idx[0]);
+            uint gm = m_base + uint(idx[1]);
+            if (gm < p.seq_len && local_n < c.n_len) {
+                uint gn = gn_base + uint(idx[0]);
+                float val = cT[i] + (p.has_linear_bias ? lin_bias[gn] : 0.0f);
+                out[gm * p.out_features + gn] = OutType(val);
+            }
+        }
+    }
+}
+
+kernel void gemm_f16_m4(
+    const device half* x             [[buffer(0)]],
+    const device half* w             [[buffer(1)]],
+    const device float* lin_bias     [[buffer(2)]],
+    device half* out                 [[buffer(3)]],
+    constant LinearQuantParams& p    [[buffer(4)]],
+    constant DequantChunkParams& c   [[buffer(5)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]]
+) {
+    gemm_f16_m4_impl<half>(x, w, lin_bias, out, p, c, tgid);
+}
+
+kernel void gemm_f16_m4_f32out(
+    const device half* x             [[buffer(0)]],
+    const device half* w             [[buffer(1)]],
+    const device float* lin_bias     [[buffer(2)]],
+    device float* out                [[buffer(3)]],
+    constant LinearQuantParams& p    [[buffer(4)]],
+    constant DequantChunkParams& c   [[buffer(5)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]]
+) {
+    gemm_f16_m4_impl<float>(x, w, lin_bias, out, p, c, tgid);
 }
 
 #else
@@ -1431,8 +1651,8 @@ kernel void sdpa_causal(
 
 #if __METAL_VERSION__ >= 400
 /// Metal 4 FlashAttention-2 Prefill using M5 GPU Neural Accelerators (BQ=32, BKV=32).
-/// Templated over head_dim D (64 or 128) so both Q*K^T and P*V execute in ONE single
-/// mpp::tensor_ops::matmul2d call per KV block with zero slicing!
+/// Direct device-memory Q, K, V tensors -> ZERO Qs/KVs staging copies, 6 KB threadgroup
+/// SRAM (3.7x smaller = full GPU occupancy!), and only 2 barriers per KV block!
 template <int D>
 inline void flash_attn_prefill_m4_impl(
     const device half* q,
@@ -1440,8 +1660,6 @@ inline void flash_attn_prefill_m4_impl(
     const device half* v_cache,
     device half* out,
     constant SdpaParams& p,
-    threadgroup half* Qs,
-    threadgroup half* KVs,
     threadgroup float* Ss,
     threadgroup half* Ps,
     threadgroup float* row_m,
@@ -1464,17 +1682,17 @@ inline void flash_attn_prefill_m4_impl(
     uint kv_head_base = kv_h * p.max_seq_len * uint(D);
     uint max_attend = min(p.start_pos + q_base + uint(BQ), p.start_pos + p.seq_len);
 
-    // 1. Load Qs[32, D] once for the entire KV loop
-    for (uint idx = tid; idx < uint(BQ * D); idx += 128u) {
-        uint lr = idx / uint(D);
-        uint ld = idx % uint(D);
-        uint gt = q_base + lr;
-        Qs[idx] = (gt < p.seq_len) ? q[(gt * p.n_heads + h) * uint(D) + ld] : half(0.0h);
-    }
     if (tid < uint(BQ)) {
         row_m[tid] = -INFINITY;
         row_l[tid] = 0.0f;
     }
+
+    device half* qd = const_cast<device half*>(q) + (q_base * p.n_heads + h) * uint(D);
+    device half* kd = const_cast<device half*>(k_cache) + kv_head_base;
+    device half* vd = const_cast<device half*>(v_cache) + kv_head_base;
+    int q_stride = int(p.n_heads * uint(D));
+    int q_rem = int(min(uint(BQ), p.seq_len - q_base));
+    bool full_q = (q_base + uint(BQ) <= p.seq_len);
 
     constexpr auto qk_desc = matmul2d_descriptor(
         BQ, BKV, D, false, true, false, matmul2d_descriptor::mode::multiply);
@@ -1484,12 +1702,12 @@ inline void flash_attn_prefill_m4_impl(
         BQ, D, BKV, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<pv_desc, execution_simdgroups<4>> pv_op;
 
-    auto tQ = tensor<threadgroup half, extents<int, D, BQ>, tensor_inline>(Qs, extents<int, D, BQ>());
-    auto tKV = tensor<threadgroup half, extents<int, D, BKV>, tensor_inline>(KVs, extents<int, D, BKV>());
+    using StaticTQ  = tensor<device half, extents<int, D, BQ>, tensor_inline>;
+    using StaticTKV = tensor<device half, extents<int, D, BKV>, tensor_inline>;
     auto tP = tensor<threadgroup half, extents<int, BKV, BQ>, tensor_inline>(Ps, extents<int, BKV, BQ>());
 
-    auto sT = qk_op.template get_destination_cooperative_tensor<decltype(tQ), decltype(tKV), float>();
-    auto oT = pv_op.template get_destination_cooperative_tensor<decltype(tP), decltype(tKV), float>();
+    auto sT = qk_op.template get_destination_cooperative_tensor<StaticTQ, StaticTKV, float>();
+    auto oT = pv_op.template get_destination_cooperative_tensor<decltype(tP), StaticTKV, float>();
 
     #pragma unroll
     for (uint16_t i = 0; i < oT.get_capacity(); ++i) {
@@ -1499,17 +1717,21 @@ inline void flash_attn_prefill_m4_impl(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint kv_base = 0u; kv_base < max_attend; kv_base += uint(BKV)) {
-        // 2. Load K block [32, D] into KVs
-        for (uint idx = tid; idx < uint(BKV * D); idx += 128u) {
-            uint lr = idx / uint(D);
-            uint ld = idx % uint(D);
-            uint pos = kv_base + lr;
-            KVs[idx] = (pos < max_attend) ? k_cache[kv_head_base + pos * uint(D) + ld] : half(0.0h);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        bool full_kv = (kv_base + uint(BKV) <= max_attend);
+        int kv_rem = int(min(uint(BKV), max_attend - kv_base));
 
-        // 3. Single-shot S = Q * K^T on M5 GPU Neural Accelerators!
-        qk_op.run(tQ, tKV, sT);
+        // 1. Single-shot S = Q * K^T directly from device memory on M5 Neural Accelerators!
+        if (full_q && full_kv) {
+            StaticTQ  tQ(qd, extents<int, D, BQ>(), array<int, 2>{1, q_stride});
+            StaticTKV tK(kd + kv_base * uint(D), extents<int, D, BKV>(), array<int, 2>{1, D});
+            qk_op.run(tQ, tK, sT);
+        } else {
+            auto tQ = tensor<device half, dextents<int, 2>, tensor_inline>(
+                qd, dextents<int, 2>(D, q_rem), array<int, 2>{1, q_stride});
+            auto tK = tensor<device half, dextents<int, 2>, tensor_inline>(
+                kd + kv_base * uint(D), dextents<int, 2>(D, kv_rem), array<int, 2>{1, D});
+            qk_op.run(tQ, tK, sT);
+        }
 
         #pragma unroll
         for (uint16_t i = 0; i < sT.get_capacity(); ++i) {
@@ -1520,13 +1742,19 @@ inline void flash_attn_prefill_m4_impl(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 4. Online causal softmax over 32 rows (4 simdgroups x 8 rows each; 32 lanes = 32 BKV cols)
+        // 2. Online causal softmax over 32 rows (4 simdgroups x 8 rows each; 32 lanes = 32 BKV cols)
+        bool fully_causal = (kv_base + uint(BKV) - 1u <= p.start_pos + q_base) && full_q && full_kv;
         for (uint r = sg_id; r < uint(BQ); r += 4u) {
-            uint q_pos = p.start_pos + q_base + r;
-            uint k_pos = kv_base + lane;
-            float s = (k_pos <= q_pos && k_pos < max_attend && (q_base + r) < p.seq_len)
-                ? Ss[r * uint(BKV) + lane] * p.scale
-                : -INFINITY;
+            float s;
+            if (fully_causal) {
+                s = Ss[r * uint(BKV) + lane] * p.scale;
+            } else {
+                uint q_pos = p.start_pos + q_base + r;
+                uint k_pos = kv_base + lane;
+                s = (k_pos <= q_pos && k_pos < max_attend && (q_base + r) < p.seq_len)
+                    ? Ss[r * uint(BKV) + lane] * p.scale
+                    : -INFINITY;
+            }
 
             float rmax = simd_max(s);
             float m_old = row_m[r];
@@ -1542,17 +1770,9 @@ inline void flash_attn_prefill_m4_impl(
                 row_alpha[r] = alpha;
             }
         }
-
-        // 5. Load V block [32, D] into KVs
-        for (uint idx = tid; idx < uint(BKV * D); idx += 128u) {
-            uint lr = idx / uint(D);
-            uint ld = idx % uint(D);
-            uint pos = kv_base + lr;
-            KVs[idx] = (pos < max_attend) ? v_cache[kv_head_base + pos * uint(D) + ld] : half(0.0h);
-        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 6. Rescale O in registers + single-shot O += P * V on M5 GPU Neural Accelerators!
+        // 3. Rescale O in registers + single-shot O += P * V directly from device V!
         #pragma unroll
         for (uint16_t i = 0; i < oT.get_capacity(); ++i) {
             if (oT.is_valid_element(i)) {
@@ -1560,11 +1780,17 @@ inline void flash_attn_prefill_m4_impl(
                 oT[i] *= row_alpha[uint(idx[1])];
             }
         }
-        pv_op.run(tP, tKV, oT);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (full_kv) {
+            StaticTKV tV(vd + kv_base * uint(D), extents<int, D, BKV>(), array<int, 2>{1, D});
+            pv_op.run(tP, tV, oT);
+        } else {
+            auto tV = tensor<device half, dextents<int, 2>, tensor_inline>(
+                vd + kv_base * uint(D), dextents<int, 2>(D, kv_rem), array<int, 2>{1, D});
+            pv_op.run(tP, tV, oT);
+        }
     }
 
-    // 7. Normalize O by 1 / row_l[m] and store directly to out (F16)
+    // 4. Normalize O by 1 / row_l[m] and store directly to out (F16)
     #pragma unroll
     for (uint16_t i = 0; i < oT.get_capacity(); ++i) {
         if (oT.is_valid_element(i)) {
@@ -1590,14 +1816,12 @@ kernel void flash_attn_prefill_m4_d64(
     uint lane                        [[thread_index_in_simdgroup]],
     uint sg_id                       [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup half Qs[32 * 64];
-    threadgroup half KVs[32 * 64];
     threadgroup float Ss[32 * 32];
     threadgroup half Ps[32 * 32];
     threadgroup float row_m[32];
     threadgroup float row_l[32];
     threadgroup float row_alpha[32];
-    flash_attn_prefill_m4_impl<64>(q, k_cache, v_cache, out, p, Qs, KVs, Ss, Ps, row_m, row_l, row_alpha, tgid, tid, lane, sg_id);
+    flash_attn_prefill_m4_impl<64>(q, k_cache, v_cache, out, p, Ss, Ps, row_m, row_l, row_alpha, tgid, tid, lane, sg_id);
 }
 
 kernel void flash_attn_prefill_m4_d128(
@@ -1611,14 +1835,12 @@ kernel void flash_attn_prefill_m4_d128(
     uint lane                        [[thread_index_in_simdgroup]],
     uint sg_id                       [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup half Qs[32 * 128];
-    threadgroup half KVs[32 * 128];
     threadgroup float Ss[32 * 32];
     threadgroup half Ps[32 * 32];
     threadgroup float row_m[32];
     threadgroup float row_l[32];
     threadgroup float row_alpha[32];
-    flash_attn_prefill_m4_impl<128>(q, k_cache, v_cache, out, p, Qs, KVs, Ss, Ps, row_m, row_l, row_alpha, tgid, tid, lane, sg_id);
+    flash_attn_prefill_m4_impl<128>(q, k_cache, v_cache, out, p, Ss, Ps, row_m, row_l, row_alpha, tgid, tid, lane, sg_id);
 }
 #endif
 
