@@ -129,15 +129,15 @@ impl MetalScratchPad {
             capacity_seq: cap,
             logits_rows_cap: logits_cap,
             token_ids: ctx.alloc_u32(cap)?,
-            hidden: ctx.alloc_f32(cap * h)?,
-            normed: ctx.alloc_f32(cap * h)?,
-            q: ctx.alloc_f32(cap * q_dim)?,
-            k: ctx.alloc_f32(cap * kv_dim)?,
-            v: ctx.alloc_f32(cap * kv_dim)?,
-            attn_out: ctx.alloc_f32(cap * q_dim)?,
-            proj_out: ctx.alloc_f32(cap * h)?,
-            gate: ctx.alloc_f32(cap * ff)?,
-            up: ctx.alloc_f32(cap * ff)?,
+            hidden: ctx.alloc_f16(cap * h)?,
+            normed: ctx.alloc_f16(cap * h)?,
+            q: ctx.alloc_f16(cap * q_dim)?,
+            k: ctx.alloc_f16(cap * kv_dim)?,
+            v: ctx.alloc_f16(cap * kv_dim)?,
+            attn_out: ctx.alloc_f16(cap * q_dim)?,
+            proj_out: ctx.alloc_f16(cap * h)?,
+            gate: ctx.alloc_f16(cap * ff)?,
+            up: ctx.alloc_f16(cap * ff)?,
             logits: ctx.alloc_f32(logits_cap * cfg.vocab_size)?,
             sdpa_m: ctx.alloc_f32(cfg.num_attention_heads * max_splits)?,
             sdpa_l: ctx.alloc_f32(cfg.num_attention_heads * max_splits)?,
@@ -171,15 +171,15 @@ impl MetalScratchPad {
         let kv_dim = cfg.num_kv_heads() * cfg.head_dim();
         let ff = cfg.intermediate_size;
         self.token_ids = ctx.alloc_u32(cap)?;
-        self.hidden = ctx.alloc_f32(cap * h)?;
-        self.normed = ctx.alloc_f32(cap * h)?;
-        self.q = ctx.alloc_f32(cap * q_dim)?;
-        self.k = ctx.alloc_f32(cap * kv_dim)?;
-        self.v = ctx.alloc_f32(cap * kv_dim)?;
-        self.attn_out = ctx.alloc_f32(cap * q_dim)?;
-        self.proj_out = ctx.alloc_f32(cap * h)?;
-        self.gate = ctx.alloc_f32(cap * ff)?;
-        self.up = ctx.alloc_f32(cap * ff)?;
+        self.hidden = ctx.alloc_f16(cap * h)?;
+        self.normed = ctx.alloc_f16(cap * h)?;
+        self.q = ctx.alloc_f16(cap * q_dim)?;
+        self.k = ctx.alloc_f16(cap * kv_dim)?;
+        self.v = ctx.alloc_f16(cap * kv_dim)?;
+        self.attn_out = ctx.alloc_f16(cap * q_dim)?;
+        self.proj_out = ctx.alloc_f16(cap * h)?;
+        self.gate = ctx.alloc_f16(cap * ff)?;
+        self.up = ctx.alloc_f16(cap * ff)?;
         self.capacity_seq = cap;
         Ok(())
     }
@@ -633,7 +633,7 @@ impl MetalTransformerModel {
             batch.barrier();
         }
 
-        // 3. Final Residual Add + Final RMSNorm
+        // 3. Final Residual Add + Final RMSNorm (F16 hidden -> 2 bytes per element)
         if all_logits || seq_len == 1 {
             batch.encode_rms_norm_residual(
                 &self.scratch.hidden,
@@ -647,7 +647,7 @@ impl MetalTransformerModel {
         } else {
             batch.encode_add_inplace(&self.scratch.hidden, &self.scratch.proj_out, seq_len * h);
             batch.barrier();
-            let last_token_byte_offset = (seq_len - 1) * h * 4;
+            let last_token_byte_offset = (seq_len - 1) * h * 2;
             batch.encode_rms_norm(
                 &self.scratch.hidden,
                 last_token_byte_offset,
@@ -660,9 +660,9 @@ impl MetalTransformerModel {
         }
         batch.barrier();
 
-        // 4. LM Head
+        // 4. LM Head (F16 normed -> F32 logits for exact sampling & argmax)
         let lm_weight = self.lm_head.as_ref().unwrap_or(&self.embed_tokens);
-        batch.encode_linear(
+        batch.encode_linear_f32out(
             &self.scratch.normed,
             logits_rows,
             lm_weight,

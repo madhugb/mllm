@@ -8,7 +8,7 @@ using namespace mpp::tensor_ops;
 using namespace metal;
 
 // ============================================================================
-// Helpers: F16 / BF16 scalar decoding & fast 4-bit half4 ALU dot product
+// Helpers: F16 / BF16 scalar decoding & fast 4-bit dot product with half4 x
 // ============================================================================
 
 inline float decode_f16_or_bf16(const device ushort* ptr, uint idx, uint is_bf16) {
@@ -25,8 +25,8 @@ inline float sb_to_float(SBType v) {
     return float(v);
 }
 
-/// Fast 16-weight 4-bit dot product: 16-bit ushort unpack + FP32 SIMD dot (exact <1e-4 precision).
-inline float dot16_q4_fast(uint2 wp, float4 x0, float4 x1, float4 x2, float4 x3) {
+/// Fast 16-weight 4-bit dot product: 16-bit ushort unpack + half4 -> float4 zero-cost conversion + FP32 dot.
+inline float dot16_q4_h4(uint2 wp, half4 hx0, half4 hx1, half4 hx2, half4 hx3) {
     ushort w0 = ushort(wp.x);
     ushort w1 = ushort(wp.x >> 16u);
     ushort w2 = ushort(wp.y);
@@ -37,11 +37,11 @@ inline float dot16_q4_fast(uint2 wp, float4 x0, float4 x1, float4 x2, float4 x3)
     float4 q2 = float4(w2 & 0xFu, (w2 >> 4u) & 0xFu, (w2 >> 8u) & 0xFu, w2 >> 12u);
     float4 q3 = float4(w3 & 0xFu, (w3 >> 4u) & 0xFu, (w3 >> 8u) & 0xFu, w3 >> 12u);
 
-    return dot(q0, x0) + dot(q1, x1) + dot(q2, x2) + dot(q3, x3);
+    return dot(q0, float4(hx0)) + dot(q1, float4(hx1)) + dot(q2, float4(hx2)) + dot(q3, float4(hx3));
 }
 
 // ============================================================================
-// 1. Embedding Lookup (MLX_Q4, MLX_Q8, Dense F16/BF16/F32)
+// 1. Embedding Lookup -> F16 hidden buffer (`device half* out`)
 // ============================================================================
 
 struct EmbedQuantParams {
@@ -58,7 +58,7 @@ kernel void embedding_mlx_quant(
     const device uint* weight        [[buffer(1)]],
     const device ushort* scales      [[buffer(2)]],
     const device ushort* biases      [[buffer(3)]],
-    device float* out                [[buffer(4)]],
+    device half* out                 [[buffer(4)]],
     constant EmbedQuantParams& p     [[buffer(5)]],
     uint2 gid                        [[thread_position_in_grid]]
 ) {
@@ -81,7 +81,7 @@ kernel void embedding_mlx_quant(
     uint out_base = t * p.hidden_size + elem_base;
     for (uint k = 0; k < pack_factor; k++) {
         float q = float((word >> (k * p.bits)) & mask);
-        out[out_base + k] = fma(q, scale, qbias);
+        out[out_base + k] = half(fma(q, scale, qbias));
     }
 }
 
@@ -94,7 +94,7 @@ struct EmbedDenseParams {
 kernel void embedding_dense(
     const device uint* token_ids     [[buffer(0)]],
     const device uchar* weight_raw   [[buffer(1)]],
-    device float* out                [[buffer(2)]],
+    device half* out                 [[buffer(2)]],
     constant EmbedDenseParams& p     [[buffer(3)]],
     uint2 gid                        [[thread_position_in_grid]]
 ) {
@@ -110,11 +110,11 @@ kernel void embedding_dense(
     } else {
         val = decode_f16_or_bf16((const device ushort*)weight_raw, idx, p.dtype_tag == 2u ? 1u : 0u);
     }
-    out[t * p.hidden_size + col] = val;
+    out[t * p.hidden_size + col] = half(val);
 }
 
 // ============================================================================
-// 2. RMSNorm (Standard, Fused Residual+RMSNorm, In-Place Per-Head QK-Norm)
+// 2. RMSNorm (F16 I/O, F32 Internal Accumulation for Exact Precision)
 // ============================================================================
 
 struct RmsNormParams {
@@ -124,9 +124,9 @@ struct RmsNormParams {
 };
 
 kernel void rms_norm(
-    const device float* x            [[buffer(0)]],
+    const device half* x             [[buffer(0)]],
     const device float* weight       [[buffer(1)]],
-    device float* out                [[buffer(2)]],
+    device half* out                 [[buffer(2)]],
     constant RmsNormParams& p        [[buffer(3)]],
     uint row                         [[threadgroup_position_in_grid]],
     uint tid                         [[thread_index_in_threadgroup]],
@@ -140,7 +140,7 @@ kernel void rms_norm(
     uint base = row * p.dim;
     float sum_sq = 0.0f;
     for (uint i = tid; i < p.dim; i += tg_size) {
-        float v = x[base + i];
+        float v = float(x[base + i]);
         sum_sq = fma(v, v, sum_sq);
     }
 
@@ -160,15 +160,15 @@ kernel void rms_norm(
 
     float inv_rms = shared[0];
     for (uint i = tid; i < p.dim; i += tg_size) {
-        out[base + i] = x[base + i] * inv_rms * weight[i];
+        out[base + i] = half(float(x[base + i]) * inv_rms * weight[i]);
     }
 }
 
 kernel void rms_norm_residual(
-    device float* hidden             [[buffer(0)]],
-    const device float* residual     [[buffer(1)]],
+    device half* hidden              [[buffer(0)]],
+    const device half* residual      [[buffer(1)]],
     const device float* weight       [[buffer(2)]],
-    device float* out                [[buffer(3)]],
+    device half* out                 [[buffer(3)]],
     constant RmsNormParams& p        [[buffer(4)]],
     uint row                         [[threadgroup_position_in_grid]],
     uint tid                         [[thread_index_in_threadgroup]],
@@ -182,8 +182,8 @@ kernel void rms_norm_residual(
     uint base = row * p.dim;
     float sum_sq = 0.0f;
     for (uint i = tid; i < p.dim; i += tg_size) {
-        float v = hidden[base + i] + residual[base + i];
-        hidden[base + i] = v;
+        float v = float(hidden[base + i]) + float(residual[base + i]);
+        hidden[base + i] = half(v);
         sum_sq = fma(v, v, sum_sq);
     }
 
@@ -203,12 +203,12 @@ kernel void rms_norm_residual(
 
     float inv_rms = shared[0];
     for (uint i = tid; i < p.dim; i += tg_size) {
-        out[base + i] = hidden[base + i] * inv_rms * weight[i];
+        out[base + i] = half(float(hidden[base + i]) * inv_rms * weight[i]);
     }
 }
 
 kernel void rms_norm_inplace(
-    device float* x                  [[buffer(0)]],
+    device half* x                   [[buffer(0)]],
     const device float* weight       [[buffer(1)]],
     constant RmsNormParams& p        [[buffer(2)]],
     uint row                         [[threadgroup_position_in_grid]],
@@ -218,29 +218,29 @@ kernel void rms_norm_inplace(
     uint base = row * p.dim;
     float sum_sq = 0.0f;
     for (uint i = lane; i < p.dim; i += 32u) {
-        float v = x[base + i];
+        float v = float(x[base + i]);
         sum_sq = fma(v, v, sum_sq);
     }
     sum_sq = simd_sum(sum_sq);
     float inv_rms = rsqrt(sum_sq / float(p.dim) + p.eps);
     for (uint i = lane; i < p.dim; i += 32u) {
-        x[base + i] = x[base + i] * inv_rms * weight[i];
+        x[base + i] = half(float(x[base + i]) * inv_rms * weight[i]);
     }
 }
 
 kernel void add_inplace(
-    device float* dst                [[buffer(0)]],
-    const device float* src          [[buffer(1)]],
+    device half* dst                 [[buffer(0)]],
+    const device half* src           [[buffer(1)]],
     constant uint& count             [[buffer(2)]],
     uint gid                         [[thread_position_in_grid]]
 ) {
     if (gid < count) {
-        dst[gid] += src[gid];
+        dst[gid] = half(float(dst[gid]) + float(src[gid]));
     }
 }
 
 // ============================================================================
-// 3. RoPE & Fused K-RoPE + KV Cache Write (F16 KV Cache)
+// 3. RoPE & Fused K-RoPE + KV Cache Write (Native F16 Q/K/V & F16 KV Cache)
 // ============================================================================
 
 struct RopeParams {
@@ -252,7 +252,7 @@ struct RopeParams {
 };
 
 kernel void rope_inplace(
-    device float* x                  [[buffer(0)]],
+    device half* x                   [[buffer(0)]],
     const device float* inv_freq     [[buffer(1)]],
     constant RopeParams& p           [[buffer(2)]],
     uint3 gid                        [[thread_position_in_grid]]
@@ -268,15 +268,15 @@ kernel void rope_inplace(
     float s = sin(angle);
 
     uint base = (t * p.n_heads + h) * p.head_dim;
-    float x0 = x[base + i];
-    float x1 = x[base + i + half_dim];
-    x[base + i]            = x0 * c - x1 * s;
-    x[base + i + half_dim] = x1 * c + x0 * s;
+    float x0 = float(x[base + i]);
+    float x1 = float(x[base + i + half_dim]);
+    x[base + i]            = half(x0 * c - x1 * s);
+    x[base + i + half_dim] = half(x1 * c + x0 * s);
 }
 
 kernel void rope_k_and_kv_write(
-    const device float* k_in         [[buffer(0)]],
-    const device float* v_in         [[buffer(1)]],
+    const device half* k_in          [[buffer(0)]],
+    const device half* v_in          [[buffer(1)]],
     device half* k_cache             [[buffer(2)]],
     device half* v_cache             [[buffer(3)]],
     const device float* inv_freq     [[buffer(4)]],
@@ -295,24 +295,19 @@ kernel void rope_k_and_kv_write(
     float s = sin(angle);
 
     uint src_base = (t * p.n_heads + h) * p.head_dim;
-    float k0 = k_in[src_base + i];
-    float k1 = k_in[src_base + i + half_dim];
-    float rk0 = k0 * c - k1 * s;
-    float rk1 = k1 * c + k0 * s;
+    float k0 = float(k_in[src_base + i]);
+    float k1 = float(k_in[src_base + i + half_dim]);
 
     uint dst_base = (h * p.max_seq_len + pos) * p.head_dim;
-    k_cache[dst_base + i]            = half(rk0);
-    k_cache[dst_base + i + half_dim] = half(rk1);
-    v_cache[dst_base + i]            = half(v_in[src_base + i]);
-    v_cache[dst_base + i + half_dim] = half(v_in[src_base + i + half_dim]);
+    k_cache[dst_base + i]            = half(k0 * c - k1 * s);
+    k_cache[dst_base + i + half_dim] = half(k1 * c + k0 * s);
+    v_cache[dst_base + i]            = v_in[src_base + i];
+    v_cache[dst_base + i + half_dim] = v_in[src_base + i + half_dim];
 }
 
 // ============================================================================
-// 4. High-Bandwidth Quantized Matrix-Vector Multiply (QMV)
-//    - 2 rows/simdgroup with half4 16-bit ALU -> low register pressure, max occupancy
-//    - 1 row/simdgroup variant for small matrices (out_features <= 512)
-//    - Fused Q+K+V single-dispatch QMV (eliminates 2 dispatches/layer on decode!)
-//    - Fused SwiGLU QMV (eliminates gate+up+silu barriers!)
+// 4. High-Bandwidth QMV (Native F16 Activations -> 2x Less L1/RAM Activation BW!)
+//    OutType template: `half` for all layer projections, `float` for `lm_head` logits!
 // ============================================================================
 
 struct LinearQuantParams {
@@ -326,14 +321,14 @@ struct LinearQuantParams {
     uint has_linear_bias;
 };
 
-template <typename SBType>
+template <typename SBType, typename OutType>
 inline void qmv_mlx_q4_2rows_impl(
-    const device float* x,
+    const device half* x,
     const device uint* weight,
     const device SBType* scales,
     const device SBType* biases,
     const device float* lin_bias,
-    device float* out,
+    device OutType* out,
     constant LinearQuantParams& p,
     uint2 tgid,
     uint simd_lane,
@@ -347,7 +342,7 @@ inline void qmv_mlx_q4_2rows_impl(
 
     uint pairs_per_row = p.in_features / 16u;
     uint groups_per_row = p.in_features / p.group_size;
-    const device float* x_row = x + t * p.in_features;
+    const device half* x_row = x + t * p.in_features;
 
     const device uint2* w_pairs = (const device uint2*)weight;
     uint r0_p = row0 * pairs_per_row;
@@ -360,11 +355,11 @@ inline void qmv_mlx_q4_2rows_impl(
 
     for (uint p_col = simd_lane; p_col < pairs_per_row; p_col += 32u) {
         uint xb = p_col * 16u;
-        float4 x0 = *((const device float4*)(x_row + xb));
-        float4 x1 = *((const device float4*)(x_row + xb + 4u));
-        float4 x2 = *((const device float4*)(x_row + xb + 8u));
-        float4 x3 = *((const device float4*)(x_row + xb + 12u));
-        float4 s4 = (x0 + x1) + (x2 + x3);
+        half4 hx0 = *((const device half4*)(x_row + xb));
+        half4 hx1 = *((const device half4*)(x_row + xb + 4u));
+        half4 hx2 = *((const device half4*)(x_row + xb + 8u));
+        half4 hx3 = *((const device half4*)(x_row + xb + 12u));
+        float4 s4 = (float4(hx0) + float4(hx1)) + (float4(hx2) + float4(hx3));
         float x_sum = (s4.x + s4.y) + (s4.z + s4.w);
         uint g = xb / p.group_size;
 
@@ -372,15 +367,13 @@ inline void qmv_mlx_q4_2rows_impl(
             uint2 wp = w_pairs[r0_p + p_col];
             float s = sb_to_float(scales[r0_sb + g]);
             float b = sb_to_float(biases[r0_sb + g]);
-            float qd = dot16_q4_fast(wp, x0, x1, x2, x3);
-            acc0 = fma(s, qd, fma(b, x_sum, acc0));
+            acc0 = fma(s, dot16_q4_h4(wp, hx0, hx1, hx2, hx3), fma(b, x_sum, acc0));
         }
         if (valid1) {
             uint2 wp = w_pairs[r1_p + p_col];
             float s = sb_to_float(scales[r1_sb + g]);
             float b = sb_to_float(biases[r1_sb + g]);
-            float qd = dot16_q4_fast(wp, x0, x1, x2, x3);
-            acc1 = fma(s, qd, fma(b, x_sum, acc1));
+            acc1 = fma(s, dot16_q4_h4(wp, hx0, hx1, hx2, hx3), fma(b, x_sum, acc1));
         }
     }
 
@@ -389,15 +382,48 @@ inline void qmv_mlx_q4_2rows_impl(
 
     if (simd_lane == 0u) {
         uint out_base = t * p.out_features;
-        out[out_base + row0] = acc0 + (p.has_linear_bias ? lin_bias[row0] : 0.0f);
+        out[out_base + row0] = OutType(acc0 + (p.has_linear_bias ? lin_bias[row0] : 0.0f));
         if (valid1) {
-            out[out_base + row0 + 1u] = acc1 + (p.has_linear_bias ? lin_bias[row0 + 1u] : 0.0f);
+            out[out_base + row0 + 1u] = OutType(acc1 + (p.has_linear_bias ? lin_bias[row0 + 1u] : 0.0f));
         }
     }
 }
 
 kernel void qmv_mlx_q4(
-    const device float* x            [[buffer(0)]],
+    const device half* x             [[buffer(0)]],
+    const device uint* weight        [[buffer(1)]],
+    const device half* scales        [[buffer(2)]],
+    const device half* biases        [[buffer(3)]],
+    const device float* lin_bias     [[buffer(4)]],
+    device half* out                 [[buffer(5)]],
+    constant LinearQuantParams& p    [[buffer(6)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint simd_lane                   [[thread_index_in_simdgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg                [[simdgroups_per_threadgroup]]
+) {
+    qmv_mlx_q4_2rows_impl<half, half>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg);
+}
+
+kernel void qmv_mlx_q4_bf16(
+    const device half* x             [[buffer(0)]],
+    const device uint* weight        [[buffer(1)]],
+    const device bfloat* scales      [[buffer(2)]],
+    const device bfloat* biases      [[buffer(3)]],
+    const device float* lin_bias     [[buffer(4)]],
+    device half* out                 [[buffer(5)]],
+    constant LinearQuantParams& p    [[buffer(6)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint simd_lane                   [[thread_index_in_simdgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg                [[simdgroups_per_threadgroup]]
+) {
+    qmv_mlx_q4_2rows_impl<bfloat, half>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg);
+}
+
+/// F32-output variants for `lm_head` logits (exact sampling & argmax precision).
+kernel void qmv_mlx_q4_f32out(
+    const device half* x             [[buffer(0)]],
     const device uint* weight        [[buffer(1)]],
     const device half* scales        [[buffer(2)]],
     const device half* biases        [[buffer(3)]],
@@ -409,11 +435,11 @@ kernel void qmv_mlx_q4(
     uint simd_id                     [[simdgroup_index_in_threadgroup]],
     uint simds_per_tg                [[simdgroups_per_threadgroup]]
 ) {
-    qmv_mlx_q4_2rows_impl<half>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg);
+    qmv_mlx_q4_2rows_impl<half, float>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg);
 }
 
-kernel void qmv_mlx_q4_bf16(
-    const device float* x            [[buffer(0)]],
+kernel void qmv_mlx_q4_bf16_f32out(
+    const device half* x             [[buffer(0)]],
     const device uint* weight        [[buffer(1)]],
     const device bfloat* scales      [[buffer(2)]],
     const device bfloat* biases      [[buffer(3)]],
@@ -425,11 +451,10 @@ kernel void qmv_mlx_q4_bf16(
     uint simd_id                     [[simdgroup_index_in_threadgroup]],
     uint simds_per_tg                [[simdgroups_per_threadgroup]]
 ) {
-    qmv_mlx_q4_2rows_impl<bfloat>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg);
+    qmv_mlx_q4_2rows_impl<bfloat, float>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg);
 }
 
-/// Fused Q + K + V single-dispatch QMV for decode (seq_len == 1).
-/// Launches 1 combined grid covering q_out + k_out + v_out rows (2 rows/sg).
+/// Fused Q + K + V single-dispatch QMV for decode (seq_len == 1, native F16 I/O).
 struct QkvQuantParams {
     uint q_out;
     uint k_out;
@@ -443,11 +468,11 @@ struct QkvQuantParams {
 
 template <typename SBType>
 inline void qmv_mlx_q4_qkv_impl(
-    const device float* x,
+    const device half* x,
     const device uint* w_q, const device SBType* s_q, const device SBType* b_q, const device float* lb_q,
     const device uint* w_k, const device SBType* s_k, const device SBType* b_k, const device float* lb_k,
     const device uint* w_v, const device SBType* s_v, const device SBType* b_v, const device float* lb_v,
-    device float* out_q, device float* out_k, device float* out_v,
+    device half* out_q, device half* out_k, device half* out_v,
     constant QkvQuantParams& p,
     uint tgid, uint simd_lane, uint simd_id, uint simds_per_tg
 ) {
@@ -459,7 +484,7 @@ inline void qmv_mlx_q4_qkv_impl(
     const device SBType* scales;
     const device SBType* biases;
     const device float* lin_bias;
-    device float* out;
+    device half* out;
     uint has_bias;
     uint local_row;
     uint local_max;
@@ -492,11 +517,11 @@ inline void qmv_mlx_q4_qkv_impl(
 
     for (uint p_col = simd_lane; p_col < pairs_per_row; p_col += 32u) {
         uint xb = p_col * 16u;
-        float4 x0 = *((const device float4*)(x + xb));
-        float4 x1 = *((const device float4*)(x + xb + 4u));
-        float4 x2 = *((const device float4*)(x + xb + 8u));
-        float4 x3 = *((const device float4*)(x + xb + 12u));
-        float4 s4 = (x0 + x1) + (x2 + x3);
+        half4 hx0 = *((const device half4*)(x + xb));
+        half4 hx1 = *((const device half4*)(x + xb + 4u));
+        half4 hx2 = *((const device half4*)(x + xb + 8u));
+        half4 hx3 = *((const device half4*)(x + xb + 12u));
+        float4 s4 = (float4(hx0) + float4(hx1)) + (float4(hx2) + float4(hx3));
         float x_sum = (s4.x + s4.y) + (s4.z + s4.w);
         uint g = xb / p.group_size;
 
@@ -504,13 +529,13 @@ inline void qmv_mlx_q4_qkv_impl(
             uint2 wp = w_pairs[r0_p + p_col];
             float s = sb_to_float(scales[r0_sb + g]);
             float b = sb_to_float(biases[r0_sb + g]);
-            acc0 = fma(s, dot16_q4_fast(wp, x0, x1, x2, x3), fma(b, x_sum, acc0));
+            acc0 = fma(s, dot16_q4_h4(wp, hx0, hx1, hx2, hx3), fma(b, x_sum, acc0));
         }
         if (valid1) {
             uint2 wp = w_pairs[r1_p + p_col];
             float s = sb_to_float(scales[r1_sb + g]);
             float b = sb_to_float(biases[r1_sb + g]);
-            acc1 = fma(s, dot16_q4_fast(wp, x0, x1, x2, x3), fma(b, x_sum, acc1));
+            acc1 = fma(s, dot16_q4_h4(wp, hx0, hx1, hx2, hx3), fma(b, x_sum, acc1));
         }
     }
 
@@ -518,15 +543,15 @@ inline void qmv_mlx_q4_qkv_impl(
     acc1 = simd_sum(acc1);
 
     if (simd_lane == 0u) {
-        out[local_row] = acc0 + (has_bias ? lin_bias[local_row] : 0.0f);
+        out[local_row] = half(acc0 + (has_bias ? lin_bias[local_row] : 0.0f));
         if (valid1) {
-            out[local_row + 1u] = acc1 + (has_bias ? lin_bias[local_row + 1u] : 0.0f);
+            out[local_row + 1u] = half(acc1 + (has_bias ? lin_bias[local_row + 1u] : 0.0f));
         }
     }
 }
 
 kernel void qmv_mlx_q4_qkv(
-    const device float* x            [[buffer(0)]],
+    const device half* x             [[buffer(0)]],
     const device uint* w_q           [[buffer(1)]],
     const device half* s_q           [[buffer(2)]],
     const device half* b_q           [[buffer(3)]],
@@ -539,9 +564,9 @@ kernel void qmv_mlx_q4_qkv(
     const device half* s_v           [[buffer(10)]],
     const device half* b_v           [[buffer(11)]],
     const device float* lb_v         [[buffer(12)]],
-    device float* out_q              [[buffer(13)]],
-    device float* out_k              [[buffer(14)]],
-    device float* out_v              [[buffer(15)]],
+    device half* out_q               [[buffer(13)]],
+    device half* out_k               [[buffer(14)]],
+    device half* out_v               [[buffer(15)]],
     constant QkvQuantParams& p       [[buffer(16)]],
     uint tgid                        [[threadgroup_position_in_grid]],
     uint simd_lane                   [[thread_index_in_simdgroup]],
@@ -552,7 +577,7 @@ kernel void qmv_mlx_q4_qkv(
 }
 
 kernel void qmv_mlx_q4_qkv_bf16(
-    const device float* x            [[buffer(0)]],
+    const device half* x             [[buffer(0)]],
     const device uint* w_q           [[buffer(1)]],
     const device bfloat* s_q         [[buffer(2)]],
     const device bfloat* b_q         [[buffer(3)]],
@@ -565,9 +590,9 @@ kernel void qmv_mlx_q4_qkv_bf16(
     const device bfloat* s_v         [[buffer(10)]],
     const device bfloat* b_v         [[buffer(11)]],
     const device float* lb_v         [[buffer(12)]],
-    device float* out_q              [[buffer(13)]],
-    device float* out_k              [[buffer(14)]],
-    device float* out_v              [[buffer(15)]],
+    device half* out_q               [[buffer(13)]],
+    device half* out_k               [[buffer(14)]],
+    device half* out_v               [[buffer(15)]],
     constant QkvQuantParams& p       [[buffer(16)]],
     uint tgid                        [[threadgroup_position_in_grid]],
     uint simd_lane                   [[thread_index_in_simdgroup]],
@@ -577,16 +602,15 @@ kernel void qmv_mlx_q4_qkv_bf16(
     qmv_mlx_q4_qkv_impl<bfloat>(x, w_q, s_q, b_q, lb_q, w_k, s_k, b_k, lb_k, w_v, s_v, b_v, lb_v, out_q, out_k, out_v, p, tgid, simd_lane, simd_id, simds_per_tg);
 }
 
-/// Batched QMV for small M = 2..8 (speculative verification hot path):
-/// Dequantizes each 4-bit weight block ONCE into half4 registers and multiplies across all M tokens.
-template <typename SBType>
+/// Batched QMV for M = 2..8 (speculative verification, native F16 inputs).
+template <typename SBType, typename OutType>
 inline void qmv_mlx_q4_batched_impl(
-    const device float* x,
+    const device half* x,
     const device uint* weight,
     const device SBType* scales,
     const device SBType* biases,
     const device float* lin_bias,
-    device float* out,
+    device OutType* out,
     constant LinearQuantParams& p,
     uint tgid,
     uint simd_lane,
@@ -623,11 +647,11 @@ inline void qmv_mlx_q4_batched_impl(
         float4 wv3 = fma(float4(w3 & 0xFu, (w3 >> 4u) & 0xFu, (w3 >> 8u) & 0xFu, w3 >> 12u), s, b);
 
         for (uint t = 0u; t < M; t++) {
-            const device float* xr = x + t * p.in_features + xb;
-            float4 x0 = *((const device float4*)(xr));
-            float4 x1 = *((const device float4*)(xr + 4u));
-            float4 x2 = *((const device float4*)(xr + 8u));
-            float4 x3 = *((const device float4*)(xr + 12u));
+            const device half* xr = x + t * p.in_features + xb;
+            float4 x0 = float4(*((const device half4*)(xr)));
+            float4 x1 = float4(*((const device half4*)(xr + 4u)));
+            float4 x2 = float4(*((const device half4*)(xr + 8u)));
+            float4 x3 = float4(*((const device half4*)(xr + 12u)));
             acc[t] += dot(wv0, x0) + dot(wv1, x1) + dot(wv2, x2) + dot(wv3, x3);
         }
     }
@@ -636,13 +660,45 @@ inline void qmv_mlx_q4_batched_impl(
     for (uint t = 0u; t < M; t++) {
         float sum = simd_sum(acc[t]);
         if (simd_lane == 0u) {
-            out[t * p.out_features + row] = sum + lb;
+            out[t * p.out_features + row] = OutType(sum + lb);
         }
     }
 }
 
 kernel void qmv_mlx_q4_batched(
-    const device float* x            [[buffer(0)]],
+    const device half* x             [[buffer(0)]],
+    const device uint* weight        [[buffer(1)]],
+    const device half* scales        [[buffer(2)]],
+    const device half* biases        [[buffer(3)]],
+    const device float* lin_bias     [[buffer(4)]],
+    device half* out                 [[buffer(5)]],
+    constant LinearQuantParams& p    [[buffer(6)]],
+    uint tgid                        [[threadgroup_position_in_grid]],
+    uint simd_lane                   [[thread_index_in_simdgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg                [[simdgroups_per_threadgroup]]
+) {
+    qmv_mlx_q4_batched_impl<half, half>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg);
+}
+
+kernel void qmv_mlx_q4_batched_bf16(
+    const device half* x             [[buffer(0)]],
+    const device uint* weight        [[buffer(1)]],
+    const device bfloat* scales      [[buffer(2)]],
+    const device bfloat* biases      [[buffer(3)]],
+    const device float* lin_bias     [[buffer(4)]],
+    device half* out                 [[buffer(5)]],
+    constant LinearQuantParams& p    [[buffer(6)]],
+    uint tgid                        [[threadgroup_position_in_grid]],
+    uint simd_lane                   [[thread_index_in_simdgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg                [[simdgroups_per_threadgroup]]
+) {
+    qmv_mlx_q4_batched_impl<bfloat, half>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg);
+}
+
+kernel void qmv_mlx_q4_batched_f32out(
+    const device half* x             [[buffer(0)]],
     const device uint* weight        [[buffer(1)]],
     const device half* scales        [[buffer(2)]],
     const device half* biases        [[buffer(3)]],
@@ -654,11 +710,11 @@ kernel void qmv_mlx_q4_batched(
     uint simd_id                     [[simdgroup_index_in_threadgroup]],
     uint simds_per_tg                [[simdgroups_per_threadgroup]]
 ) {
-    qmv_mlx_q4_batched_impl<half>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg);
+    qmv_mlx_q4_batched_impl<half, float>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg);
 }
 
-kernel void qmv_mlx_q4_batched_bf16(
-    const device float* x            [[buffer(0)]],
+kernel void qmv_mlx_q4_batched_bf16_f32out(
+    const device half* x             [[buffer(0)]],
     const device uint* weight        [[buffer(1)]],
     const device bfloat* scales      [[buffer(2)]],
     const device bfloat* biases      [[buffer(3)]],
@@ -670,20 +726,20 @@ kernel void qmv_mlx_q4_batched_bf16(
     uint simd_id                     [[simdgroup_index_in_threadgroup]],
     uint simds_per_tg                [[simdgroups_per_threadgroup]]
 ) {
-    qmv_mlx_q4_batched_impl<bfloat>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg);
+    qmv_mlx_q4_batched_impl<bfloat, float>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg);
 }
 
-/// Fused SwiGLU QMV (decode seq_len == 1) using fast half4 ALU (1 row/sg -> low register pressure, max BW!).
+/// Fused SwiGLU QMV (decode seq_len == 1, native F16 I/O).
 template <typename SBType>
 inline void qmv_mlx_q4_swiglu_impl(
-    const device float* x,
+    const device half* x,
     const device uint* w_gate,
     const device SBType* s_gate,
     const device SBType* b_gate,
     const device uint* w_up,
     const device SBType* s_up,
     const device SBType* b_up,
-    device float* out,
+    device half* out,
     constant LinearQuantParams& p,
     uint tgid,
     uint simd_lane,
@@ -707,11 +763,11 @@ inline void qmv_mlx_q4_swiglu_impl(
 
     for (uint p_col = simd_lane; p_col < pairs_per_row; p_col += 32u) {
         uint xb = p_col * 16u;
-        float4 x0 = *((const device float4*)(x + xb));
-        float4 x1 = *((const device float4*)(x + xb + 4u));
-        float4 x2 = *((const device float4*)(x + xb + 8u));
-        float4 x3 = *((const device float4*)(x + xb + 12u));
-        float4 s4 = (x0 + x1) + (x2 + x3);
+        half4 hx0 = *((const device half4*)(x + xb));
+        half4 hx1 = *((const device half4*)(x + xb + 4u));
+        half4 hx2 = *((const device half4*)(x + xb + 8u));
+        half4 hx3 = *((const device half4*)(x + xb + 12u));
+        float4 s4 = (float4(hx0) + float4(hx1)) + (float4(hx2) + float4(hx3));
         float x_sum = (s4.x + s4.y) + (s4.z + s4.w);
         uint g = xb / p.group_size;
 
@@ -719,13 +775,13 @@ inline void qmv_mlx_q4_swiglu_impl(
             uint2 wp = wg[r_p + p_col];
             float s = sb_to_float(s_gate[r_sb + g]);
             float b = sb_to_float(b_gate[r_sb + g]);
-            g_acc = fma(s, dot16_q4_fast(wp, x0, x1, x2, x3), fma(b, x_sum, g_acc));
+            g_acc = fma(s, dot16_q4_h4(wp, hx0, hx1, hx2, hx3), fma(b, x_sum, g_acc));
         }
         {
             uint2 wp = wu[r_p + p_col];
             float s = sb_to_float(s_up[r_sb + g]);
             float b = sb_to_float(b_up[r_sb + g]);
-            u_acc = fma(s, dot16_q4_fast(wp, x0, x1, x2, x3), fma(b, x_sum, u_acc));
+            u_acc = fma(s, dot16_q4_h4(wp, hx0, hx1, hx2, hx3), fma(b, x_sum, u_acc));
         }
     }
 
@@ -733,19 +789,19 @@ inline void qmv_mlx_q4_swiglu_impl(
     u_acc = simd_sum(u_acc);
 
     if (simd_lane == 0u) {
-        out[row] = (g_acc / (1.0f + fast::exp(-g_acc))) * u_acc;
+        out[row] = half((g_acc / (1.0f + fast::exp(-g_acc))) * u_acc);
     }
 }
 
 kernel void qmv_mlx_q4_swiglu(
-    const device float* x            [[buffer(0)]],
+    const device half* x             [[buffer(0)]],
     const device uint* w_gate        [[buffer(1)]],
     const device half* s_gate        [[buffer(2)]],
     const device half* b_gate        [[buffer(3)]],
     const device uint* w_up          [[buffer(4)]],
     const device half* s_up          [[buffer(5)]],
     const device half* b_up          [[buffer(6)]],
-    device float* out                [[buffer(7)]],
+    device half* out                 [[buffer(7)]],
     constant LinearQuantParams& p    [[buffer(8)]],
     uint tgid                        [[threadgroup_position_in_grid]],
     uint simd_lane                   [[thread_index_in_simdgroup]],
@@ -756,14 +812,14 @@ kernel void qmv_mlx_q4_swiglu(
 }
 
 kernel void qmv_mlx_q4_swiglu_bf16(
-    const device float* x            [[buffer(0)]],
+    const device half* x             [[buffer(0)]],
     const device uint* w_gate        [[buffer(1)]],
     const device bfloat* s_gate      [[buffer(2)]],
     const device bfloat* b_gate      [[buffer(3)]],
     const device uint* w_up          [[buffer(4)]],
     const device bfloat* s_up        [[buffer(5)]],
     const device bfloat* b_up        [[buffer(6)]],
-    device float* out                [[buffer(7)]],
+    device half* out                 [[buffer(7)]],
     constant LinearQuantParams& p    [[buffer(8)]],
     uint tgid                        [[threadgroup_position_in_grid]],
     uint simd_lane                   [[thread_index_in_simdgroup]],
@@ -773,19 +829,20 @@ kernel void qmv_mlx_q4_swiglu_bf16(
     qmv_mlx_q4_swiglu_impl<bfloat>(x, w_gate, s_gate, b_gate, w_up, s_up, b_up, out, p, tgid, simd_lane, simd_id, simds_per_tg);
 }
 
-/// 8-bit MLX affine QMV fallback.
-kernel void qmv_mlx_q8(
-    const device float* x            [[buffer(0)]],
-    const device uint* weight        [[buffer(1)]],
-    const device ushort* scales      [[buffer(2)]],
-    const device ushort* biases      [[buffer(3)]],
-    const device float* lin_bias     [[buffer(4)]],
-    device float* out                [[buffer(5)]],
-    constant LinearQuantParams& p    [[buffer(6)]],
-    uint2 tgid                       [[threadgroup_position_in_grid]],
-    uint simd_lane                   [[thread_index_in_simdgroup]],
-    uint simd_id                     [[simdgroup_index_in_threadgroup]],
-    uint simds_per_tg                [[simdgroups_per_threadgroup]]
+/// 8-bit MLX affine QMV fallback (F16 and F32 output).
+template <typename OutType>
+inline void qmv_mlx_q8_impl(
+    const device half* x,
+    const device uint* weight,
+    const device ushort* scales,
+    const device ushort* biases,
+    const device float* lin_bias,
+    device OutType* out,
+    constant LinearQuantParams& p,
+    uint2 tgid,
+    uint simd_lane,
+    uint simd_id,
+    uint simds_per_tg
 ) {
     uint row = tgid.x * simds_per_tg + simd_id;
     uint t = tgid.y;
@@ -793,7 +850,7 @@ kernel void qmv_mlx_q8(
 
     uint words_per_row = p.in_features / 4u;
     uint groups_per_row = p.in_features / p.group_size;
-    const device float* x_row = x + t * p.in_features;
+    const device half* x_row = x + t * p.in_features;
 
     float acc = 0.0f;
     uint r_w = row * words_per_row;
@@ -801,7 +858,7 @@ kernel void qmv_mlx_q8(
 
     for (uint w_col = simd_lane; w_col < words_per_row; w_col += 32u) {
         uint xb = w_col * 4u;
-        float4 xv = *((const device float4*)(x_row + xb));
+        float4 xv = float4(*((const device half4*)(x_row + xb)));
         float x_sum = (xv.x + xv.y) + (xv.z + xv.w);
         uint g = xb / p.group_size;
 
@@ -818,27 +875,58 @@ kernel void qmv_mlx_q8(
 
     acc = simd_sum(acc);
     if (simd_lane == 0u) {
-        out[t * p.out_features + row] = acc + (p.has_linear_bias ? lin_bias[row] : 0.0f);
+        out[t * p.out_features + row] = OutType(acc + (p.has_linear_bias ? lin_bias[row] : 0.0f));
     }
+}
+
+kernel void qmv_mlx_q8(
+    const device half* x             [[buffer(0)]],
+    const device uint* weight        [[buffer(1)]],
+    const device ushort* scales      [[buffer(2)]],
+    const device ushort* biases      [[buffer(3)]],
+    const device float* lin_bias     [[buffer(4)]],
+    device half* out                 [[buffer(5)]],
+    constant LinearQuantParams& p    [[buffer(6)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint simd_lane                   [[thread_index_in_simdgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg                [[simdgroups_per_threadgroup]]
+) {
+    qmv_mlx_q8_impl<half>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg);
+}
+
+kernel void qmv_mlx_q8_f32out(
+    const device half* x             [[buffer(0)]],
+    const device uint* weight        [[buffer(1)]],
+    const device ushort* scales      [[buffer(2)]],
+    const device ushort* biases      [[buffer(3)]],
+    const device float* lin_bias     [[buffer(4)]],
+    device float* out                [[buffer(5)]],
+    constant LinearQuantParams& p    [[buffer(6)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint simd_lane                   [[thread_index_in_simdgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg                [[simdgroups_per_threadgroup]]
+) {
+    qmv_mlx_q8_impl<float>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg);
 }
 
 // ============================================================================
 // 5. Metal 4 M5 GPU Neural Accelerator Quantized GEMM (qmm_mlx_q4)
-//    Uses mpp::tensor_ops::matmul2d (64x64x32 half -> float cooperative tensor)
-//    dispatching directly to M5 GPU Neural Accelerators!
-//    Falls back to Metal 3 simdgroup_float8x8 on older SDKs.
+//    BM=64, BN=64, BK=64 (1 FULL quantization group per K step = 2x fewer barriers,
+//    1 scale+bias load per 64 weights, native half4 input loads, M5 Neural Accel!)
 // ============================================================================
 
 #if __METAL_VERSION__ >= 400
 
-template <typename SBType>
+template <typename SBType, typename OutType>
 inline void qmm_mlx_q4_m4_impl(
-    const device float* x,
+    const device half* x,
     const device uint* weight,
     const device SBType* scales,
     const device SBType* biases,
     const device float* lin_bias,
-    device float* out,
+    device OutType* out,
     constant LinearQuantParams& p,
     threadgroup half* As,
     threadgroup half* Bs,
@@ -847,7 +935,7 @@ inline void qmm_mlx_q4_m4_impl(
 ) {
     constexpr int BM = 64;
     constexpr int BN = 64;
-    constexpr int BK = 32;
+    constexpr int BK = 64;
 
     uint m_base = tgid.y * uint(BM);
     uint n_base = tgid.x * uint(BN);
@@ -869,22 +957,22 @@ inline void qmm_mlx_q4_m4_impl(
     }
 
     for (uint k_base = 0u; k_base < p.in_features; k_base += uint(BK)) {
-        // 1. Load As[64, 32] = 512 float4s across 128 threads (4 float4s/thread)
+        // 1. Load As[64, 64] = 1024 half4s across 128 threads (8 half4s/thread, zero float->half conv!)
         for (uint v = tid; v < (uint(BM) * uint(BK)) / 4u; v += 128u) {
-            uint lm = v / 8u;
-            uint lk = (v % 8u) * 4u;
+            uint lm = v / 16u;
+            uint lk = (v % 16u) * 4u;
             uint gm = m_base + lm;
             uint gk = k_base + lk;
             half4 hv = (gm < p.seq_len && gk < p.in_features)
-                ? half4(*((const device float4*)(x + gm * p.in_features + gk)))
+                ? *((const device half4*)(x + gm * p.in_features + gk))
                 : half4(0.0h);
             *((threadgroup half4*)(As + lm * uint(BK) + lk)) = hv;
         }
 
-        // 2. Dequantize Bs[64, 32] = 64 rows x 2 uint2s = 128 uint2s (1 uint2/thread!)
-        {
-            uint ln = tid / 2u;    // 0..63
-            uint lp = tid % 2u;    // 0..1 (each uint2 = 16 weights)
+        // 2. Dequantize Bs[64, 64] = 64 rows x 4 uint2s = 256 uint2s (2 uint2s/thread!)
+        for (uint idx = tid; idx < 256u; idx += 128u) {
+            uint ln = idx / 4u;    // 0..63
+            uint lp = idx % 4u;    // 0..3 (each uint2 = 16 weights)
             uint gn = n_base + ln;
             uint gp = (k_base / 16u) + lp;
             uint lk_base = lp * 16u;
@@ -917,7 +1005,6 @@ inline void qmm_mlx_q4_m4_impl(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Direct register epilogue store (no staging buffer!)
     #pragma unroll
     for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
         if (cT.is_valid_element(i)) {
@@ -926,14 +1013,46 @@ inline void qmm_mlx_q4_m4_impl(
             uint gm = m_base + uint(idx[1]);
             if (gm < p.seq_len && gn < p.out_features) {
                 float val = cT[i] + (p.has_linear_bias ? lin_bias[gn] : 0.0f);
-                out[gm * p.out_features + gn] = val;
+                out[gm * p.out_features + gn] = OutType(val);
             }
         }
     }
 }
 
 kernel void qmm_mlx_q4(
-    const device float* x            [[buffer(0)]],
+    const device half* x             [[buffer(0)]],
+    const device uint* weight        [[buffer(1)]],
+    const device half* scales        [[buffer(2)]],
+    const device half* biases        [[buffer(3)]],
+    const device float* lin_bias     [[buffer(4)]],
+    device half* out                 [[buffer(5)]],
+    constant LinearQuantParams& p    [[buffer(6)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]]
+) {
+    threadgroup half As[64 * 64];
+    threadgroup half Bs[64 * 64];
+    qmm_mlx_q4_m4_impl<half, half>(x, weight, scales, biases, lin_bias, out, p, As, Bs, tgid, tid);
+}
+
+kernel void qmm_mlx_q4_bf16(
+    const device half* x             [[buffer(0)]],
+    const device uint* weight        [[buffer(1)]],
+    const device bfloat* scales      [[buffer(2)]],
+    const device bfloat* biases      [[buffer(3)]],
+    const device float* lin_bias     [[buffer(4)]],
+    device half* out                 [[buffer(5)]],
+    constant LinearQuantParams& p    [[buffer(6)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]]
+) {
+    threadgroup half As[64 * 64];
+    threadgroup half Bs[64 * 64];
+    qmm_mlx_q4_m4_impl<bfloat, half>(x, weight, scales, biases, lin_bias, out, p, As, Bs, tgid, tid);
+}
+
+kernel void qmm_mlx_q4_f32out(
+    const device half* x             [[buffer(0)]],
     const device uint* weight        [[buffer(1)]],
     const device half* scales        [[buffer(2)]],
     const device half* biases        [[buffer(3)]],
@@ -943,13 +1062,13 @@ kernel void qmm_mlx_q4(
     uint2 tgid                       [[threadgroup_position_in_grid]],
     uint tid                         [[thread_index_in_threadgroup]]
 ) {
-    threadgroup half As[64 * 32];
-    threadgroup half Bs[64 * 32];
-    qmm_mlx_q4_m4_impl<half>(x, weight, scales, biases, lin_bias, out, p, As, Bs, tgid, tid);
+    threadgroup half As[64 * 64];
+    threadgroup half Bs[64 * 64];
+    qmm_mlx_q4_m4_impl<half, float>(x, weight, scales, biases, lin_bias, out, p, As, Bs, tgid, tid);
 }
 
-kernel void qmm_mlx_q4_bf16(
-    const device float* x            [[buffer(0)]],
+kernel void qmm_mlx_q4_bf16_f32out(
+    const device half* x             [[buffer(0)]],
     const device uint* weight        [[buffer(1)]],
     const device bfloat* scales      [[buffer(2)]],
     const device bfloat* biases      [[buffer(3)]],
@@ -959,31 +1078,31 @@ kernel void qmm_mlx_q4_bf16(
     uint2 tgid                       [[threadgroup_position_in_grid]],
     uint tid                         [[thread_index_in_threadgroup]]
 ) {
-    threadgroup half As[64 * 32];
-    threadgroup half Bs[64 * 32];
-    qmm_mlx_q4_m4_impl<bfloat>(x, weight, scales, biases, lin_bias, out, p, As, Bs, tgid, tid);
+    threadgroup half As[64 * 64];
+    threadgroup half Bs[64 * 64];
+    qmm_mlx_q4_m4_impl<bfloat, float>(x, weight, scales, biases, lin_bias, out, p, As, Bs, tgid, tid);
 }
 
 #else
 
-kernel void qmm_mlx_q4(
-    const device float* x            [[buffer(0)]],
-    const device uint* weight        [[buffer(1)]],
-    const device ushort* scales      [[buffer(2)]],
-    const device ushort* biases      [[buffer(3)]],
-    const device float* lin_bias     [[buffer(4)]],
-    device float* out                [[buffer(5)]],
-    constant LinearQuantParams& p    [[buffer(6)]],
-    uint2 tgid                       [[threadgroup_position_in_grid]],
-    uint tid                         [[thread_index_in_threadgroup]],
-    uint simd_id                     [[simdgroup_index_in_threadgroup]]
+template <typename OutType>
+inline void qmm_mlx_q4_m3_impl(
+    const device half* x,
+    const device uint* weight,
+    const device ushort* scales,
+    const device ushort* biases,
+    const device float* lin_bias,
+    device OutType* out,
+    constant LinearQuantParams& p,
+    threadgroup float* As,
+    threadgroup float* Bs,
+    uint2 tgid,
+    uint tid,
+    uint simd_id
 ) {
     constexpr uint BM = 32u;
     constexpr uint BN = 32u;
     constexpr uint BK = 32u;
-
-    threadgroup float As[BM * BK];
-    threadgroup float Bs[BK * BN];
 
     uint m_base = tgid.y * BM;
     uint n_base = tgid.x * BN;
@@ -1004,7 +1123,7 @@ kernel void qmm_mlx_q4(
             uint lk = idx % BK;
             uint gm = m_base + lm;
             uint gk = k_base + lk;
-            As[idx] = (gm < p.seq_len && gk < p.in_features) ? x[gm * p.in_features + gk] : 0.0f;
+            As[idx] = (gm < p.seq_len && gk < p.in_features) ? float(x[gm * p.in_features + gk]) : 0.0f;
         }
         {
             uint ln = tid / 4u;
@@ -1055,30 +1174,58 @@ kernel void qmm_mlx_q4(
         uint gm = m_base + lm;
         uint gn = n_base + ln;
         if (gm < p.seq_len && gn < p.out_features) {
-            out[gm * p.out_features + gn] = As[idx] + (p.has_linear_bias ? lin_bias[gn] : 0.0f);
+            out[gm * p.out_features + gn] = OutType(As[idx] + (p.has_linear_bias ? lin_bias[gn] : 0.0f));
         }
     }
 }
 
-kernel void qmm_mlx_q4_bf16(
-    const device float* x            [[buffer(0)]],
-    const device uint* weight        [[buffer(1)]],
-    const device ushort* scales      [[buffer(2)]],
-    const device ushort* biases      [[buffer(3)]],
-    const device float* lin_bias     [[buffer(4)]],
-    device float* out                [[buffer(5)]],
-    constant LinearQuantParams& p    [[buffer(6)]],
-    uint2 tgid                       [[threadgroup_position_in_grid]],
-    uint tid                         [[thread_index_in_threadgroup]],
-    uint simd_id                     [[simdgroup_index_in_threadgroup]]
+kernel void qmm_mlx_q4(
+    const device half* x [[buffer(0)]], const device uint* weight [[buffer(1)]],
+    const device ushort* scales [[buffer(2)]], const device ushort* biases [[buffer(3)]],
+    const device float* lin_bias [[buffer(4)]], device half* out [[buffer(5)]],
+    constant LinearQuantParams& p [[buffer(6)]], uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint simd_id [[simdgroup_index_in_threadgroup]]
 ) {
-    // Metal 3 fallback handles both F16/BF16 via p.scale_is_bf16
-    qmm_mlx_q4(x, weight, scales, biases, lin_bias, out, p, tgid, tid, simd_id);
+    threadgroup float As[32 * 32]; threadgroup float Bs[32 * 32];
+    qmm_mlx_q4_m3_impl<half>(x, weight, scales, biases, lin_bias, out, p, As, Bs, tgid, tid, simd_id);
+}
+
+kernel void qmm_mlx_q4_bf16(
+    const device half* x [[buffer(0)]], const device uint* weight [[buffer(1)]],
+    const device ushort* scales [[buffer(2)]], const device ushort* biases [[buffer(3)]],
+    const device float* lin_bias [[buffer(4)]], device half* out [[buffer(5)]],
+    constant LinearQuantParams& p [[buffer(6)]], uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float As[32 * 32]; threadgroup float Bs[32 * 32];
+    qmm_mlx_q4_m3_impl<half>(x, weight, scales, biases, lin_bias, out, p, As, Bs, tgid, tid, simd_id);
+}
+
+kernel void qmm_mlx_q4_f32out(
+    const device half* x [[buffer(0)]], const device uint* weight [[buffer(1)]],
+    const device ushort* scales [[buffer(2)]], const device ushort* biases [[buffer(3)]],
+    const device float* lin_bias [[buffer(4)]], device float* out [[buffer(5)]],
+    constant LinearQuantParams& p [[buffer(6)]], uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float As[32 * 32]; threadgroup float Bs[32 * 32];
+    qmm_mlx_q4_m3_impl<float>(x, weight, scales, biases, lin_bias, out, p, As, Bs, tgid, tid, simd_id);
+}
+
+kernel void qmm_mlx_q4_bf16_f32out(
+    const device half* x [[buffer(0)]], const device uint* weight [[buffer(1)]],
+    const device ushort* scales [[buffer(2)]], const device ushort* biases [[buffer(3)]],
+    const device float* lin_bias [[buffer(4)]], device float* out [[buffer(5)]],
+    constant LinearQuantParams& p [[buffer(6)]], uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float As[32 * 32]; threadgroup float Bs[32 * 32];
+    qmm_mlx_q4_m3_impl<float>(x, weight, scales, biases, lin_bias, out, p, As, Bs, tgid, tid, simd_id);
 }
 
 #endif
 
-/// Dense F32/F16/BF16 matrix-vector/matrix multiply fallback.
+/// Dense F32/F16/BF16 linear fallback (F16 and F32 output).
 struct LinearDenseParams {
     uint seq_len;
     uint out_features;
@@ -1087,8 +1234,61 @@ struct LinearDenseParams {
     uint has_linear_bias;
 };
 
+template <typename OutType>
+inline void linear_dense_impl(
+    const device half* x,
+    const device uchar* weight_raw,
+    const device float* lin_bias,
+    device OutType* out,
+    constant LinearDenseParams& p,
+    uint2 tgid,
+    uint simd_lane,
+    uint simd_id,
+    uint simds_per_tg
+) {
+    uint row = tgid.x * simds_per_tg + simd_id;
+    uint t = tgid.y;
+    if (row >= p.out_features || t >= p.seq_len) return;
+
+    const device half* x_row = x + t * p.in_features;
+    uint w_base = row * p.in_features;
+    float acc = 0.0f;
+
+    if (p.dtype_tag == 0u) {
+        const device float* w_f32 = (const device float*)weight_raw;
+        for (uint c = simd_lane; c < p.in_features; c += 32u) {
+            acc = fma(float(x_row[c]), w_f32[w_base + c], acc);
+        }
+    } else {
+        const device ushort* w_u16 = (const device ushort*)weight_raw;
+        uint is_bf16 = (p.dtype_tag == 2u) ? 1u : 0u;
+        for (uint c = simd_lane; c < p.in_features; c += 32u) {
+            acc = fma(float(x_row[c]), decode_f16_or_bf16(w_u16, w_base + c, is_bf16), acc);
+        }
+    }
+
+    acc = simd_sum(acc);
+    if (simd_lane == 0u) {
+        out[t * p.out_features + row] = OutType(acc + (p.has_linear_bias ? lin_bias[row] : 0.0f));
+    }
+}
+
 kernel void linear_dense(
-    const device float* x            [[buffer(0)]],
+    const device half* x             [[buffer(0)]],
+    const device uchar* weight_raw   [[buffer(1)]],
+    const device float* lin_bias     [[buffer(2)]],
+    device half* out                 [[buffer(3)]],
+    constant LinearDenseParams& p    [[buffer(4)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint simd_lane                   [[thread_index_in_simdgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg                [[simdgroups_per_threadgroup]]
+) {
+    linear_dense_impl<half>(x, weight_raw, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg);
+}
+
+kernel void linear_dense_f32out(
+    const device half* x             [[buffer(0)]],
     const device uchar* weight_raw   [[buffer(1)]],
     const device float* lin_bias     [[buffer(2)]],
     device float* out                [[buffer(3)]],
@@ -1098,38 +1298,16 @@ kernel void linear_dense(
     uint simd_id                     [[simdgroup_index_in_threadgroup]],
     uint simds_per_tg                [[simdgroups_per_threadgroup]]
 ) {
-    uint row = tgid.x * simds_per_tg + simd_id;
-    uint t = tgid.y;
-    if (row >= p.out_features || t >= p.seq_len) return;
-
-    const device float* x_row = x + t * p.in_features;
-    uint w_base = row * p.in_features;
-    float acc = 0.0f;
-
-    if (p.dtype_tag == 0u) {
-        const device float* w_f32 = (const device float*)weight_raw;
-        for (uint c = simd_lane; c < p.in_features; c += 32u) {
-            acc = fma(x_row[c], w_f32[w_base + c], acc);
-        }
-    } else {
-        const device ushort* w_u16 = (const device ushort*)weight_raw;
-        uint is_bf16 = (p.dtype_tag == 2u) ? 1u : 0u;
-        for (uint c = simd_lane; c < p.in_features; c += 32u) {
-            acc = fma(x_row[c], decode_f16_or_bf16(w_u16, w_base + c, is_bf16), acc);
-        }
-    }
-
-    acc = simd_sum(acc);
-    if (simd_lane == 0u) {
-        out[t * p.out_features + row] = acc + (p.has_linear_bias ? lin_bias[row] : 0.0f);
-    }
+    linear_dense_impl<float>(x, weight_raw, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg);
 }
 
 // ============================================================================
-// 6. Causal GQA Attention:
-//    - sdpa_causal: 8-simdgroup prefill & short-context attention
-//    - sdpa_decode_splitkv + sdpa_decode_reduce: True Multi-Threadgroup Split-KV
-//      FlashDecoding (saturates all GPU cores on long contexts 128..128K!)
+// 6. Attention Kernels:
+//    A) sdpa_causal: short-seq general causal attention (native F16 Q/Out)
+//    B) flash_attn_prefill_m4: Metal 4 M5 Neural Accelerator Tiled FlashAttention-2
+//       (BQ=32, BKV=32, cuts prefill KV traffic by 32x + skips causal upper triangle!)
+//    C) sdpa_decode_gqa_splitkv + sdpa_decode_reduce: GQA-Grouped Multi-Threadgroup
+//       Split-KV FlashDecoding (reads KV cache ONCE per GQA group = 8x fewer KV reads!)
 // ============================================================================
 
 struct SdpaParams {
@@ -1144,10 +1322,10 @@ struct SdpaParams {
 };
 
 kernel void sdpa_causal(
-    const device float* q            [[buffer(0)]],
+    const device half* q             [[buffer(0)]],
     const device half* k_cache       [[buffer(1)]],
     const device half* v_cache       [[buffer(2)]],
-    device float* out                [[buffer(3)]],
+    device half* out                 [[buffer(3)]],
     constant SdpaParams& p           [[buffer(4)]],
     uint2 tgid                       [[threadgroup_position_in_grid]],
     uint lane                        [[thread_index_in_simdgroup]],
@@ -1168,10 +1346,10 @@ kernel void sdpa_causal(
     float2 q_reg[4];
     float2 o_reg[4];
 
-    const device float2* q2 = (const device float2*)(q + q_base);
+    const device half2* q2 = (const device half2*)(q + q_base);
     for (uint i = 0u; i < n_pairs; i++) {
         uint d2 = lane + i * 32u;
-        q_reg[i] = (d2 < half_d) ? q2[d2] : float2(0.0f);
+        q_reg[i] = (d2 < half_d) ? float2(q2[d2]) : float2(0.0f);
         o_reg[i] = float2(0.0f);
     }
 
@@ -1237,7 +1415,7 @@ kernel void sdpa_causal(
             l_total = fma(sg_l[s], ws, l_total);
         }
         float inv_l = 1.0f / l_total;
-        device float2* out2 = (device float2*)(out + q_base);
+        device half2* out2 = (device half2*)(out + q_base);
         for (uint i = 0u; i < n_pairs; i++) {
             uint d2 = lane + i * 32u;
             if (d2 < half_d) {
@@ -1245,16 +1423,211 @@ kernel void sdpa_causal(
                 for (uint s = 0u; s < NUM_SG; s++) {
                     acc = fma(sg_o[s][d2], float2(w_s[s]), acc);
                 }
-                out2[d2] = acc * inv_l;
+                out2[d2] = half2(acc * inv_l);
             }
         }
     }
 }
 
-/// True Multi-Threadgroup Split-KV FlashDecoding (Stage 1: seq_len == 1).
-/// Grid: (n_heads, num_splits, 1), TG: (32, 1, 1) — zero shared memory, contiguous KV chunks!
-kernel void sdpa_decode_splitkv(
-    const device float* q            [[buffer(0)]],
+#if __METAL_VERSION__ >= 400
+/// Metal 4 FlashAttention-2 Prefill using M5 GPU Neural Accelerators (BQ=32, BKV=32).
+/// Templated over head_dim D (64 or 128) so both Q*K^T and P*V execute in ONE single
+/// mpp::tensor_ops::matmul2d call per KV block with zero slicing!
+template <int D>
+inline void flash_attn_prefill_m4_impl(
+    const device half* q,
+    const device half* k_cache,
+    const device half* v_cache,
+    device half* out,
+    constant SdpaParams& p,
+    threadgroup half* Qs,
+    threadgroup half* KVs,
+    threadgroup float* Ss,
+    threadgroup half* Ps,
+    threadgroup float* row_m,
+    threadgroup float* row_l,
+    threadgroup float* row_alpha,
+    uint2 tgid,
+    uint tid,
+    uint lane,
+    uint sg_id
+) {
+    constexpr int BQ = 32;
+    constexpr int BKV = 32;
+
+    uint h = tgid.x;
+    uint q_block = tgid.y;
+    uint q_base = q_block * uint(BQ);
+    if (h >= p.n_heads || q_base >= p.seq_len) return;
+
+    uint kv_h = h / (p.n_heads / p.n_kv_heads);
+    uint kv_head_base = kv_h * p.max_seq_len * uint(D);
+    uint max_attend = min(p.start_pos + q_base + uint(BQ), p.start_pos + p.seq_len);
+
+    // 1. Load Qs[32, D] once for the entire KV loop
+    for (uint idx = tid; idx < uint(BQ * D); idx += 128u) {
+        uint lr = idx / uint(D);
+        uint ld = idx % uint(D);
+        uint gt = q_base + lr;
+        Qs[idx] = (gt < p.seq_len) ? q[(gt * p.n_heads + h) * uint(D) + ld] : half(0.0h);
+    }
+    if (tid < uint(BQ)) {
+        row_m[tid] = -INFINITY;
+        row_l[tid] = 0.0f;
+    }
+
+    constexpr auto qk_desc = matmul2d_descriptor(
+        BQ, BKV, D, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<qk_desc, execution_simdgroups<4>> qk_op;
+
+    constexpr auto pv_desc = matmul2d_descriptor(
+        BQ, D, BKV, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<pv_desc, execution_simdgroups<4>> pv_op;
+
+    auto tQ = tensor<threadgroup half, extents<int, D, BQ>, tensor_inline>(Qs, extents<int, D, BQ>());
+    auto tKV = tensor<threadgroup half, extents<int, D, BKV>, tensor_inline>(KVs, extents<int, D, BKV>());
+    auto tP = tensor<threadgroup half, extents<int, BKV, BQ>, tensor_inline>(Ps, extents<int, BKV, BQ>());
+
+    auto sT = qk_op.template get_destination_cooperative_tensor<decltype(tQ), decltype(tKV), float>();
+    auto oT = pv_op.template get_destination_cooperative_tensor<decltype(tP), decltype(tKV), float>();
+
+    #pragma unroll
+    for (uint16_t i = 0; i < oT.get_capacity(); ++i) {
+        if (oT.is_valid_element(i)) oT[i] = 0.0f;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint kv_base = 0u; kv_base < max_attend; kv_base += uint(BKV)) {
+        // 2. Load K block [32, D] into KVs
+        for (uint idx = tid; idx < uint(BKV * D); idx += 128u) {
+            uint lr = idx / uint(D);
+            uint ld = idx % uint(D);
+            uint pos = kv_base + lr;
+            KVs[idx] = (pos < max_attend) ? k_cache[kv_head_base + pos * uint(D) + ld] : half(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 3. Single-shot S = Q * K^T on M5 GPU Neural Accelerators!
+        qk_op.run(tQ, tKV, sT);
+
+        #pragma unroll
+        for (uint16_t i = 0; i < sT.get_capacity(); ++i) {
+            if (sT.is_valid_element(i)) {
+                auto idx = sT.get_multidimensional_index(i);
+                Ss[uint(idx[1]) * uint(BKV) + uint(idx[0])] = sT[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 4. Online causal softmax over 32 rows (4 simdgroups x 8 rows each; 32 lanes = 32 BKV cols)
+        for (uint r = sg_id; r < uint(BQ); r += 4u) {
+            uint q_pos = p.start_pos + q_base + r;
+            uint k_pos = kv_base + lane;
+            float s = (k_pos <= q_pos && k_pos < max_attend && (q_base + r) < p.seq_len)
+                ? Ss[r * uint(BKV) + lane] * p.scale
+                : -INFINITY;
+
+            float rmax = simd_max(s);
+            float m_old = row_m[r];
+            float m_new = max(m_old, rmax);
+            float alpha = (m_new > -INFINITY && m_old > -INFINITY) ? fast::exp(m_old - m_new) : 0.0f;
+            float pv = (s > -INFINITY) ? fast::exp(s - m_new) : 0.0f;
+            float rsum = simd_sum(pv);
+
+            Ps[r * uint(BKV) + lane] = half(pv);
+            if (lane == 0u) {
+                row_m[r] = m_new;
+                row_l[r] = fma(row_l[r], alpha, rsum);
+                row_alpha[r] = alpha;
+            }
+        }
+
+        // 5. Load V block [32, D] into KVs
+        for (uint idx = tid; idx < uint(BKV * D); idx += 128u) {
+            uint lr = idx / uint(D);
+            uint ld = idx % uint(D);
+            uint pos = kv_base + lr;
+            KVs[idx] = (pos < max_attend) ? v_cache[kv_head_base + pos * uint(D) + ld] : half(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 6. Rescale O in registers + single-shot O += P * V on M5 GPU Neural Accelerators!
+        #pragma unroll
+        for (uint16_t i = 0; i < oT.get_capacity(); ++i) {
+            if (oT.is_valid_element(i)) {
+                auto idx = oT.get_multidimensional_index(i);
+                oT[i] *= row_alpha[uint(idx[1])];
+            }
+        }
+        pv_op.run(tP, tKV, oT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // 7. Normalize O by 1 / row_l[m] and store directly to out (F16)
+    #pragma unroll
+    for (uint16_t i = 0; i < oT.get_capacity(); ++i) {
+        if (oT.is_valid_element(i)) {
+            auto idx = oT.get_multidimensional_index(i);
+            uint d = uint(idx[0]);
+            uint r = uint(idx[1]);
+            uint gt = q_base + r;
+            if (gt < p.seq_len && d < uint(D)) {
+                out[(gt * p.n_heads + h) * uint(D) + d] = half(oT[i] / row_l[r]);
+            }
+        }
+    }
+}
+
+kernel void flash_attn_prefill_m4_d64(
+    const device half* q             [[buffer(0)]],
+    const device half* k_cache       [[buffer(1)]],
+    const device half* v_cache       [[buffer(2)]],
+    device half* out                 [[buffer(3)]],
+    constant SdpaParams& p           [[buffer(4)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]],
+    uint sg_id                       [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup half Qs[32 * 64];
+    threadgroup half KVs[32 * 64];
+    threadgroup float Ss[32 * 32];
+    threadgroup half Ps[32 * 32];
+    threadgroup float row_m[32];
+    threadgroup float row_l[32];
+    threadgroup float row_alpha[32];
+    flash_attn_prefill_m4_impl<64>(q, k_cache, v_cache, out, p, Qs, KVs, Ss, Ps, row_m, row_l, row_alpha, tgid, tid, lane, sg_id);
+}
+
+kernel void flash_attn_prefill_m4_d128(
+    const device half* q             [[buffer(0)]],
+    const device half* k_cache       [[buffer(1)]],
+    const device half* v_cache       [[buffer(2)]],
+    device half* out                 [[buffer(3)]],
+    constant SdpaParams& p           [[buffer(4)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]],
+    uint sg_id                       [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup half Qs[32 * 128];
+    threadgroup half KVs[32 * 128];
+    threadgroup float Ss[32 * 32];
+    threadgroup half Ps[32 * 32];
+    threadgroup float row_m[32];
+    threadgroup float row_l[32];
+    threadgroup float row_alpha[32];
+    flash_attn_prefill_m4_impl<128>(q, k_cache, v_cache, out, p, Qs, KVs, Ss, Ps, row_m, row_l, row_alpha, tgid, tid, lane, sg_id);
+}
+#endif
+
+/// GQA-Grouped Multi-Threadgroup Split-KV FlashDecoding (Stage 1: seq_len == 1).
+/// Grid: (n_kv_heads, num_splits, 1), TG: (gqa_ratio * 32, 1, 1).
+/// Loads each K/V vector ONCE into threadgroup memory and shares it across all `gqa_ratio`
+/// query heads (8x less KV memory bandwidth on Qwen2.5-3B, 7x less on 0.5B!).
+kernel void sdpa_decode_gqa_splitkv(
+    const device half* q             [[buffer(0)]],
     const device half* k_cache       [[buffer(1)]],
     const device half* v_cache       [[buffer(2)]],
     device float* partial_m          [[buffer(3)]],
@@ -1262,12 +1635,19 @@ kernel void sdpa_decode_splitkv(
     device float* partial_o          [[buffer(5)]],
     constant SdpaParams& p           [[buffer(6)]],
     uint2 tgid                       [[threadgroup_position_in_grid]],
-    uint lane                        [[thread_index_in_simdgroup]]
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint2 tg_size_v                  [[threads_per_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]],
+    uint sg_id                       [[simdgroup_index_in_threadgroup]]
 ) {
-    uint h = tgid.x;
+    constexpr uint TILE_KV = 8u;
+    uint tg_size = tg_size_v.x;
+    uint kv_h = tgid.x;
     uint split = tgid.y;
-    if (h >= p.n_heads || split >= p.num_splits) return;
+    uint gqa = p.n_heads / p.n_kv_heads;
+    if (kv_h >= p.n_kv_heads || split >= p.num_splits) return;
 
+    uint h = kv_h * gqa + sg_id;
     uint attend_len = p.start_pos + 1u;
     uint chunk = (attend_len + p.num_splits - 1u) / p.num_splits;
     uint pos_start = split * chunk;
@@ -1275,81 +1655,104 @@ kernel void sdpa_decode_splitkv(
 
     uint out_idx = h * p.num_splits + split;
     if (pos_start >= pos_end) {
-        if (lane == 0u) {
+        if (sg_id < gqa && lane == 0u) {
             partial_m[out_idx] = -INFINITY;
             partial_l[out_idx] = 0.0f;
         }
         return;
     }
 
-    uint kv_h = h / (p.n_heads / p.n_kv_heads);
-    uint q_base = h * p.head_dim;
-    uint kv_head_base = kv_h * p.max_seq_len * p.head_dim;
-
     uint half_d = p.head_dim / 2u;
     uint n_pairs = (half_d + 31u) / 32u;
     float2 q_reg[4];
     float2 o_reg[4];
 
-    const device float2* q2 = (const device float2*)(q + q_base);
-    for (uint i = 0u; i < n_pairs; i++) {
-        uint d2 = lane + i * 32u;
-        q_reg[i] = (d2 < half_d) ? q2[d2] : float2(0.0f);
-        o_reg[i] = float2(0.0f);
+    if (sg_id < gqa) {
+        const device half2* q2 = (const device half2*)(q + h * p.head_dim);
+        for (uint i = 0u; i < n_pairs; i++) {
+            uint d2 = lane + i * 32u;
+            q_reg[i] = (d2 < half_d) ? float2(q2[d2]) : float2(0.0f);
+            o_reg[i] = float2(0.0f);
+        }
     }
 
     float m_i = -INFINITY;
     float l_i = 0.0f;
 
+    uint kv_head_base = kv_h * p.max_seq_len * p.head_dim;
     const device half2* kc2 = (const device half2*)(k_cache + kv_head_base);
     const device half2* vc2 = (const device half2*)(v_cache + kv_head_base);
 
-    for (uint pos = pos_start; pos < pos_end; pos++) {
-        uint kv_off = pos * half_d;
-        float dot = 0.0f;
+    // 4 KB shared tile for 8 K + 8 V vectors (shared by all `gqa` query heads!)
+    threadgroup half2 tk[TILE_KV * 128];
+    threadgroup half2 tv[TILE_KV * 128];
+
+    for (uint base_pos = pos_start; base_pos < pos_end; base_pos += TILE_KV) {
+        uint tile_n = min(TILE_KV, pos_end - base_pos);
+        uint total_h2 = tile_n * half_d;
+
+        // Cooperative coalesced load of K & V tile ONCE for all query heads in this GQA group
+        for (uint idx = tid; idx < total_h2; idx += tg_size) {
+            uint lp = idx / half_d;
+            uint d2 = idx % half_d;
+            uint kv_off = (base_pos + lp) * half_d + d2;
+            tk[lp * half_d + d2] = kc2[kv_off];
+            tv[lp * half_d + d2] = vc2[kv_off];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg_id < gqa) {
+            for (uint lp = 0u; lp < tile_n; lp++) {
+                uint t_off = lp * half_d;
+                float dot = 0.0f;
+                for (uint i = 0u; i < n_pairs; i++) {
+                    uint d2 = lane + i * 32u;
+                    if (d2 < half_d) {
+                        float2 kv = float2(tk[t_off + d2]);
+                        dot = fma(q_reg[i].x, kv.x, fma(q_reg[i].y, kv.y, dot));
+                    }
+                }
+                float score = simd_sum(dot) * p.scale;
+
+                float m_new = max(m_i, score);
+                float alpha = fast::exp(m_i - m_new);
+                float beta  = fast::exp(score - m_new);
+                l_i = fma(l_i, alpha, beta);
+                m_i = m_new;
+
+                for (uint i = 0u; i < n_pairs; i++) {
+                    uint d2 = lane + i * 32u;
+                    if (d2 < half_d) {
+                        float2 vv = float2(tv[t_off + d2]);
+                        o_reg[i] = fma(o_reg[i], float2(alpha), float2(beta) * vv);
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (sg_id < gqa) {
+        if (lane == 0u) {
+            partial_m[out_idx] = m_i;
+            partial_l[out_idx] = l_i;
+        }
+        device float2* po2 = (device float2*)(partial_o + out_idx * p.head_dim);
         for (uint i = 0u; i < n_pairs; i++) {
             uint d2 = lane + i * 32u;
             if (d2 < half_d) {
-                float2 kv = float2(kc2[kv_off + d2]);
-                dot = fma(q_reg[i].x, kv.x, fma(q_reg[i].y, kv.y, dot));
+                po2[d2] = o_reg[i];
             }
-        }
-        float score = simd_sum(dot) * p.scale;
-
-        float m_new = max(m_i, score);
-        float alpha = fast::exp(m_i - m_new);
-        float beta  = fast::exp(score - m_new);
-        l_i = fma(l_i, alpha, beta);
-        m_i = m_new;
-
-        for (uint i = 0u; i < n_pairs; i++) {
-            uint d2 = lane + i * 32u;
-            if (d2 < half_d) {
-                float2 vv = float2(vc2[kv_off + d2]);
-                o_reg[i] = fma(o_reg[i], float2(alpha), float2(beta) * vv);
-            }
-        }
-    }
-
-    if (lane == 0u) {
-        partial_m[out_idx] = m_i;
-        partial_l[out_idx] = l_i;
-    }
-    device float2* po2 = (device float2*)(partial_o + out_idx * p.head_dim);
-    for (uint i = 0u; i < n_pairs; i++) {
-        uint d2 = lane + i * 32u;
-        if (d2 < half_d) {
-            po2[d2] = o_reg[i];
         }
     }
 }
 
-/// Split-KV FlashDecoding (Stage 2: reduce `num_splits` partial states per head).
+/// Split-KV FlashDecoding (Stage 2: reduce `num_splits` partial states per head -> F16 out).
 kernel void sdpa_decode_reduce(
     const device float* partial_m    [[buffer(0)]],
     const device float* partial_l    [[buffer(1)]],
     const device float* partial_o    [[buffer(2)]],
-    device float* out                [[buffer(3)]],
+    device half* out                 [[buffer(3)]],
     constant SdpaParams& p           [[buffer(4)]],
     uint h                           [[threadgroup_position_in_grid]],
     uint lane                        [[thread_index_in_simdgroup]]
@@ -1374,7 +1777,7 @@ kernel void sdpa_decode_reduce(
 
     uint half_d = p.head_dim / 2u;
     uint n_pairs = (half_d + 31u) / 32u;
-    device float2* out2 = (device float2*)(out + h * p.head_dim);
+    device half2* out2 = (device half2*)(out + h * p.head_dim);
 
     for (uint i = 0u; i < n_pairs; i++) {
         uint d2 = lane + i * 32u;
@@ -1386,30 +1789,30 @@ kernel void sdpa_decode_reduce(
                     acc = fma(po2[d2], float2(w_s[s]), acc);
                 }
             }
-            out2[d2] = acc * inv_l;
+            out2[d2] = half2(acc * inv_l);
         }
     }
 }
 
 // ============================================================================
-// 7. SwiGLU: gate[i] = silu(gate[i]) * up[i]
+// 7. SwiGLU (Native F16): gate[i] = silu(gate[i]) * up[i]
 // ============================================================================
 
 kernel void swiglu_inplace(
-    device float* gate               [[buffer(0)]],
-    const device float* up           [[buffer(1)]],
+    device half* gate                [[buffer(0)]],
+    const device half* up            [[buffer(1)]],
     constant uint& count             [[buffer(2)]],
     uint gid                         [[thread_position_in_grid]]
 ) {
     if (gid < count) {
-        float g = gate[gid];
+        float g = float(gate[gid]);
         float silu = g / (1.0f + fast::exp(-g));
-        gate[gid] = silu * up[gid];
+        gate[gid] = half(silu * float(up[gid]));
     }
 }
 
 // ============================================================================
-// 8. On-GPU Greedy Argmax (Batched 2-Stage Reduction -> M x 4-byte token IDs)
+// 8. On-GPU Greedy Argmax (Batched 2-Stage Reduction over F32 Logits)
 // ============================================================================
 
 kernel void argmax_stage1(

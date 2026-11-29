@@ -161,6 +161,19 @@ impl MetalBuffer {
     }
 
     #[inline]
+    pub fn to_f32_vec_from_f16(&self) -> Vec<f32> {
+        let base = self.raw.contents().as_ptr() as *const u8;
+        let slice = unsafe {
+            let ptr = base.add(self.offset) as *const u16;
+            std::slice::from_raw_parts(ptr, self.len / 2)
+        };
+        slice
+            .iter()
+            .map(|&bits| half::f16::from_bits(bits).to_f32())
+            .collect()
+    }
+
+    #[inline]
     pub fn as_u32_slice(&self) -> &[u32] {
         let base = self.raw.contents().as_ptr() as *const u8;
         unsafe {
@@ -246,18 +259,30 @@ pub struct MetalContext {
     p_rope_k_and_kv_write: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_qmv_mlx_q4: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_qmv_mlx_q4_bf16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_qmv_mlx_q4_f32out: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_qmv_mlx_q4_bf16_f32out: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_qmv_mlx_q4_qkv: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_qmv_mlx_q4_qkv_bf16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_qmv_mlx_q4_batched: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_qmv_mlx_q4_batched_bf16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_qmv_mlx_q4_batched_f32out: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_qmv_mlx_q4_batched_bf16_f32out: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_qmv_mlx_q4_swiglu: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_qmv_mlx_q4_swiglu_bf16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_qmv_mlx_q8: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_qmv_mlx_q8_f32out: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_qmm_mlx_q4: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_qmm_mlx_q4_bf16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_qmm_mlx_q4_f32out: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_qmm_mlx_q4_bf16_f32out: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_linear_dense: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_linear_dense_f32out: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_sdpa_causal: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    p_sdpa_decode_splitkv: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    #[cfg(mllm_metal4)]
+    p_flash_attn_prefill_m4_d64: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    #[cfg(mllm_metal4)]
+    p_flash_attn_prefill_m4_d128: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_sdpa_decode_gqa_splitkv: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_sdpa_decode_reduce: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_swiglu_inplace: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_argmax_stage1: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -324,18 +349,30 @@ impl MetalContext {
             p_rope_k_and_kv_write: make_pipeline("rope_k_and_kv_write")?,
             p_qmv_mlx_q4: make_pipeline("qmv_mlx_q4")?,
             p_qmv_mlx_q4_bf16: make_pipeline("qmv_mlx_q4_bf16")?,
+            p_qmv_mlx_q4_f32out: make_pipeline("qmv_mlx_q4_f32out")?,
+            p_qmv_mlx_q4_bf16_f32out: make_pipeline("qmv_mlx_q4_bf16_f32out")?,
             p_qmv_mlx_q4_qkv: make_pipeline("qmv_mlx_q4_qkv")?,
             p_qmv_mlx_q4_qkv_bf16: make_pipeline("qmv_mlx_q4_qkv_bf16")?,
             p_qmv_mlx_q4_batched: make_pipeline("qmv_mlx_q4_batched")?,
             p_qmv_mlx_q4_batched_bf16: make_pipeline("qmv_mlx_q4_batched_bf16")?,
+            p_qmv_mlx_q4_batched_f32out: make_pipeline("qmv_mlx_q4_batched_f32out")?,
+            p_qmv_mlx_q4_batched_bf16_f32out: make_pipeline("qmv_mlx_q4_batched_bf16_f32out")?,
             p_qmv_mlx_q4_swiglu: make_pipeline("qmv_mlx_q4_swiglu")?,
             p_qmv_mlx_q4_swiglu_bf16: make_pipeline("qmv_mlx_q4_swiglu_bf16")?,
             p_qmv_mlx_q8: make_pipeline("qmv_mlx_q8")?,
+            p_qmv_mlx_q8_f32out: make_pipeline("qmv_mlx_q8_f32out")?,
             p_qmm_mlx_q4: make_pipeline("qmm_mlx_q4")?,
             p_qmm_mlx_q4_bf16: make_pipeline("qmm_mlx_q4_bf16")?,
+            p_qmm_mlx_q4_f32out: make_pipeline("qmm_mlx_q4_f32out")?,
+            p_qmm_mlx_q4_bf16_f32out: make_pipeline("qmm_mlx_q4_bf16_f32out")?,
             p_linear_dense: make_pipeline("linear_dense")?,
+            p_linear_dense_f32out: make_pipeline("linear_dense_f32out")?,
             p_sdpa_causal: make_pipeline("sdpa_causal")?,
-            p_sdpa_decode_splitkv: make_pipeline("sdpa_decode_splitkv")?,
+            #[cfg(mllm_metal4)]
+            p_flash_attn_prefill_m4_d64: make_pipeline("flash_attn_prefill_m4_d64")?,
+            #[cfg(mllm_metal4)]
+            p_flash_attn_prefill_m4_d128: make_pipeline("flash_attn_prefill_m4_d128")?,
+            p_sdpa_decode_gqa_splitkv: make_pipeline("sdpa_decode_gqa_splitkv")?,
             p_sdpa_decode_reduce: make_pipeline("sdpa_decode_reduce")?,
             p_swiglu_inplace: make_pipeline("swiglu_inplace")?,
             p_argmax_stage1: make_pipeline("argmax_stage1")?,
@@ -387,6 +424,16 @@ impl MetalContext {
     pub fn from_f32_slice(&self, data: &[f32]) -> Result<MetalBuffer> {
         let mut buf = self.alloc_f32(data.len())?;
         buf.as_f32_slice_mut().copy_from_slice(data);
+        Ok(buf)
+    }
+
+    pub fn from_f16_of_f32_slice(&self, data: &[f32]) -> Result<MetalBuffer> {
+        let buf = self.alloc_f16(data.len())?;
+        let ptr = unsafe { (buf.raw.contents().as_ptr() as *mut u8).add(buf.offset) as *mut u16 };
+        let dst = unsafe { std::slice::from_raw_parts_mut(ptr, data.len()) };
+        for (d, &v) in dst.iter_mut().zip(data.iter()) {
+            *d = half::f16::from_f32(v).to_bits();
+        }
         Ok(buf)
     }
 
@@ -968,6 +1015,29 @@ impl<'a> MetalBatch<'a> {
         bias: Option<&MetalBuffer>,
         out: &MetalBuffer,
     ) {
+        self.encode_linear_impl(x, seq_len, weight, bias, out, false);
+    }
+
+    pub fn encode_linear_f32out(
+        &self,
+        x: &MetalBuffer,
+        seq_len: usize,
+        weight: &MetalWeightMatrix,
+        bias: Option<&MetalBuffer>,
+        out: &MetalBuffer,
+    ) {
+        self.encode_linear_impl(x, seq_len, weight, bias, out, true);
+    }
+
+    fn encode_linear_impl(
+        &self,
+        x: &MetalBuffer,
+        seq_len: usize,
+        weight: &MetalWeightMatrix,
+        bias: Option<&MetalBuffer>,
+        out: &MetalBuffer,
+        out_f32: bool,
+    ) {
         let bias_buf = bias.unwrap_or(&self.ctx.dummy_buf);
         let has_linear_bias = u32::from(bias.is_some());
 
@@ -996,12 +1066,11 @@ impl<'a> MetalBatch<'a> {
                 };
 
                 if *bits == 4 && seq_len > 8 {
-                    // Metal 4: 64x64x32 M5 GPU Neural Accelerators (mpp::tensor_ops::matmul2d)
-                    // Metal 3 fallback: 32x32x32 simdgroup_float8x8
-                    let pipe = if *scale_is_bf16 != 0 {
-                        &self.ctx.p_qmm_mlx_q4_bf16
-                    } else {
-                        &self.ctx.p_qmm_mlx_q4
+                    let pipe = match (*scale_is_bf16 != 0, out_f32) {
+                        (false, false) => &self.ctx.p_qmm_mlx_q4,
+                        (true, false) => &self.ctx.p_qmm_mlx_q4_bf16,
+                        (false, true) => &self.ctx.p_qmm_mlx_q4_f32out,
+                        (true, true) => &self.ctx.p_qmm_mlx_q4_bf16_f32out,
                     };
                     self.encoder.setComputePipelineState(pipe);
                     self.set_buf(x, 0);
@@ -1026,11 +1095,11 @@ impl<'a> MetalBatch<'a> {
                         },
                     );
                 } else if *bits == 4 && seq_len >= 2 {
-                    // Register-batched QMV (M = 2..8): reads & dequantizes weights ONCE for all M tokens!
-                    let pipe = if *scale_is_bf16 != 0 {
-                        &self.ctx.p_qmv_mlx_q4_batched_bf16
-                    } else {
-                        &self.ctx.p_qmv_mlx_q4_batched
+                    let pipe = match (*scale_is_bf16 != 0, out_f32) {
+                        (false, false) => &self.ctx.p_qmv_mlx_q4_batched,
+                        (true, false) => &self.ctx.p_qmv_mlx_q4_batched_bf16,
+                        (false, true) => &self.ctx.p_qmv_mlx_q4_batched_f32out,
+                        (true, true) => &self.ctx.p_qmv_mlx_q4_batched_bf16_f32out,
                     };
                     self.encoder.setComputePipelineState(pipe);
                     self.set_buf(x, 0);
@@ -1055,11 +1124,11 @@ impl<'a> MetalBatch<'a> {
                         },
                     );
                 } else if *bits == 4 {
-                    // High-occupancy half4-ALU QMV: 2 rows per simdgroup
-                    let pipe = if *scale_is_bf16 != 0 {
-                        &self.ctx.p_qmv_mlx_q4_bf16
-                    } else {
-                        &self.ctx.p_qmv_mlx_q4
+                    let pipe = match (*scale_is_bf16 != 0, out_f32) {
+                        (false, false) => &self.ctx.p_qmv_mlx_q4,
+                        (true, false) => &self.ctx.p_qmv_mlx_q4_bf16,
+                        (false, true) => &self.ctx.p_qmv_mlx_q4_f32out,
+                        (true, true) => &self.ctx.p_qmv_mlx_q4_bf16_f32out,
                     };
                     self.encoder.setComputePipelineState(pipe);
                     self.set_buf(x, 0);
@@ -1085,8 +1154,12 @@ impl<'a> MetalBatch<'a> {
                         },
                     );
                 } else {
-                    // 8-bit MLX QMV: 4 simdgroups (128 threads) x 1 row/sg = 4 rows/tg
-                    self.encoder.setComputePipelineState(&self.ctx.p_qmv_mlx_q8);
+                    let pipe = if out_f32 {
+                        &self.ctx.p_qmv_mlx_q8_f32out
+                    } else {
+                        &self.ctx.p_qmv_mlx_q8
+                    };
+                    self.encoder.setComputePipelineState(pipe);
                     self.set_buf(x, 0);
                     self.set_buf(weight, 1);
                     self.set_buf(scales, 2);
@@ -1124,8 +1197,12 @@ impl<'a> MetalBatch<'a> {
                     dtype_tag: *dtype_tag,
                     has_linear_bias,
                 };
-                self.encoder
-                    .setComputePipelineState(&self.ctx.p_linear_dense);
+                let pipe = if out_f32 {
+                    &self.ctx.p_linear_dense_f32out
+                } else {
+                    &self.ctx.p_linear_dense
+                };
+                self.encoder.setComputePipelineState(pipe);
                 self.set_buf(x, 0);
                 self.set_buf(weight, 1);
                 self.set_buf(bias_buf, 2);
@@ -1286,6 +1363,36 @@ impl<'a> MetalBatch<'a> {
             scale: 1.0f32 / (head_dim as f32).sqrt(),
             num_splits: 1,
         };
+
+        // Metal 4 M5 Neural Accelerator Tiled FlashAttention-2 for prefill (seq_len >= 16)!
+        #[cfg(mllm_metal4)]
+        if seq_len >= 16 && (head_dim == 64 || head_dim == 128) {
+            let pipe = if head_dim == 64 {
+                &self.ctx.p_flash_attn_prefill_m4_d64
+            } else {
+                &self.ctx.p_flash_attn_prefill_m4_d128
+            };
+            self.encoder.setComputePipelineState(pipe);
+            self.set_buf(q, 0);
+            self.set_buf(k_cache, 1);
+            self.set_buf(v_cache, 2);
+            self.set_buf(out, 3);
+            self.set_bytes(&params, 4);
+            self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                MTLSize {
+                    width: n_heads,
+                    height: seq_len.div_ceil(32),
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 128,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            return;
+        }
+
         self.encoder
             .setComputePipelineState(&self.ctx.p_sdpa_causal);
         self.set_buf(q, 0);
@@ -1308,8 +1415,9 @@ impl<'a> MetalBatch<'a> {
         );
     }
 
-    /// True Multi-Threadgroup Split-KV FlashDecoding for `seq_len == 1`.
-    /// Splits KV across `num_splits` threadgroups per head so all M5 GPU cores stay saturated.
+    /// GQA-Grouped Multi-Threadgroup Split-KV FlashDecoding for `seq_len == 1`.
+    /// Loads each K/V tile ONCE per GQA group (cutting KV reads by 7x-8x on Qwen2.5!)
+    /// while splitting KV across `num_splits` threadgroups to saturate all M5 GPU cores.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_sdpa_decode_splitkv(
         &self,
@@ -1326,10 +1434,28 @@ impl<'a> MetalBatch<'a> {
         start_pos: usize,
         max_seq_len: usize,
     ) {
+        let gqa = n_heads / n_kv_heads;
+        if gqa > 8 {
+            // Fallback for extreme GQA ratios > 8
+            self.encode_sdpa_causal(
+                q,
+                k_cache,
+                v_cache,
+                out,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                start_pos,
+                1,
+                max_seq_len,
+            );
+            return;
+        }
+
         let attend_len = start_pos + 1;
-        let num_splits: usize = if attend_len >= 1024 {
+        let num_splits: usize = if attend_len >= 512 {
             32
-        } else if attend_len >= 256 {
+        } else if attend_len >= 128 {
             16
         } else {
             8
@@ -1346,9 +1472,9 @@ impl<'a> MetalBatch<'a> {
             num_splits: num_splits as u32,
         };
 
-        // Stage 1: parallel Split-KV attention across (n_heads x num_splits) threadgroups
+        // Stage 1: GQA-grouped Split-KV attention across (n_kv_heads x num_splits) threadgroups
         self.encoder
-            .setComputePipelineState(&self.ctx.p_sdpa_decode_splitkv);
+            .setComputePipelineState(&self.ctx.p_sdpa_decode_gqa_splitkv);
         self.set_buf(q, 0);
         self.set_buf(k_cache, 1);
         self.set_buf(v_cache, 2);
@@ -1358,12 +1484,12 @@ impl<'a> MetalBatch<'a> {
         self.set_bytes(&params, 6);
         self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
             MTLSize {
-                width: n_heads,
+                width: n_kv_heads,
                 height: num_splits,
                 depth: 1,
             },
             MTLSize {
-                width: 32,
+                width: gqa * 32,
                 height: 1,
                 depth: 1,
             },
@@ -1371,7 +1497,7 @@ impl<'a> MetalBatch<'a> {
 
         self.barrier();
 
-        // Stage 2: log-sum-exp combine across splits
+        // Stage 2: log-sum-exp combine across splits -> F16 out
         self.encoder
             .setComputePipelineState(&self.ctx.p_sdpa_decode_reduce);
         self.set_buf(partial_m, 0);
@@ -1647,7 +1773,7 @@ mod tests {
         let bias: Vec<f32> = (0..out_features).map(|i| (i as f32) * 0.01 - 0.3).collect();
         let m_bias = ctx.from_f32_slice(&bias).unwrap();
 
-        // Test decode (seq_len=1 -> qmv_mlx_q4), speculative verify (seq_len=6 -> qmv_mlx_q4_batched), and prefill (seq_len=19 -> qmm_mlx_q4)
+        // Test decode (seq_len=1 -> qmv_mlx_q4), speculative verify (seq_len=6 -> qmv_mlx_q4_batched), and prefill (seq_len=19 -> Metal 4 BK=64 qmm_mlx_q4)
         for seq_len in [1usize, 6usize, 19usize] {
             let x: Vec<f32> = (0..seq_len * in_features)
                 .map(|i| ((i as f32) * 0.073).sin() * 0.5)
@@ -1655,25 +1781,25 @@ mod tests {
             let mut y_cpu = vec![0.0f32; seq_len * out_features];
             cpu_ops::linear(&x, seq_len, &wm, Some(&bias), &mut y_cpu).unwrap();
 
-            let m_x = ctx.from_f32_slice(&x).unwrap();
-            let m_y = ctx.alloc_f32(seq_len * out_features).unwrap();
+            let m_x = ctx.from_f16_of_f32_slice(&x).unwrap();
+            let m_y = ctx.alloc_f16(seq_len * out_features).unwrap();
             let batch = ctx.begin_batch().unwrap();
             batch.encode_linear(&m_x, seq_len, &m_wm, Some(&m_bias), &m_y);
             batch.commit_and_wait();
 
-            let y_gpu = m_y.as_f32_slice();
+            let y_gpu = m_y.to_f32_vec_from_f16();
             let max_err = y_cpu
                 .iter()
                 .zip(y_gpu.iter())
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
             assert!(
-                max_err < 1e-2,
+                max_err < 2e-2,
                 "seq_len={seq_len} q4 linear parity failed: max_err={max_err}"
             );
         }
 
-        // Also test Split-KV FlashDecoding parity vs CPU at long context (140 tokens)
+        // Test GQA-Grouped Split-KV FlashDecoding parity vs CPU at long context (140 tokens, head_dim=128)
         let n_heads = 8;
         let n_kv_heads = 2;
         let head_dim = 128;
@@ -1687,34 +1813,49 @@ mod tests {
 
         let kc_f16: Vec<u8> = kc_cpu.iter().flat_map(|&v| f16::from_f32(v).to_le_bytes()).collect();
         let vc_f16: Vec<u8> = vc_cpu.iter().flat_map(|&v| f16::from_f32(v).to_le_bytes()).collect();
-        let m_q = ctx.from_f32_slice(&q_vec).unwrap();
+        let m_q = ctx.from_f16_of_f32_slice(&q_vec).unwrap();
         let m_kc = ctx.bind_tensor(&Tensor::from_bytes(kc_f16, vec![n_kv_heads, max_seq, head_dim], DType::F16).unwrap(), &mut cache).unwrap();
         let m_vc = ctx.bind_tensor(&Tensor::from_bytes(vc_f16, vec![n_kv_heads, max_seq, head_dim], DType::F16).unwrap(), &mut cache).unwrap();
         let m_pm = ctx.alloc_f32(n_heads * 32).unwrap();
         let m_pl = ctx.alloc_f32(n_heads * 32).unwrap();
         let m_po = ctx.alloc_f32(n_heads * 32 * head_dim).unwrap();
-        let m_out = ctx.alloc_f32(n_heads * head_dim).unwrap();
+        let m_out = ctx.alloc_f16(n_heads * head_dim).unwrap();
 
         let batch = ctx.begin_batch().unwrap();
         batch.encode_sdpa_decode_splitkv(&m_q, &m_kc, &m_vc, &m_pm, &m_pl, &m_po, &m_out, n_heads, n_kv_heads, head_dim, ctx_len - 1, max_seq);
         batch.commit_and_wait();
 
-        let split_err = out_cpu.iter().zip(m_out.as_f32_slice().iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-        assert!(split_err < 2e-3, "splitkv flashdecoding parity failed: max_err={split_err}");
+        let split_err = out_cpu.iter().zip(m_out.to_f32_vec_from_f16().iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(split_err < 3e-3, "gqa splitkv flashdecoding parity failed: max_err={split_err}");
+
+        // Test Metal 4 FlashAttention-2 Prefill parity vs CPU (seq_len=45 non-multiple of 32, head_dim=128)
+        let p_seq = 45;
+        let q_pre: Vec<f32> = (0..p_seq * n_heads * head_dim).map(|i| ((i as f32) * 0.031).sin() * 0.6).collect();
+        let mut out_pre_cpu = vec![0.0f32; p_seq * n_heads * head_dim];
+        cpu_ops::sdpa_causal(&q_pre, &kc_cpu, &vc_cpu, n_heads, n_kv_heads, head_dim, 0, p_seq, max_seq, &mut out_pre_cpu).unwrap();
+
+        let m_qpre = ctx.from_f16_of_f32_slice(&q_pre).unwrap();
+        let m_opre = ctx.alloc_f16(p_seq * n_heads * head_dim).unwrap();
+        let batch = ctx.begin_batch().unwrap();
+        batch.encode_sdpa_causal(&m_qpre, &m_kc, &m_vc, &m_opre, n_heads, n_kv_heads, head_dim, 0, p_seq, max_seq);
+        batch.commit_and_wait();
+
+        let fa_err = out_pre_cpu.iter().zip(m_opre.to_f32_vec_from_f16().iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(fa_err < 3e-3, "flash_attn_prefill_m4 parity failed: max_err={fa_err}");
     }
 
     #[test]
     fn test_metal_vs_cpu_rms_rope_sdpa_swiglu_argmax() {
         let ctx = MetalContext::new().unwrap();
 
-        // 1. RMSNorm + residual
+        // 1. RMSNorm + residual (F16 I/O)
         let mut hidden_cpu = vec![0.5f32, -1.2, 2.3, 0.7, -0.4, 1.1, 0.2, -0.8];
         let residual = vec![0.1f32, 0.3, -0.5, 0.2, 0.6, -0.1, 0.4, 0.2];
         let w = vec![1.0f32, 0.9, 1.1, 1.2, 0.8, 1.0, 1.05, 0.95];
-        let m_hidden = ctx.from_f32_slice(&hidden_cpu).unwrap();
-        let m_res = ctx.from_f32_slice(&residual).unwrap();
+        let m_hidden = ctx.from_f16_of_f32_slice(&hidden_cpu).unwrap();
+        let m_res = ctx.from_f16_of_f32_slice(&residual).unwrap();
         let m_w = ctx.from_f32_slice(&w).unwrap();
-        let m_out = ctx.alloc_f32(8).unwrap();
+        let m_out = ctx.alloc_f16(8).unwrap();
 
         cpu_ops::add_inplace(&mut hidden_cpu, &residual).unwrap();
         let mut out_cpu = vec![0.0f32; 8];
@@ -1723,8 +1864,8 @@ mod tests {
         let batch = ctx.begin_batch().unwrap();
         batch.encode_rms_norm_residual(&m_hidden, &m_res, &m_w, &m_out, 1, 8, 1e-6);
         batch.commit_and_wait();
-        for (a, b) in out_cpu.iter().zip(m_out.as_f32_slice().iter()) {
-            assert!((a - b).abs() < 1e-5, "rms_norm_residual mismatch: {a} vs {b}");
+        for (a, b) in out_cpu.iter().zip(m_out.to_f32_vec_from_f16().iter()) {
+            assert!((a - b).abs() < 3e-3, "rms_norm_residual mismatch: {a} vs {b}");
         }
 
         // 2. RoPE + KV write + Causal GQA SDPA (head_dim=64, n_heads=4, n_kv_heads=2, seq_len=3)
@@ -1745,13 +1886,13 @@ mod tests {
             .map(|i| ((i as f32) * 0.03).sin())
             .collect();
 
-        let m_q = ctx.from_f32_slice(&q_cpu).unwrap();
-        let m_k = ctx.from_f32_slice(&k_cpu).unwrap();
-        let m_v = ctx.from_f32_slice(&v_cpu).unwrap();
+        let m_q = ctx.from_f16_of_f32_slice(&q_cpu).unwrap();
+        let m_k = ctx.from_f16_of_f32_slice(&k_cpu).unwrap();
+        let m_v = ctx.from_f16_of_f32_slice(&v_cpu).unwrap();
         let m_inv = ctx.from_f32_slice(&inv_freq).unwrap();
         let m_kc = ctx.alloc_f16(n_kv_heads * max_seq_len * head_dim).unwrap();
         let m_vc = ctx.alloc_f16(n_kv_heads * max_seq_len * head_dim).unwrap();
-        let m_attn = ctx.alloc_f32(seq_len * n_heads * head_dim).unwrap();
+        let m_attn = ctx.alloc_f16(seq_len * n_heads * head_dim).unwrap();
 
         cpu_ops::rope_inplace(&mut q_cpu, n_heads, head_dim, 0, seq_len, &inv_freq).unwrap();
         cpu_ops::rope_inplace(&mut k_cpu, n_kv_heads, head_dim, 0, seq_len, &inv_freq).unwrap();
@@ -1811,10 +1952,10 @@ mod tests {
 
         let max_attn_err = attn_cpu
             .iter()
-            .zip(m_attn.as_f32_slice().iter())
+            .zip(m_attn.to_f32_vec_from_f16().iter())
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        assert!(max_attn_err < 2e-3, "sdpa parity failed: max_err={max_attn_err}");
+        assert!(max_attn_err < 3e-3, "sdpa parity failed: max_err={max_attn_err}");
 
         // 3. Fused qmv_mlx_q4_swiglu parity
         let wg = make_q4_weight(64, 128, 64);
@@ -1829,17 +1970,17 @@ mod tests {
         cpu_ops::linear(&x_mlp, 1, &wu, None, &mut u_cpu).unwrap();
         cpu_ops::swiglu_inplace(&mut g_cpu, &u_cpu).unwrap();
 
-        let m_xmlp = ctx.from_f32_slice(&x_mlp).unwrap();
-        let m_swiglu_out = ctx.alloc_f32(64).unwrap();
+        let m_xmlp = ctx.from_f16_of_f32_slice(&x_mlp).unwrap();
+        let m_swiglu_out = ctx.alloc_f16(64).unwrap();
         let batch = ctx.begin_batch().unwrap();
         assert!(batch.try_encode_qmv_swiglu(&m_xmlp, &m_wg, &m_wu, &m_swiglu_out));
         batch.commit_and_wait();
         let max_swiglu_err = g_cpu
             .iter()
-            .zip(m_swiglu_out.as_f32_slice().iter())
-            .map(|(a, b)| (a - b).abs())
+            .zip(m_swiglu_out.to_f32_vec_from_f16().iter())
+            .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
             .fold(0.0f32, f32::max);
-        assert!(max_swiglu_err < 1e-3, "qmv_swiglu parity failed: max_err={max_swiglu_err}");
+        assert!(max_swiglu_err < 5e-3, "qmv_swiglu parity failed: max_rel_err={max_swiglu_err}");
 
         // 4. Argmax
         let mut logits = vec![-2.0f32; 10000];
