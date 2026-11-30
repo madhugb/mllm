@@ -531,6 +531,7 @@ mod tests {
             eos_token_id: None,
             quantization: None,
             rope_scaling: None,
+            ..Default::default()
         };
 
         let det_matrix = |rows: usize, cols: usize, seed: f32| -> WeightMatrix {

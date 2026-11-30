@@ -10,9 +10,11 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
 use mllm_model::{
-    BpeTokenizer, MetalTransformerModel, SpeculativeStrategy, StreamDecoder, TimeInfo,
-    generate_speculative,
+    BpeTokenizer, MetalTransformerModel, ModelConfig, PreprocessedImage, Qwen35MetalModel,
+    SpeculativeStrategy, StreamDecoder, TimeInfo, generate_speculative, preprocess_image_bytes,
+    preprocess_image_path,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -21,9 +23,28 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 static REQ_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Deserialize)]
+pub struct ImageUrlField {
+    pub url: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentPart {
+    Text { text: String },
+    ImageUrl { image_url: ImageUrlField },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum MessageContent {
+    Text(String),
+    Parts(Vec<ContentPart>),
+}
+
+#[derive(Debug, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
-    pub content: String,
+    pub content: MessageContent,
 }
 
 #[derive(Debug, Deserialize)]
@@ -98,11 +119,36 @@ enum EngineEvent {
 
 struct EngineJob {
     messages: Vec<(String, String)>,
+    image_urls: Vec<String>,
     max_tokens: usize,
     temperature: f32,
     top_p: f32,
     seed: u64,
     tx: mpsc::UnboundedSender<EngineEvent>,
+}
+
+enum LoadedServerModel {
+    Dense(MetalTransformerModel, Option<MetalTransformerModel>),
+    Qwen35(Qwen35MetalModel),
+}
+
+fn decode_image_url(
+    url: &str,
+    vcfg: &mllm_model::config::VisionConfig,
+    pp: &mllm_model::config::PreprocessorConfig,
+) -> std::result::Result<PreprocessedImage, String> {
+    if let Some(rest) = url.strip_prefix("data:") {
+        let (_, b64) = rest
+            .split_once("base64,")
+            .ok_or_else(|| "data: URL must contain base64,".to_string())?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .map_err(|e| format!("invalid base64 image: {e}"))?;
+        preprocess_image_bytes(&bytes, vcfg, pp).map_err(|e| e.to_string())
+    } else {
+        let path = url.strip_prefix("file://").unwrap_or(url);
+        preprocess_image_path(std::path::Path::new(path), vcfg, pp).map_err(|e| e.to_string())
+    }
 }
 
 struct AppState {
@@ -155,35 +201,51 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
 
     // Dedicated Metal GPU worker thread (keeps !Send Metal handles owned cleanly on one thread).
     std::thread::spawn(move || {
-        let init = (|| -> std::result::Result<(MetalTransformerModel, Option<MetalTransformerModel>, BpeTokenizer, Vec<u32>, String), String> {
+        let init = (|| -> std::result::Result<(LoadedServerModel, BpeTokenizer, Vec<u32>, String), String> {
             let t0 = Instant::now();
             let tokenizer = BpeTokenizer::from_dir(&model_dir).map_err(|e| e.to_string())?;
-            let model = MetalTransformerModel::load_from_dir(&model_dir).map_err(|e| e.to_string())?;
-            let draft = if let Some(dd) = &draft_dir {
-                Some(MetalTransformerModel::load_from_dir(dd).map_err(|e| e.to_string())?)
+            let probe = ModelConfig::from_dir(&model_dir).map_err(|e| e.to_string())?;
+            if probe.is_qwen3_5() {
+                let model = Qwen35MetalModel::load_from_dir(&model_dir).map_err(|e| e.to_string())?;
+                let eos_ids = collect_eos_ids(&model.config, &tokenizer);
+                let summary = format!(
+                    "{} on {} ({:.1} MB active / {:.1} GB total weights, vision: {}) loaded in {:.1} ms",
+                    model.config.model_type,
+                    model.device_name(),
+                    model.active_weight_bytes() as f64 / (1024.0 * 1024.0),
+                    model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+                    model.has_vision(),
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+                Ok((LoadedServerModel::Qwen35(model), tokenizer, eos_ids, summary))
             } else {
-                None
-            };
-            let eos_ids = collect_eos_ids(&model.config, &tokenizer);
-            let spec_desc = if draft.is_some() {
-                format!("draft-model (k={draft_k})")
-            } else if ngram {
-                format!("n-gram (k={draft_k})")
-            } else {
-                "standard".to_string()
-            };
-            let summary = format!(
-                "{} on {} ({:.1} MB active weights, speculative: {}) loaded in {:.1} ms",
-                model.config.model_type,
-                model.device_name(),
-                model.active_weight_bytes() as f64 / (1024.0 * 1024.0),
-                spec_desc,
-                t0.elapsed().as_secs_f64() * 1000.0
-            );
-            Ok((model, draft, tokenizer, eos_ids, summary))
+                let model = MetalTransformerModel::load_from_dir(&model_dir).map_err(|e| e.to_string())?;
+                let draft = if let Some(dd) = &draft_dir {
+                    Some(MetalTransformerModel::load_from_dir(dd).map_err(|e| e.to_string())?)
+                } else {
+                    None
+                };
+                let eos_ids = collect_eos_ids(&model.config, &tokenizer);
+                let spec_desc = if draft.is_some() {
+                    format!("draft-model (k={draft_k})")
+                } else if ngram {
+                    format!("n-gram (k={draft_k})")
+                } else {
+                    "standard".to_string()
+                };
+                let summary = format!(
+                    "{} on {} ({:.1} MB active weights, speculative: {}) loaded in {:.1} ms",
+                    model.config.model_type,
+                    model.device_name(),
+                    model.active_weight_bytes() as f64 / (1024.0 * 1024.0),
+                    spec_desc,
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+                Ok((LoadedServerModel::Dense(model, draft), tokenizer, eos_ids, summary))
+            }
         })();
 
-        let (mut model, mut draft_model, tokenizer, eos_ids, summary) = match init {
+        let (mut loaded, tokenizer, eos_ids, summary) = match init {
             Ok(v) => v,
             Err(e) => {
                 let _ = ready_tx.send(Err(e));
@@ -193,18 +255,6 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
         let _ = ready_tx.send(Ok(summary));
 
         while let Some(job) = job_rx.blocking_recv() {
-            let msg_refs: Vec<(&str, &str)> = job
-                .messages
-                .iter()
-                .map(|(r, c)| (r.as_str(), c.as_str()))
-                .collect();
-            let prompt_str = tokenizer.format_messages(&model.config.model_type, &msg_refs);
-            let prompt_tokens = tokenizer.encode(&prompt_str);
-            if prompt_tokens.is_empty() {
-                let _ = job.tx.send(EngineEvent::Error("encoded prompt is empty".into()));
-                continue;
-            }
-
             let mut decoder = StreamDecoder::new(&tokenizer, true);
             let tx_clone = job.tx.clone();
             let mut on_tok = |tok: u32| {
@@ -214,40 +264,103 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
 
-            let res = if let Some(draft) = draft_model.as_mut() {
-                generate_speculative(
-                    &mut model,
-                    SpeculativeStrategy::DraftModel { draft, draft_k },
-                    &prompt_tokens,
-                    job.max_tokens,
-                    job.temperature,
-                    job.top_p,
-                    job.seed,
-                    &eos_ids,
-                    &mut on_tok,
-                )
-            } else if ngram {
-                generate_speculative(
-                    &mut model,
-                    SpeculativeStrategy::NGram { draft_k },
-                    &prompt_tokens,
-                    job.max_tokens,
-                    job.temperature,
-                    job.top_p,
-                    job.seed,
-                    &eos_ids,
-                    &mut on_tok,
-                )
-            } else {
-                model.generate(
-                    &prompt_tokens,
-                    job.max_tokens,
-                    job.temperature,
-                    job.top_p,
-                    job.seed,
-                    &eos_ids,
-                    &mut on_tok,
-                )
+            let res: std::result::Result<TimeInfo, String> = match &mut loaded {
+                LoadedServerModel::Qwen35(model) => (|| {
+                    let mut pre_imgs = Vec::with_capacity(job.image_urls.len());
+                    if !job.image_urls.is_empty() {
+                        let vcfg = model
+                            .config
+                            .vision_config
+                            .as_ref()
+                            .ok_or_else(|| "model has no vision_config".to_string())?;
+                        let pp = model.config.preprocessor.clone().unwrap_or_default();
+                        for url in &job.image_urls {
+                            pre_imgs.push(decode_image_url(url, vcfg, &pp)?);
+                        }
+                    }
+                    let sys = job
+                        .messages
+                        .iter()
+                        .find(|(r, _)| r == "system")
+                        .map(|(_, c)| c.as_str());
+                    let user_text = job
+                        .messages
+                        .iter()
+                        .filter(|(r, _)| r != "system")
+                        .map(|(_, c)| c.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let (prompt_tokens, _) = model
+                        .build_prompt_tokens(&tokenizer, sys, &user_text, &pre_imgs, false)
+                        .map_err(|e| e.to_string())?;
+                    if prompt_tokens.is_empty() {
+                        return Err("encoded prompt is empty".into());
+                    }
+                    let (info, _) = model
+                        .generate_multimodal(
+                            &prompt_tokens,
+                            &pre_imgs,
+                            job.max_tokens,
+                            job.temperature,
+                            job.top_p,
+                            job.seed,
+                            &eos_ids,
+                            &mut on_tok,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    Ok(info)
+                })(),
+                LoadedServerModel::Dense(model, draft_model) => (|| {
+                    if !job.image_urls.is_empty() {
+                        return Err("loaded dense model does not support image_url inputs".into());
+                    }
+                    let msg_refs: Vec<(&str, &str)> = job
+                        .messages
+                        .iter()
+                        .map(|(r, c)| (r.as_str(), c.as_str()))
+                        .collect();
+                    let prompt_str = tokenizer.format_messages(&model.config.model_type, &msg_refs);
+                    let prompt_tokens = tokenizer.encode(&prompt_str);
+                    if prompt_tokens.is_empty() {
+                        return Err("encoded prompt is empty".into());
+                    }
+                    let out = if let Some(draft) = draft_model.as_mut() {
+                        generate_speculative(
+                            model,
+                            SpeculativeStrategy::DraftModel { draft, draft_k },
+                            &prompt_tokens,
+                            job.max_tokens,
+                            job.temperature,
+                            job.top_p,
+                            job.seed,
+                            &eos_ids,
+                            &mut on_tok,
+                        )
+                    } else if ngram {
+                        generate_speculative(
+                            model,
+                            SpeculativeStrategy::NGram { draft_k },
+                            &prompt_tokens,
+                            job.max_tokens,
+                            job.temperature,
+                            job.top_p,
+                            job.seed,
+                            &eos_ids,
+                            &mut on_tok,
+                        )
+                    } else {
+                        model.generate(
+                            &prompt_tokens,
+                            job.max_tokens,
+                            job.temperature,
+                            job.top_p,
+                            job.seed,
+                            &eos_ids,
+                            &mut on_tok,
+                        )
+                    };
+                    out.map_err(|e| e.to_string())
+                })(),
             };
 
             let tail = decoder.flush();
@@ -260,7 +373,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
                     let _ = job.tx.send(EngineEvent::Done(info));
                 }
                 Err(e) => {
-                    let _ = job.tx.send(EngineEvent::Error(e.to_string()));
+                    let _ = job.tx.send(EngineEvent::Error(e));
                 }
             }
         }
@@ -330,13 +443,35 @@ async fn chat_completions_handler(
     let model_name = req.model.unwrap_or_else(|| state.model_id.clone());
     let enqueued_at = Instant::now();
 
+    let mut messages = Vec::with_capacity(req.messages.len());
+    let mut image_urls = Vec::new();
+    for m in req.messages {
+        match m.content {
+            MessageContent::Text(s) => messages.push((m.role, s)),
+            MessageContent::Parts(parts) => {
+                let mut text_buf = String::new();
+                for part in parts {
+                    match part {
+                        ContentPart::Text { text } => {
+                            if !text_buf.is_empty() {
+                                text_buf.push('\n');
+                            }
+                            text_buf.push_str(&text);
+                        }
+                        ContentPart::ImageUrl { image_url } => {
+                            image_urls.push(image_url.url);
+                        }
+                    }
+                }
+                messages.push((m.role, text_buf));
+            }
+        }
+    }
+
     let (tx, mut rx) = mpsc::unbounded_channel::<EngineEvent>();
     let job = EngineJob {
-        messages: req
-            .messages
-            .into_iter()
-            .map(|m| (m.role, m.content))
-            .collect(),
+        messages,
+        image_urls,
         max_tokens: req.max_tokens,
         temperature: req.temperature,
         top_p: req.top_p,

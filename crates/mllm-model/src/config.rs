@@ -45,6 +45,33 @@ fn default_rope_theta() -> f32 {
 fn default_max_pos() -> usize {
     4096
 }
+fn default_true() -> bool {
+    true
+}
+fn default_full_attn_interval() -> usize {
+    4
+}
+fn default_linear_conv_kernel_dim() -> usize {
+    4
+}
+fn default_partial_rotary_factor() -> f32 {
+    1.0
+}
+fn default_mrope_section() -> Vec<usize> {
+    vec![11, 11, 10]
+}
+fn default_vision_in_channels() -> usize {
+    3
+}
+fn default_vision_patch_size() -> usize {
+    16
+}
+fn default_vision_spatial_merge_size() -> usize {
+    2
+}
+fn default_vision_temporal_patch_size() -> usize {
+    2
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RopeScalingConfig {
@@ -57,15 +84,105 @@ pub struct RopeScalingConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct RopeParametersConfig {
+    #[serde(default = "default_rope_theta")]
+    pub rope_theta: f32,
+    #[serde(default = "default_partial_rotary_factor")]
+    pub partial_rotary_factor: f32,
+    #[serde(default = "default_mrope_section")]
+    pub mrope_section: Vec<usize>,
+    #[serde(default)]
+    pub mrope_interleaved: bool,
+    pub rope_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct VisionConfig {
+    #[serde(default)]
+    pub model_type: String,
+    pub depth: usize,
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_heads: usize,
+    pub num_position_embeddings: usize,
+    pub out_hidden_size: usize,
+    #[serde(default = "default_vision_in_channels")]
+    pub in_channels: usize,
+    #[serde(default = "default_vision_patch_size")]
+    pub patch_size: usize,
+    #[serde(default = "default_vision_spatial_merge_size")]
+    pub spatial_merge_size: usize,
+    #[serde(default = "default_vision_temporal_patch_size")]
+    pub temporal_patch_size: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PreprocessorSize {
+    #[serde(default = "default_shortest_edge")]
+    pub shortest_edge: usize,
+    #[serde(default = "default_longest_edge")]
+    pub longest_edge: usize,
+}
+
+fn default_shortest_edge() -> usize {
+    65536
+}
+fn default_longest_edge() -> usize {
+    1_048_576
+}
+fn default_image_mean() -> [f32; 3] {
+    [0.5, 0.5, 0.5]
+}
+fn default_image_std() -> [f32; 3] {
+    [0.5, 0.5, 0.5]
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PreprocessorConfig {
+    #[serde(default = "default_vision_patch_size")]
+    pub patch_size: usize,
+    #[serde(default = "default_vision_temporal_patch_size")]
+    pub temporal_patch_size: usize,
+    #[serde(default = "default_vision_spatial_merge_size")]
+    pub merge_size: usize,
+    #[serde(default = "default_image_mean")]
+    pub image_mean: [f32; 3],
+    #[serde(default = "default_image_std")]
+    pub image_std: [f32; 3],
+    pub size: Option<PreprocessorSize>,
+}
+
+impl Default for PreprocessorConfig {
+    fn default() -> Self {
+        Self {
+            patch_size: 16,
+            temporal_patch_size: 2,
+            merge_size: 2,
+            image_mean: [0.5, 0.5, 0.5],
+            image_std: [0.5, 0.5, 0.5],
+            size: Some(PreprocessorSize {
+                shortest_edge: 65536,
+                longest_edge: 1_048_576,
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct ModelConfig {
     #[serde(default)]
     pub model_type: String,
+    #[serde(default)]
     pub hidden_size: usize,
+    #[serde(default)]
     pub intermediate_size: usize,
+    #[serde(default)]
     pub num_hidden_layers: usize,
+    #[serde(default)]
     pub num_attention_heads: usize,
     pub num_key_value_heads: Option<usize>,
     pub head_dim: Option<usize>,
+    #[serde(default)]
     pub vocab_size: usize,
     #[serde(default = "default_rms_norm_eps")]
     pub rms_norm_eps: f32,
@@ -80,6 +197,45 @@ pub struct ModelConfig {
     #[serde(alias = "quantization_config")]
     pub quantization: Option<QuantizationConfig>,
     pub rope_scaling: Option<RopeScalingConfig>,
+    pub rope_parameters: Option<RopeParametersConfig>,
+
+    // Qwen 3.5 hybrid linear-attention + MoE + multimodal fields
+    #[serde(default)]
+    pub layer_types: Vec<String>,
+    #[serde(default = "default_full_attn_interval")]
+    pub full_attention_interval: usize,
+    #[serde(default)]
+    pub attn_output_gate: bool,
+    #[serde(default = "default_linear_conv_kernel_dim")]
+    pub linear_conv_kernel_dim: usize,
+    #[serde(default)]
+    pub linear_key_head_dim: usize,
+    #[serde(default)]
+    pub linear_num_key_heads: usize,
+    #[serde(default)]
+    pub linear_num_value_heads: usize,
+    #[serde(default)]
+    pub linear_value_head_dim: usize,
+    #[serde(default)]
+    pub num_experts: usize,
+    #[serde(default)]
+    pub num_experts_per_tok: usize,
+    #[serde(default)]
+    pub moe_intermediate_size: usize,
+    #[serde(default)]
+    pub shared_expert_intermediate_size: usize,
+    #[serde(default = "default_true")]
+    pub norm_topk_prob: bool,
+
+    // Multimodal / Vision fields
+    pub vision_config: Option<VisionConfig>,
+    pub image_token_id: Option<u32>,
+    pub video_token_id: Option<u32>,
+    pub vision_start_token_id: Option<u32>,
+    pub vision_end_token_id: Option<u32>,
+
+    #[serde(skip)]
+    pub preprocessor: Option<PreprocessorConfig>,
 }
 
 impl ModelConfig {
@@ -88,13 +244,99 @@ impl ModelConfig {
         let text = fs::read_to_string(&path).map_err(|e| {
             ModelError::InvalidConfig(format!("failed to read {}: {e}", path.display()))
         })?;
-        let cfg: Self = serde_json::from_str(&text)?;
+        let raw: serde_json::Value = serde_json::from_str(&text)?;
+
+        let mut cfg: Self = if let Some(text_cfg) = raw.get("text_config") {
+            let mut inner: Self = serde_json::from_value(text_cfg.clone())?;
+            if let Some(mt) = raw.get("model_type").and_then(|v| v.as_str()) {
+                inner.model_type = mt.to_string();
+            }
+            if let Some(q) = raw.get("quantization").or_else(|| raw.get("quantization_config")) {
+                if inner.quantization.is_none() {
+                    inner.quantization = serde_json::from_value(q.clone()).ok();
+                }
+            }
+            if let Some(eos) = raw.get("eos_token_id") {
+                if let Ok(parsed_eos) = serde_json::from_value::<EosTokenId>(eos.clone()) {
+                    inner.eos_token_id = Some(parsed_eos);
+                }
+            }
+            if let Some(tie) = raw.get("tie_word_embeddings").and_then(|v| v.as_bool()) {
+                inner.tie_word_embeddings = tie;
+            }
+            if let Some(vc) = raw.get("vision_config") {
+                inner.vision_config = serde_json::from_value(vc.clone()).ok();
+            }
+            inner.image_token_id = raw
+                .get("image_token_id")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32);
+            inner.video_token_id = raw
+                .get("video_token_id")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32);
+            inner.vision_start_token_id = raw
+                .get("vision_start_token_id")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32);
+            inner.vision_end_token_id = raw
+                .get("vision_end_token_id")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32);
+            inner
+        } else {
+            serde_json::from_value(raw)?
+        };
+
+        if let Some(rp) = &cfg.rope_parameters {
+            cfg.rope_theta = rp.rope_theta;
+        }
+
+        let pp_path = model_dir.join("preprocessor_config.json");
+        if pp_path.exists() {
+            if let Ok(pp_text) = fs::read_to_string(&pp_path) {
+                cfg.preprocessor = serde_json::from_str(&pp_text).ok();
+            }
+        }
+
         if cfg.hidden_size == 0 || cfg.num_hidden_layers == 0 || cfg.num_attention_heads == 0 {
             return Err(ModelError::InvalidConfig(
                 "hidden_size, num_hidden_layers, and num_attention_heads must be > 0".into(),
             ));
         }
         Ok(cfg)
+    }
+
+    pub fn is_qwen3_5(&self) -> bool {
+        self.model_type.starts_with("qwen3_5") || !self.layer_types.is_empty()
+    }
+
+    pub fn is_linear_layer(&self, layer_idx: usize) -> bool {
+        if let Some(lt) = self.layer_types.get(layer_idx) {
+            lt == "linear_attention"
+        } else if self.is_qwen3_5() {
+            (layer_idx + 1) % self.full_attention_interval.max(1) != 0
+        } else {
+            false
+        }
+    }
+
+    pub fn rotary_dim(&self) -> usize {
+        let hd = self.head_dim();
+        if let Some(rp) = &self.rope_parameters {
+            ((hd as f32) * rp.partial_rotary_factor).round() as usize
+        } else {
+            hd
+        }
+    }
+
+    pub fn mrope_section(&self) -> [usize; 3] {
+        if let Some(rp) = &self.rope_parameters {
+            if rp.mrope_section.len() >= 3 {
+                return [rp.mrope_section[0], rp.mrope_section[1], rp.mrope_section[2]];
+            }
+        }
+        [11, 11, 10]
     }
 
     pub fn num_kv_heads(&self) -> usize {

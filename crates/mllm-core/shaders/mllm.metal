@@ -1842,6 +1842,25 @@ kernel void flash_attn_prefill_m4_d128(
     threadgroup float row_alpha[32];
     flash_attn_prefill_m4_impl<128>(q, k_cache, v_cache, out, p, Ss, Ps, row_m, row_l, row_alpha, tgid, tid, lane, sg_id);
 }
+
+kernel void flash_attn_prefill_m4_d256(
+    const device half* q             [[buffer(0)]],
+    const device half* k_cache       [[buffer(1)]],
+    const device half* v_cache       [[buffer(2)]],
+    device half* out                 [[buffer(3)]],
+    constant SdpaParams& p           [[buffer(4)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]],
+    uint sg_id                       [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float Ss[32 * 32];
+    threadgroup half Ps[32 * 32];
+    threadgroup float row_m[32];
+    threadgroup float row_l[32];
+    threadgroup float row_alpha[32];
+    flash_attn_prefill_m4_impl<256>(q, k_cache, v_cache, out, p, Ss, Ps, row_m, row_l, row_alpha, tgid, tid, lane, sg_id);
+}
 #endif
 
 /// GQA-Grouped Multi-Threadgroup Split-KV FlashDecoding (Stage 1: seq_len == 1).
@@ -2120,4 +2139,926 @@ kernel void argmax_stage2(
     if (tid == 0u) {
         out_tokens[row] = s_idxs[0];
     }
+}
+
+// ============================================================================
+// 9. Qwen 3.5 Hybrid Kernels: Gated Attention, Interleaved M-RoPE,
+//    Gated DeltaNet (Causal Conv1d + L2-Norm + State Recurrence + Gated RMSNorm),
+//    Sparse 256-Expert MoE (Router Top-K + Stacked Q4 SwiGLU + Weighted Down),
+//    and Multimodal Vision Tower (LayerNorm + BF16 M5 GEMM + 2D RoPE Attn + GELU)
+// ============================================================================
+
+struct SplitQGateParams {
+    uint seq_len;
+    uint n_heads;
+    uint head_dim;
+};
+
+/// Splits interleaved q_proj output [S, H, 2*D] into q [S, H, D] and gate [S, H, D].
+kernel void split_q_and_gate(
+    const device half* q_and_gate    [[buffer(0)]],
+    device half* q_out               [[buffer(1)]],
+    device half* gate_out            [[buffer(2)]],
+    constant SplitQGateParams& p     [[buffer(3)]],
+    uint3 gid                        [[thread_position_in_grid]]
+) {
+    uint d = gid.x;
+    uint h = gid.y;
+    uint t = gid.z;
+    if (d >= p.head_dim || h >= p.n_heads || t >= p.seq_len) return;
+    uint src_head_base = (t * p.n_heads + h) * (p.head_dim * 2u);
+    uint dst_idx = (t * p.n_heads + h) * p.head_dim + d;
+    q_out[dst_idx] = q_and_gate[src_head_base + d];
+    gate_out[dst_idx] = q_and_gate[src_head_base + p.head_dim + d];
+}
+
+/// Elementwise `x[i] *= sigmoid(gate[i])` in FP32, storing F16.
+kernel void mul_sigmoid_inplace(
+    device half* x                   [[buffer(0)]],
+    const device half* gate          [[buffer(1)]],
+    constant uint& count             [[buffer(2)]],
+    uint gid                         [[thread_position_in_grid]]
+) {
+    if (gid < count) {
+        float g = float(gate[gid]);
+        float s = 1.0f / (1.0f + fast::exp(-g));
+        x[gid] = half(float(x[gid]) * s);
+    }
+}
+
+struct MRopeParams {
+    uint n_heads;
+    uint head_dim;
+    uint rotary_dim;
+    uint start_pos;
+    uint seq_len;
+    uint max_seq_len;
+};
+
+/// Partial interleaved M-RoPE on Q [S, n_heads, head_dim] in-place.
+/// `position_ids` has shape [3, seq_len] (t, h, w axes); `selector` has length rotary_dim/2 (values 0,1,2).
+kernel void mrope_partial_inplace(
+    device half* x                   [[buffer(0)]],
+    const device int* position_ids   [[buffer(1)]],
+    const device uint* selector      [[buffer(2)]],
+    const device float* inv_freq     [[buffer(3)]],
+    constant MRopeParams& p          [[buffer(4)]],
+    uint3 gid                        [[thread_position_in_grid]]
+) {
+    uint half_rot = p.rotary_dim / 2u;
+    uint i = gid.x;
+    uint h = gid.y;
+    uint t = gid.z;
+    if (i >= half_rot || h >= p.n_heads || t >= p.seq_len) return;
+
+    uint axis = selector[i];
+    float pos = float(position_ids[axis * p.seq_len + t]);
+    float angle = pos * inv_freq[i];
+    float c = cos(angle);
+    float s = sin(angle);
+
+    uint base = (t * p.n_heads + h) * p.head_dim;
+    float x0 = float(x[base + i]);
+    float x1 = float(x[base + i + half_rot]);
+    x[base + i]            = half(x0 * c - x1 * s);
+    x[base + i + half_rot] = half(x1 * c + x0 * s);
+}
+
+/// Fused Partial Interleaved M-RoPE on K + F16 KV Cache Write (handles rotary_dim <= head_dim).
+/// Grid: (head_dim, n_kv_heads, seq_len).
+kernel void mrope_k_and_kv_write(
+    const device half* k_in          [[buffer(0)]],
+    const device half* v_in          [[buffer(1)]],
+    device half* k_cache             [[buffer(2)]],
+    device half* v_cache             [[buffer(3)]],
+    const device int* position_ids   [[buffer(4)]],
+    const device uint* selector      [[buffer(5)]],
+    const device float* inv_freq     [[buffer(6)]],
+    constant MRopeParams& p          [[buffer(7)]],
+    uint3 gid                        [[thread_position_in_grid]]
+) {
+    uint d = gid.x;
+    uint h = gid.y;
+    uint t = gid.z;
+    if (d >= p.head_dim || h >= p.n_heads || t >= p.seq_len) return;
+
+    uint pos_cache = p.start_pos + t;
+    uint src_base = (t * p.n_heads + h) * p.head_dim;
+    uint dst_base = (h * p.max_seq_len + pos_cache) * p.head_dim;
+
+    v_cache[dst_base + d] = v_in[src_base + d];
+
+    uint half_rot = p.rotary_dim / 2u;
+    if (d < half_rot) {
+        uint axis = selector[d];
+        float pos = float(position_ids[axis * p.seq_len + t]);
+        float angle = pos * inv_freq[d];
+        float c = cos(angle);
+        float s = sin(angle);
+        float k0 = float(k_in[src_base + d]);
+        float k1 = float(k_in[src_base + d + half_rot]);
+        k_cache[dst_base + d]            = half(k0 * c - k1 * s);
+        k_cache[dst_base + d + half_rot] = half(k1 * c + k0 * s);
+    } else if (d >= p.rotary_dim) {
+        k_cache[dst_base + d] = k_in[src_base + d];
+    }
+}
+
+struct Conv1dSplitParams {
+    uint seq_len;
+    uint conv_dim;
+    uint key_dim;
+    uint value_dim;
+    uint kernel_size;
+};
+
+/// Causal depthwise Conv1d (kernel_size=4) + SiLU + Split into Q, K, V, updating conv_state [3, conv_dim] in-place.
+/// 1 thread per channel `ch in 0..conv_dim`.
+kernel void causal_conv1d_silu_split(
+    const device half* qkv_in        [[buffer(0)]],
+    device half* conv_state          [[buffer(1)]],
+    const device float* conv_weight  [[buffer(2)]],
+    device half* q_out               [[buffer(3)]],
+    device half* k_out               [[buffer(4)]],
+    device half* v_out               [[buffer(5)]],
+    constant Conv1dSplitParams& p    [[buffer(6)]],
+    uint ch                          [[thread_position_in_grid]]
+) {
+    if (ch >= p.conv_dim) return;
+
+    float s0 = float(conv_state[0u * p.conv_dim + ch]);
+    float s1 = float(conv_state[1u * p.conv_dim + ch]);
+    float s2 = float(conv_state[2u * p.conv_dim + ch]);
+
+    uint wb = ch * 4u;
+    float w0 = conv_weight[wb + 0u];
+    float w1 = conv_weight[wb + 1u];
+    float w2 = conv_weight[wb + 2u];
+    float w3 = conv_weight[wb + 3u];
+
+    for (uint t = 0u; t < p.seq_len; ++t) {
+        float x_cur = float(qkv_in[t * p.conv_dim + ch]);
+        float val = fma(s0, w0, fma(s1, w1, fma(s2, w2, x_cur * w3)));
+        val = val / (1.0f + fast::exp(-val));
+        half hval = half(val);
+
+        if (ch < p.key_dim) {
+            q_out[t * p.key_dim + ch] = hval;
+        } else if (ch < p.key_dim * 2u) {
+            k_out[t * p.key_dim + (ch - p.key_dim)] = hval;
+        } else {
+            v_out[t * p.value_dim + (ch - p.key_dim * 2u)] = hval;
+        }
+
+        s0 = s1;
+        s1 = s2;
+        s2 = x_cur;
+    }
+
+    conv_state[0u * p.conv_dim + ch] = half(s0);
+    conv_state[1u * p.conv_dim + ch] = half(s1);
+    conv_state[2u * p.conv_dim + ch] = half(s2);
+}
+
+struct L2NormQkParams {
+    uint seq_len;
+    uint num_k_heads;
+    uint head_k_dim;
+    float q_scale;
+};
+
+/// L2-normalizes DeltaNet Q (with 1/sqrt(Dk) scale) and K (unit norm) per head.
+/// Grid: (num_k_heads, seq_len, 2), TG: (32, 1, 1).
+kernel void l2_norm_qk_deltanet(
+    device half* q                   [[buffer(0)]],
+    device half* k                   [[buffer(1)]],
+    constant L2NormQkParams& p       [[buffer(2)]],
+    uint3 tgid                       [[threadgroup_position_in_grid]],
+    uint lane                        [[thread_index_in_simdgroup]]
+) {
+    uint hk = tgid.x;
+    uint t = tgid.y;
+    uint is_k = tgid.z;
+    if (hk >= p.num_k_heads || t >= p.seq_len) return;
+
+    device half* buf = (is_k == 0u) ? q : k;
+    float mult = (is_k == 0u) ? p.q_scale : 1.0f;
+    uint base = (t * p.num_k_heads + hk) * p.head_k_dim;
+
+    float sum_sq = 0.0f;
+    for (uint i = lane; i < p.head_k_dim; i += 32u) {
+        float v = float(buf[base + i]);
+        sum_sq = fma(v, v, sum_sq);
+    }
+    sum_sq = simd_sum(sum_sq);
+    float inv = rsqrt(sum_sq + 1e-6f) * mult;
+    for (uint i = lane; i < p.head_k_dim; i += 32u) {
+        buf[base + i] = half(float(buf[base + i]) * inv);
+    }
+}
+
+struct DeltaNetParams {
+    uint seq_len;
+    uint num_k_heads;
+    uint num_v_heads;
+    uint head_k_dim;
+    uint head_v_dim;
+};
+
+/// Exact Qwen 3.5 Gated DeltaNet state recurrence (prefill & decode, FP32 state in registers).
+/// Grid: (1, Dv/4, Hv), TG: (32, 4, 1) -> 1 simdgroup per (hv, dv) state row (Dk=128 -> 4 floats/lane).
+kernel void gated_delta_recurrence(
+    const device half* q             [[buffer(0)]],
+    const device half* k             [[buffer(1)]],
+    const device half* v             [[buffer(2)]],
+    const device half* a_in          [[buffer(3)]],
+    const device half* b_in          [[buffer(4)]],
+    const device float* a_log        [[buffer(5)]],
+    const device float* dt_bias      [[buffer(6)]],
+    device float* state_io           [[buffer(7)]],
+    device half* y_out               [[buffer(8)]],
+    constant DeltaNetParams& p       [[buffer(9)]],
+    uint3 tgid                       [[threadgroup_position_in_grid]],
+    uint3 tid_v                      [[thread_position_in_threadgroup]]
+) {
+    uint lane = tid_v.x;              // 0..31
+    uint dv = tgid.y * 4u + tid_v.y;  // 0..Dv-1
+    uint hv = tgid.z;                 // 0..Hv-1
+    if (dv >= p.head_v_dim || hv >= p.num_v_heads) return;
+
+    uint hk = hv / (p.num_v_heads / p.num_k_heads);
+    uint dk = p.head_k_dim;
+    uint n_per_t = dk / 32u;          // 4 for Dk=128
+
+    device float* s_row = state_io + (hv * p.head_v_dim + dv) * dk;
+    float st[8];
+    for (uint i = 0u; i < n_per_t; ++i) {
+        st[i] = s_row[lane * n_per_t + i];
+    }
+
+    float neg_exp_a = -exp(a_log[hv]);
+    float dt_b = dt_bias[hv];
+
+    const device half* q_ptr = q + hk * dk;
+    const device half* k_ptr = k + hk * dk;
+    const device half* v_ptr = v + hv * p.head_v_dim;
+    device half* y_ptr = y_out + hv * p.head_v_dim;
+    const device half* a_ptr = a_in + hv;
+    const device half* b_ptr = b_in + hv;
+
+    uint qk_stride = p.num_k_heads * dk;
+    uint v_stride  = p.num_v_heads * p.head_v_dim;
+
+    for (uint t = 0u; t < p.seq_len; ++t) {
+        float av = float(a_ptr[0]) + dt_b;
+        float sp = (av > 20.0f) ? av : log(1.0f + exp(av));
+        float g = exp(neg_exp_a * sp);
+        float beta = 1.0f / (1.0f + exp(-float(b_ptr[0])));
+
+        float kv_mem = 0.0f;
+        for (uint i = 0u; i < n_per_t; ++i) {
+            uint s_idx = lane * n_per_t + i;
+            st[i] *= g;
+            kv_mem = fma(st[i], float(k_ptr[s_idx]), kv_mem);
+        }
+        kv_mem = simd_sum(kv_mem);
+
+        float delta = (float(v_ptr[dv]) - kv_mem) * beta;
+
+        float out_v = 0.0f;
+        for (uint i = 0u; i < n_per_t; ++i) {
+            uint s_idx = lane * n_per_t + i;
+            st[i] = fma(float(k_ptr[s_idx]), delta, st[i]);
+            out_v = fma(st[i], float(q_ptr[s_idx]), out_v);
+        }
+        out_v = simd_sum(out_v);
+        if (lane == 0u) {
+            y_ptr[dv] = half(out_v);
+        }
+
+        q_ptr += qk_stride;
+        k_ptr += qk_stride;
+        v_ptr += v_stride;
+        y_ptr += v_stride;
+        a_ptr += p.num_v_heads;
+        b_ptr += p.num_v_heads;
+    }
+
+    for (uint i = 0u; i < n_per_t; ++i) {
+        s_row[lane * n_per_t + i] = st[i];
+    }
+}
+
+struct GatedRmsNormParams {
+    uint seq_len;
+    uint num_heads;
+    uint head_dim;
+    float eps;
+};
+
+/// Qwen3_5RMSNormGated: per-head RMSNorm(x, weight, eps) * silu(z) in FP32 -> F16.
+/// Grid: (num_heads, seq_len, 1), TG: (32, 1, 1).
+kernel void rms_norm_gated_silu(
+    const device half* x             [[buffer(0)]],
+    const device half* z             [[buffer(1)]],
+    const device float* weight       [[buffer(2)]],
+    device half* out                 [[buffer(3)]],
+    constant GatedRmsNormParams& p   [[buffer(4)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint lane                        [[thread_index_in_simdgroup]]
+) {
+    uint h = tgid.x;
+    uint t = tgid.y;
+    if (h >= p.num_heads || t >= p.seq_len) return;
+
+    uint base = (t * p.num_heads + h) * p.head_dim;
+    float sum_sq = 0.0f;
+    for (uint i = lane; i < p.head_dim; i += 32u) {
+        float v = float(x[base + i]);
+        sum_sq = fma(v, v, sum_sq);
+    }
+    sum_sq = simd_sum(sum_sq);
+    float inv_rms = rsqrt(sum_sq / float(p.head_dim) + p.eps);
+
+    for (uint i = lane; i < p.head_dim; i += 32u) {
+        float xn = float(x[base + i]) * inv_rms * weight[i];
+        float zg = float(z[base + i]);
+        float silu_z = zg / (1.0f + fast::exp(-zg));
+        out[base + i] = half(xn * silu_z);
+    }
+}
+
+struct MoeRouterParams {
+    uint seq_len;
+    uint num_experts;
+    uint top_k;
+    uint norm_topk_prob;
+};
+
+/// Softmax + Top-K router selection (1 simdgroup per token, supports up to 512 experts).
+kernel void moe_router_topk(
+    const device float* logits       [[buffer(0)]],
+    device uint* topk_ids            [[buffer(1)]],
+    device float* topk_weights       [[buffer(2)]],
+    constant MoeRouterParams& p      [[buffer(3)]],
+    uint t                           [[threadgroup_position_in_grid]],
+    uint lane                        [[thread_index_in_simdgroup]]
+) {
+    if (t >= p.seq_len) return;
+    threadgroup float probs[512];
+
+    const device float* row = logits + t * p.num_experts;
+    float max_v = -INFINITY;
+    for (uint e = lane; e < p.num_experts; e += 32u) {
+        max_v = max(max_v, row[e]);
+    }
+    max_v = simd_max(max_v);
+
+    float sum_e = 0.0f;
+    for (uint e = lane; e < p.num_experts; e += 32u) {
+        float ev = exp(row[e] - max_v);
+        probs[e] = ev;
+        sum_e += ev;
+    }
+    sum_e = simd_sum(sum_e);
+    float inv_sum = 1.0f / sum_e;
+    for (uint e = lane; e < p.num_experts; e += 32u) {
+        probs[e] *= inv_sum;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    float top_sum = 0.0f;
+    for (uint k = 0u; k < p.top_k; ++k) {
+        float best_p = -1.0f;
+        uint best_e = 0u;
+        for (uint e = lane; e < p.num_experts; e += 32u) {
+            float pv = probs[e];
+            if (pv > best_p) {
+                best_p = pv;
+                best_e = e;
+            }
+        }
+        float g_max = simd_max(best_p);
+        uint cand = (best_p == g_max) ? best_e : 0xFFFFFFFFu;
+        uint win_e = simd_min(cand);
+        if (lane == 0u) {
+            topk_ids[t * p.top_k + k] = win_e;
+            topk_weights[t * p.top_k + k] = g_max;
+            top_sum += g_max;
+            probs[win_e] = -2.0f;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (p.norm_topk_prob != 0u && lane < p.top_k) {
+        float s = simd_broadcast(top_sum, 0);
+        if (s > 0.0f) {
+            topk_weights[t * p.top_k + lane] /= s;
+        }
+    }
+}
+
+struct MoeLinearParams {
+    uint seq_len;
+    uint top_k;
+    uint out_features;
+    uint in_features;
+    uint group_size;
+};
+
+/// Stacked 3D MoE 4-bit Fused Gate+Up+SwiGLU (BF16 scales/biases).
+/// Grid: (out_features.div_ceil(4), top_k, seq_len), TG: (128, 1, 1).
+template <typename SBType>
+inline void moe_q4_gate_up_swiglu_impl(
+    const device half* x,
+    const device uint* topk_ids,
+    const device uint* w_gate,
+    const device SBType* s_gate,
+    const device SBType* b_gate,
+    const device uint* w_up,
+    const device SBType* s_up,
+    const device SBType* b_up,
+    device half* out,
+    constant MoeLinearParams& p,
+    uint3 tgid,
+    uint simd_lane,
+    uint simd_id,
+    uint simds_per_tg
+) {
+    uint row = tgid.x * simds_per_tg + simd_id;
+    uint slot = tgid.y;
+    uint t = tgid.z;
+    if (row >= p.out_features || slot >= p.top_k || t >= p.seq_len) return;
+
+    uint e = topk_ids[t * p.top_k + slot];
+    uint pairs_per_row = p.in_features >> 4u;
+    uint group_shift = ctz(p.group_size);
+    uint groups_per_row = p.in_features >> group_shift;
+
+    const device half* xr = x + t * p.in_features;
+    const device uint2* wg = (const device uint2*)w_gate;
+    const device uint2* wu = (const device uint2*)w_up;
+
+    uint global_row = e * p.out_features + row;
+    uint r_p = global_row * pairs_per_row;
+    uint r_sb = global_row * groups_per_row;
+
+    float g_acc = 0.0f;
+    float u_acc = 0.0f;
+
+    for (uint p_col = simd_lane; p_col < pairs_per_row; p_col += 32u) {
+        uint xb = p_col << 4u;
+        half4 hx0 = *((const device half4*)(xr + xb));
+        half4 hx1 = *((const device half4*)(xr + xb + 4u));
+        half4 hx2 = *((const device half4*)(xr + xb + 8u));
+        half4 hx3 = *((const device half4*)(xr + xb + 12u));
+        float4 s4 = (float4(hx0) + float4(hx1)) + (float4(hx2) + float4(hx3));
+        float x_sum = (s4.x + s4.y) + (s4.z + s4.w);
+        uint g = xb >> group_shift;
+
+        {
+            uint2 wp = wg[r_p + p_col];
+            float s = sb_to_float(s_gate[r_sb + g]);
+            float b = sb_to_float(b_gate[r_sb + g]);
+            g_acc = fma(s, dot16_q4_h4(wp, hx0, hx1, hx2, hx3), fma(b, x_sum, g_acc));
+        }
+        {
+            uint2 wp = wu[r_p + p_col];
+            float s = sb_to_float(s_up[r_sb + g]);
+            float b = sb_to_float(b_up[r_sb + g]);
+            u_acc = fma(s, dot16_q4_h4(wp, hx0, hx1, hx2, hx3), fma(b, x_sum, u_acc));
+        }
+    }
+
+    g_acc = simd_sum(g_acc);
+    u_acc = simd_sum(u_acc);
+    if (simd_lane == 0u) {
+        out[(t * p.top_k + slot) * p.out_features + row] = half((g_acc / (1.0f + fast::exp(-g_acc))) * u_acc);
+    }
+}
+
+kernel void moe_q4_gate_up_swiglu(
+    const device half* x             [[buffer(0)]],
+    const device uint* topk_ids      [[buffer(1)]],
+    const device uint* w_gate        [[buffer(2)]],
+    const device half* s_gate        [[buffer(3)]],
+    const device half* b_gate        [[buffer(4)]],
+    const device uint* w_up          [[buffer(5)]],
+    const device half* s_up          [[buffer(6)]],
+    const device half* b_up          [[buffer(7)]],
+    device half* out                 [[buffer(8)]],
+    constant MoeLinearParams& p      [[buffer(9)]],
+    uint3 tgid                       [[threadgroup_position_in_grid]],
+    uint simd_lane                   [[thread_index_in_simdgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg                [[simdgroups_per_threadgroup]]
+) {
+    moe_q4_gate_up_swiglu_impl<half>(x, topk_ids, w_gate, s_gate, b_gate, w_up, s_up, b_up, out, p, tgid, simd_lane, simd_id, simds_per_tg);
+}
+
+kernel void moe_q4_gate_up_swiglu_bf16(
+    const device half* x             [[buffer(0)]],
+    const device uint* topk_ids      [[buffer(1)]],
+    const device uint* w_gate        [[buffer(2)]],
+    const device bfloat* s_gate      [[buffer(3)]],
+    const device bfloat* b_gate      [[buffer(4)]],
+    const device uint* w_up          [[buffer(5)]],
+    const device bfloat* s_up        [[buffer(6)]],
+    const device bfloat* b_up        [[buffer(7)]],
+    device half* out                 [[buffer(8)]],
+    constant MoeLinearParams& p      [[buffer(9)]],
+    uint3 tgid                       [[threadgroup_position_in_grid]],
+    uint simd_lane                   [[thread_index_in_simdgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg                [[simdgroups_per_threadgroup]]
+) {
+    moe_q4_gate_up_swiglu_impl<bfloat>(x, topk_ids, w_gate, s_gate, b_gate, w_up, s_up, b_up, out, p, tgid, simd_lane, simd_id, simds_per_tg);
+}
+
+/// Stacked 3D MoE 4-bit Down Projection + Weighted Sum across all top_k experts in ONE dispatch!
+/// Grid: (out_features.div_ceil(4), seq_len, 1), TG: (128, 1, 1).
+template <typename SBType>
+inline void moe_q4_down_weighted_impl(
+    const device half* x_slots,
+    const device uint* topk_ids,
+    const device float* topk_weights,
+    const device uint* w_down,
+    const device SBType* s_down,
+    const device SBType* b_down,
+    device half* out,
+    constant MoeLinearParams& p,
+    uint2 tgid,
+    uint simd_lane,
+    uint simd_id,
+    uint simds_per_tg
+) {
+    uint row = tgid.x * simds_per_tg + simd_id;
+    uint t = tgid.y;
+    if (row >= p.out_features || t >= p.seq_len) return;
+
+    uint pairs_per_row = p.in_features >> 4u;
+    uint group_shift = ctz(p.group_size);
+    uint groups_per_row = p.in_features >> group_shift;
+    const device uint2* wd = (const device uint2*)w_down;
+
+    float total = 0.0f;
+    for (uint slot = 0u; slot < p.top_k; ++slot) {
+        uint e = topk_ids[t * p.top_k + slot];
+        float wt = topk_weights[t * p.top_k + slot];
+        const device half* xr = x_slots + (t * p.top_k + slot) * p.in_features;
+
+        uint global_row = e * p.out_features + row;
+        uint r_p = global_row * pairs_per_row;
+        uint r_sb = global_row * groups_per_row;
+
+        float acc = 0.0f;
+        for (uint p_col = simd_lane; p_col < pairs_per_row; p_col += 32u) {
+            uint xb = p_col << 4u;
+            half4 hx0 = *((const device half4*)(xr + xb));
+            half4 hx1 = *((const device half4*)(xr + xb + 4u));
+            half4 hx2 = *((const device half4*)(xr + xb + 8u));
+            half4 hx3 = *((const device half4*)(xr + xb + 12u));
+            float4 s4 = (float4(hx0) + float4(hx1)) + (float4(hx2) + float4(hx3));
+            float x_sum = (s4.x + s4.y) + (s4.z + s4.w);
+            uint g = xb >> group_shift;
+            uint2 wp = wd[r_p + p_col];
+            float s = sb_to_float(s_down[r_sb + g]);
+            float b = sb_to_float(b_down[r_sb + g]);
+            acc = fma(s, dot16_q4_h4(wp, hx0, hx1, hx2, hx3), fma(b, x_sum, acc));
+        }
+        total = fma(wt, acc, total);
+    }
+
+    total = simd_sum(total);
+    if (simd_lane == 0u) {
+        out[t * p.out_features + row] = half(total);
+    }
+}
+
+kernel void moe_q4_down_weighted(
+    const device half* x_slots       [[buffer(0)]],
+    const device uint* topk_ids      [[buffer(1)]],
+    const device float* topk_weights [[buffer(2)]],
+    const device uint* w_down        [[buffer(3)]],
+    const device half* s_down        [[buffer(4)]],
+    const device half* b_down        [[buffer(5)]],
+    device half* out                 [[buffer(6)]],
+    constant MoeLinearParams& p      [[buffer(7)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint simd_lane                   [[thread_index_in_simdgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg                [[simdgroups_per_threadgroup]]
+) {
+    moe_q4_down_weighted_impl<half>(x_slots, topk_ids, topk_weights, w_down, s_down, b_down, out, p, tgid, simd_lane, simd_id, simds_per_tg);
+}
+
+kernel void moe_q4_down_weighted_bf16(
+    const device half* x_slots       [[buffer(0)]],
+    const device uint* topk_ids      [[buffer(1)]],
+    const device float* topk_weights [[buffer(2)]],
+    const device uint* w_down        [[buffer(3)]],
+    const device bfloat* s_down      [[buffer(4)]],
+    const device bfloat* b_down      [[buffer(5)]],
+    device half* out                 [[buffer(6)]],
+    constant MoeLinearParams& p      [[buffer(7)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint simd_lane                   [[thread_index_in_simdgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg                [[simdgroups_per_threadgroup]]
+) {
+    moe_q4_down_weighted_impl<bfloat>(x_slots, topk_ids, topk_weights, w_down, s_down, b_down, out, p, tgid, simd_lane, simd_id, simds_per_tg);
+}
+
+struct AddGatedParams {
+    uint seq_len;
+    uint dim;
+};
+
+/// `dst[t, d] += sigmoid(gate_scalar[t]) * src[t, d]` (shared expert gate).
+kernel void add_sigmoid_gated_inplace(
+    device half* dst                 [[buffer(0)]],
+    const device half* src           [[buffer(1)]],
+    const device float* gate_scalar  [[buffer(2)]],
+    constant AddGatedParams& p       [[buffer(3)]],
+    uint2 gid                        [[thread_position_in_grid]]
+) {
+    uint d = gid.x;
+    uint t = gid.y;
+    if (d >= p.dim || t >= p.seq_len) return;
+    float s = 1.0f / (1.0f + fast::exp(-gate_scalar[t]));
+    uint idx = t * p.dim + d;
+    dst[idx] = half(fma(s, float(src[idx]), float(dst[idx])));
+}
+
+// ============================================================================
+// 10. Qwen 3.5 Vision Tower Kernels (LayerNorm, BF16 M5 GEMM, 2D RoPE Attn, GELU)
+// ============================================================================
+
+struct LayerNormParams {
+    uint rows;
+    uint dim;
+    float eps;
+};
+
+kernel void layer_norm(
+    const device half* x             [[buffer(0)]],
+    const device float* weight       [[buffer(1)]],
+    const device float* bias         [[buffer(2)]],
+    device half* out                 [[buffer(3)]],
+    constant LayerNormParams& p      [[buffer(4)]],
+    uint row                         [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint tg_size                     [[threads_per_threadgroup]],
+    uint simd_lane                   [[thread_index_in_simdgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]]
+) {
+    if (row >= p.rows) return;
+    threadgroup float s_sum[8];
+    threadgroup float s_sq[8];
+
+    uint base = row * p.dim;
+    float sum = 0.0f;
+    float sq = 0.0f;
+    for (uint i = tid; i < p.dim; i += tg_size) {
+        float v = float(x[base + i]);
+        sum += v;
+        sq = fma(v, v, sq);
+    }
+    sum = simd_sum(sum);
+    sq = simd_sum(sq);
+    if (simd_lane == 0u) {
+        s_sum[simd_id] = sum;
+        s_sq[simd_id] = sq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint num_sg = (tg_size + 31u) / 32u;
+    float t_sum = simd_sum((tid < num_sg) ? s_sum[tid] : 0.0f);
+    float t_sq  = simd_sum((tid < num_sg) ? s_sq[tid] : 0.0f);
+    if (tid == 0u) {
+        float mean = t_sum / float(p.dim);
+        float var = max(t_sq / float(p.dim) - mean * mean, 0.0f);
+        s_sum[0] = mean;
+        s_sq[0] = rsqrt(var + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float mean = s_sum[0];
+    float inv_std = s_sq[0];
+    for (uint i = tid; i < p.dim; i += tg_size) {
+        float v = (float(x[base + i]) - mean) * inv_std;
+        out[base + i] = half(fma(v, weight[i], bias[i]));
+    }
+}
+
+#if __METAL_VERSION__ >= 400
+/// Metal 4 native half x bfloat -> float GEMM + bias for Vision Tower (zero-copy mmap BF16 weights!).
+kernel void gemm_f16_bf16_m4(
+    const device half* x             [[buffer(0)]],
+    const device bfloat* w           [[buffer(1)]],
+    const device float* lin_bias     [[buffer(2)]],
+    device half* out                 [[buffer(3)]],
+    constant LinearDenseParams& p    [[buffer(4)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]]
+) {
+    constexpr int BM = 64;
+    constexpr int BN = 64;
+    uint m_base = tgid.y * uint(BM);
+    uint n_base = tgid.x * uint(BN);
+    if (m_base >= p.seq_len || n_base >= p.out_features) return;
+
+    device half* xd = const_cast<device half*>(x);
+    device bfloat* wd = const_cast<device bfloat*>(w);
+    int K = int(p.in_features);
+
+    constexpr auto desc = matmul2d_descriptor(
+        BM, BN, static_cast<int>(dynamic_extent),
+        false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+
+    bool interior = (m_base + uint(BM) <= p.seq_len) && (n_base + uint(BN) <= p.out_features);
+    using StaticTA = tensor<device half, extents<int, dynamic_extent, BM>, tensor_inline>;
+    using StaticTB = tensor<device bfloat, extents<int, dynamic_extent, BN>, tensor_inline>;
+    auto cT = op.template get_destination_cooperative_tensor<StaticTA, StaticTB, float>();
+
+    if (interior) {
+        StaticTA tA(xd + m_base * p.in_features,
+                    extents<int, dynamic_extent, BM>(K), array<int, 2>{1, K});
+        StaticTB tB(wd + n_base * p.in_features,
+                    extents<int, dynamic_extent, BN>(K), array<int, 2>{1, K});
+        op.run(tA, tB, cT);
+    } else {
+        int m_rem = int(min(uint(BM), p.seq_len - m_base));
+        int n_rem = int(min(uint(BN), p.out_features - n_base));
+        auto tA = tensor<device half, dextents<int, 2>, tensor_inline>(
+            xd + m_base * p.in_features, dextents<int, 2>(K, m_rem), array<int, 2>{1, K});
+        auto tB = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+            wd + n_base * p.in_features, dextents<int, 2>(K, n_rem), array<int, 2>{1, K});
+        op.run(tA, tB, cT);
+    }
+
+    #pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto idx = cT.get_multidimensional_index(i);
+            uint gn = n_base + uint(idx[0]);
+            uint gm = m_base + uint(idx[1]);
+            if (gm < p.seq_len && gn < p.out_features) {
+                float val = cT[i] + (p.has_linear_bias ? lin_bias[gn] : 0.0f);
+                out[gm * p.out_features + gn] = half(val);
+            }
+        }
+    }
+}
+#endif
+
+struct VisionAttnParams {
+    uint seq_len;
+    uint num_heads;
+    uint head_dim;
+    float scale;
+};
+
+/// Applies 2D Vision RoPE in-place to Q and K inside fused QKV [seq_len, 3, num_heads, head_dim].
+/// Grid: (head_dim/2, num_heads, seq_len).
+kernel void vision_qkv_rope_inplace(
+    device half* qkv                 [[buffer(0)]],
+    const device float* cos_tbl      [[buffer(1)]],
+    const device float* sin_tbl      [[buffer(2)]],
+    constant VisionAttnParams& p     [[buffer(3)]],
+    uint3 gid                        [[thread_position_in_grid]]
+) {
+    uint half_d = p.head_dim / 2u;
+    uint i = gid.x;
+    uint h = gid.y;
+    uint t = gid.z;
+    if (i >= half_d || h >= p.num_heads || t >= p.seq_len) return;
+
+    float c = cos_tbl[t * half_d + i];
+    float s = sin_tbl[t * half_d + i];
+    uint dim = p.num_heads * p.head_dim;
+
+    for (uint qk = 0u; qk < 2u; ++qk) {
+        uint base = t * (3u * dim) + qk * dim + h * p.head_dim;
+        float x0 = float(qkv[base + i]);
+        float x1 = float(qkv[base + i + half_d]);
+        qkv[base + i]          = half(x0 * c - x1 * s);
+        qkv[base + i + half_d] = half(x1 * c + x0 * s);
+    }
+}
+
+/// Bidirectional multi-head self-attention for Vision Tower over fused QKV [S, 3, H, D].
+/// Grid: (num_heads, seq_len, 1), TG: (32, 1, 1) -> 1 simdgroup per (head, query_pos).
+kernel void vision_sdpa_bidirectional(
+    const device half* qkv           [[buffer(0)]],
+    device half* out                 [[buffer(1)]],
+    constant VisionAttnParams& p     [[buffer(2)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint lane                        [[thread_index_in_simdgroup]]
+) {
+    uint h = tgid.x;
+    uint tq = tgid.y;
+    if (h >= p.num_heads || tq >= p.seq_len) return;
+
+    uint dim = p.num_heads * p.head_dim;
+    uint stride = 3u * dim;
+    const device half* q_ptr = qkv + tq * stride + h * p.head_dim;
+
+    // head_dim = 72 -> 3 elements per lane (32 * 3 = 96 >= 72)
+    float q_reg[4];
+    float o_reg[4];
+    uint n_iters = (p.head_dim + 31u) / 32u;
+    for (uint i = 0u; i < n_iters; ++i) {
+        uint d = lane + i * 32u;
+        q_reg[i] = (d < p.head_dim) ? float(q_ptr[d]) : 0.0f;
+        o_reg[i] = 0.0f;
+    }
+
+    float m_i = -INFINITY;
+    float l_i = 0.0f;
+
+    for (uint tk = 0u; tk < p.seq_len; ++tk) {
+        const device half* k_ptr = qkv + tk * stride + dim + h * p.head_dim;
+        const device half* v_ptr = qkv + tk * stride + 2u * dim + h * p.head_dim;
+
+        float dot_v = 0.0f;
+        for (uint i = 0u; i < n_iters; ++i) {
+            uint d = lane + i * 32u;
+            if (d < p.head_dim) {
+                dot_v = fma(q_reg[i], float(k_ptr[d]), dot_v);
+            }
+        }
+        float score = simd_sum(dot_v) * p.scale;
+
+        float m_new = max(m_i, score);
+        float alpha = fast::exp(m_i - m_new);
+        float beta  = fast::exp(score - m_new);
+        l_i = fma(l_i, alpha, beta);
+        m_i = m_new;
+
+        for (uint i = 0u; i < n_iters; ++i) {
+            uint d = lane + i * 32u;
+            if (d < p.head_dim) {
+                o_reg[i] = fma(o_reg[i], alpha, beta * float(v_ptr[d]));
+            }
+        }
+    }
+
+    float inv_l = 1.0f / l_i;
+    device half* o_ptr = out + tq * dim + h * p.head_dim;
+    for (uint i = 0u; i < n_iters; ++i) {
+        uint d = lane + i * 32u;
+        if (d < p.head_dim) {
+            o_ptr[d] = half(o_reg[i] * inv_l);
+        }
+    }
+}
+
+/// GELU(approx="tanh") in-place (ViT MLP). Clamps tanh argument to avoid fast-math inf/inf NaN!
+kernel void gelu_tanh_inplace(
+    device half* x                   [[buffer(0)]],
+    constant uint& count             [[buffer(1)]],
+    uint gid                         [[thread_position_in_grid]]
+) {
+    if (gid < count) {
+        float v = float(x[gid]);
+        float inner = clamp(0.7978845608f * (v + 0.044715f * v * v * v), -15.0f, 15.0f);
+        x[gid] = half(0.5f * v * (1.0f + tanh(inner)));
+    }
+}
+
+/// Exact GELU in-place (Vision PatchMerger, Abramowitz & Stegun 7.1.26 erf accurate to 1.5e-7).
+kernel void gelu_exact_inplace(
+    device half* x                   [[buffer(0)]],
+    constant uint& count             [[buffer(1)]],
+    uint gid                         [[thread_position_in_grid]]
+) {
+    if (gid < count) {
+        float v = float(x[gid]);
+        float ax = abs(v) * 0.7071067811865475f;
+        float t = 1.0f / (1.0f + 0.3275911f * ax);
+        float poly = ((((1.061405429f * t - 1.453152027f) * t + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t;
+        float erf_v = (v >= 0.0f) ? (1.0f - poly * exp(-ax * ax)) : -(1.0f - poly * exp(-ax * ax));
+        x[gid] = half(0.5f * v * (1.0f + erf_v));
+    }
+}
+
+struct SpliceVisionParams {
+    uint num_vis_tokens;
+    uint hidden_size;
+};
+
+/// Copies `vis_embeds[i, :]` into `hidden[dst_positions[i], :]`.
+kernel void splice_vision_embeds(
+    device half* hidden              [[buffer(0)]],
+    const device half* vis_embeds    [[buffer(1)]],
+    const device uint* dst_positions [[buffer(2)]],
+    constant SpliceVisionParams& p   [[buffer(3)]],
+    uint2 gid                        [[thread_position_in_grid]]
+) {
+    uint d = gid.x;
+    uint idx = gid.y;
+    if (d >= p.hidden_size || idx >= p.num_vis_tokens) return;
+    uint dst_pos = dst_positions[idx];
+    hidden[dst_pos * p.hidden_size + d] = vis_embeds[idx * p.hidden_size + d];
 }

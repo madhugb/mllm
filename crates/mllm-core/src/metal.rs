@@ -190,6 +190,49 @@ impl MetalBuffer {
             std::slice::from_raw_parts_mut(ptr, self.len / 4)
         }
     }
+
+    #[inline]
+    pub fn as_i32_slice_mut(&mut self) -> &mut [i32] {
+        let base = self.raw.contents().as_ptr() as *mut u8;
+        unsafe {
+            let ptr = base.add(self.offset) as *mut i32;
+            std::slice::from_raw_parts_mut(ptr, self.len / 4)
+        }
+    }
+
+    #[inline]
+    pub fn zero_fill(&mut self) {
+        let base = self.raw.contents().as_ptr() as *mut u8;
+        unsafe {
+            std::ptr::write_bytes(base.add(self.offset), 0, self.len);
+        }
+    }
+
+    #[inline]
+    pub fn write_f16_from_f32(&mut self, data: &[f32]) {
+        assert!(data.len() * 2 <= self.len);
+        let base = self.raw.contents().as_ptr() as *mut u8;
+        let dst = unsafe {
+            let ptr = base.add(self.offset) as *mut u16;
+            std::slice::from_raw_parts_mut(ptr, data.len())
+        };
+        for (d, &v) in dst.iter_mut().zip(data.iter()) {
+            *d = half::f16::from_f32(v).to_bits();
+        }
+    }
+}
+
+/// Stacked 3D MLX 4-bit quantized expert weight matrix `[num_experts, out_features, in_features]`.
+pub struct MetalStackedMoeWeights {
+    pub weight: MetalBuffer,
+    pub scales: MetalBuffer,
+    pub biases: MetalBuffer,
+    pub num_experts: usize,
+    pub out_features: usize,
+    pub in_features: usize,
+    pub group_size: usize,
+    pub scale_is_bf16: bool,
+    pub byte_len: usize,
 }
 
 pub enum MetalWeightMatrix {
@@ -290,11 +333,37 @@ pub struct MetalContext {
     p_flash_attn_prefill_m4_d64: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     #[cfg(mllm_metal4)]
     p_flash_attn_prefill_m4_d128: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    #[cfg(mllm_metal4)]
+    p_flash_attn_prefill_m4_d256: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_sdpa_decode_gqa_splitkv: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_sdpa_decode_reduce: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_swiglu_inplace: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_argmax_stage1: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     p_argmax_stage2: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+
+    // Qwen 3.5 Hybrid (Gated Attention + M-RoPE + DeltaNet + Sparse MoE + Vision Tower)
+    p_split_q_and_gate: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_mul_sigmoid_inplace: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_mrope_partial_inplace: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_mrope_k_and_kv_write: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_causal_conv1d_silu_split: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_l2_norm_qk_deltanet: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_gated_delta_recurrence: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_rms_norm_gated_silu: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_moe_router_topk: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_moe_q4_gate_up_swiglu: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_moe_q4_gate_up_swiglu_bf16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_moe_q4_down_weighted: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_moe_q4_down_weighted_bf16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_add_sigmoid_gated_inplace: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_layer_norm: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    #[cfg(mllm_metal4)]
+    p_gemm_f16_bf16_m4: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_vision_qkv_rope_inplace: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_vision_sdpa_bidirectional: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_gelu_tanh_inplace: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_gelu_exact_inplace: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    p_splice_vision_embeds: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
 }
 
 /// Handle to an asynchronously committed Metal command buffer for zero-bubble pipelining.
@@ -388,11 +457,35 @@ impl MetalContext {
             p_flash_attn_prefill_m4_d64: make_pipeline("flash_attn_prefill_m4_d64")?,
             #[cfg(mllm_metal4)]
             p_flash_attn_prefill_m4_d128: make_pipeline("flash_attn_prefill_m4_d128")?,
+            #[cfg(mllm_metal4)]
+            p_flash_attn_prefill_m4_d256: make_pipeline("flash_attn_prefill_m4_d256")?,
             p_sdpa_decode_gqa_splitkv: make_pipeline("sdpa_decode_gqa_splitkv")?,
             p_sdpa_decode_reduce: make_pipeline("sdpa_decode_reduce")?,
             p_swiglu_inplace: make_pipeline("swiglu_inplace")?,
             p_argmax_stage1: make_pipeline("argmax_stage1")?,
             p_argmax_stage2: make_pipeline("argmax_stage2")?,
+            p_split_q_and_gate: make_pipeline("split_q_and_gate")?,
+            p_mul_sigmoid_inplace: make_pipeline("mul_sigmoid_inplace")?,
+            p_mrope_partial_inplace: make_pipeline("mrope_partial_inplace")?,
+            p_mrope_k_and_kv_write: make_pipeline("mrope_k_and_kv_write")?,
+            p_causal_conv1d_silu_split: make_pipeline("causal_conv1d_silu_split")?,
+            p_l2_norm_qk_deltanet: make_pipeline("l2_norm_qk_deltanet")?,
+            p_gated_delta_recurrence: make_pipeline("gated_delta_recurrence")?,
+            p_rms_norm_gated_silu: make_pipeline("rms_norm_gated_silu")?,
+            p_moe_router_topk: make_pipeline("moe_router_topk")?,
+            p_moe_q4_gate_up_swiglu: make_pipeline("moe_q4_gate_up_swiglu")?,
+            p_moe_q4_gate_up_swiglu_bf16: make_pipeline("moe_q4_gate_up_swiglu_bf16")?,
+            p_moe_q4_down_weighted: make_pipeline("moe_q4_down_weighted")?,
+            p_moe_q4_down_weighted_bf16: make_pipeline("moe_q4_down_weighted_bf16")?,
+            p_add_sigmoid_gated_inplace: make_pipeline("add_sigmoid_gated_inplace")?,
+            p_layer_norm: make_pipeline("layer_norm")?,
+            #[cfg(mllm_metal4)]
+            p_gemm_f16_bf16_m4: make_pipeline("gemm_f16_bf16_m4")?,
+            p_vision_qkv_rope_inplace: make_pipeline("vision_qkv_rope_inplace")?,
+            p_vision_sdpa_bidirectional: make_pipeline("vision_sdpa_bidirectional")?,
+            p_gelu_tanh_inplace: make_pipeline("gelu_tanh_inplace")?,
+            p_gelu_exact_inplace: make_pipeline("gelu_exact_inplace")?,
+            p_splice_vision_embeds: make_pipeline("splice_vision_embeds")?,
             device,
             queue,
             event,
@@ -435,6 +528,45 @@ impl MetalContext {
 
     pub fn alloc_u32(&self, count: usize) -> Result<MetalBuffer> {
         self.alloc_bytes(count * 4)
+    }
+
+    pub fn alloc_i32(&self, count: usize) -> Result<MetalBuffer> {
+        self.alloc_bytes(count * 4)
+    }
+
+    pub fn from_i32_slice(&self, data: &[i32]) -> Result<MetalBuffer> {
+        let mut buf = self.alloc_i32(data.len())?;
+        buf.as_i32_slice_mut().copy_from_slice(data);
+        Ok(buf)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_stacked_q4_weights(
+        &self,
+        weight: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        num_experts: usize,
+        out_features: usize,
+        in_features: usize,
+        group_size: usize,
+        shard_cache: &mut HashMap<usize, MetalBuffer>,
+    ) -> Result<MetalStackedMoeWeights> {
+        let mw = self.bind_tensor(weight, shard_cache)?;
+        let ms = self.bind_tensor(scales, shard_cache)?;
+        let mb = self.bind_tensor(biases, shard_cache)?;
+        let byte_len = mw.len + ms.len + mb.len;
+        Ok(MetalStackedMoeWeights {
+            weight: mw,
+            scales: ms,
+            biases: mb,
+            num_experts,
+            out_features,
+            in_features,
+            group_size,
+            scale_is_bf16: scales.dtype() == DType::BF16,
+            byte_len,
+        })
     }
 
     pub fn from_f32_slice(&self, data: &[f32]) -> Result<MetalBuffer> {
@@ -1491,11 +1623,11 @@ impl<'a> MetalBatch<'a> {
 
         // Metal 4 M5 Neural Accelerator Tiled FlashAttention-2 for prefill (seq_len >= 16)!
         #[cfg(mllm_metal4)]
-        if seq_len >= 16 && (head_dim == 64 || head_dim == 128) {
-            let pipe = if head_dim == 64 {
-                &self.ctx.p_flash_attn_prefill_m4_d64
-            } else {
-                &self.ctx.p_flash_attn_prefill_m4_d128
+        if seq_len >= 16 && (head_dim == 64 || head_dim == 128 || head_dim == 256) {
+            let pipe = match head_dim {
+                64 => &self.ctx.p_flash_attn_prefill_m4_d64,
+                128 => &self.ctx.p_flash_attn_prefill_m4_d128,
+                _ => &self.ctx.p_flash_attn_prefill_m4_d256,
             };
             self.encoder.setComputePipelineState(pipe);
             self.set_buf(q, 0);
@@ -1823,6 +1955,863 @@ impl<'a> MetalBatch<'a> {
             },
             MTLSize {
                 width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Qwen 3.5 Hybrid & Vision Tower Encoders
+    // ------------------------------------------------------------------------
+
+    pub fn encode_split_q_and_gate(
+        &self,
+        q_and_gate: &MetalBuffer,
+        q_out: &MetalBuffer,
+        gate_out: &MetalBuffer,
+        seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+    ) {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct SplitQGateParams {
+            seq_len: u32,
+            n_heads: u32,
+            head_dim: u32,
+        }
+        let params = SplitQGateParams {
+            seq_len: seq_len as u32,
+            n_heads: n_heads as u32,
+            head_dim: head_dim as u32,
+        };
+        self.encoder
+            .setComputePipelineState(&self.ctx.p_split_q_and_gate);
+        self.set_buf(q_and_gate, 0);
+        self.set_buf(q_out, 1);
+        self.set_buf(gate_out, 2);
+        self.set_bytes(&params, 3);
+        let tg_x = head_dim.min(64);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: head_dim.div_ceil(tg_x),
+                height: n_heads,
+                depth: seq_len,
+            },
+            MTLSize {
+                width: tg_x,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    pub fn encode_mul_sigmoid_inplace(&self, x: &MetalBuffer, gate: &MetalBuffer, count: usize) {
+        let count_u32 = count as u32;
+        self.encoder
+            .setComputePipelineState(&self.ctx.p_mul_sigmoid_inplace);
+        self.set_buf(x, 0);
+        self.set_buf(gate, 1);
+        self.set_bytes(&count_u32, 2);
+        let tg = 256usize;
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: count.div_ceil(tg),
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: tg,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_mrope_partial_inplace(
+        &self,
+        x: &MetalBuffer,
+        position_ids: &MetalBuffer,
+        selector: &MetalBuffer,
+        inv_freq: &MetalBuffer,
+        n_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        seq_len: usize,
+    ) {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct MRopeParams {
+            n_heads: u32,
+            head_dim: u32,
+            rotary_dim: u32,
+            start_pos: u32,
+            seq_len: u32,
+            max_seq_len: u32,
+        }
+        let params = MRopeParams {
+            n_heads: n_heads as u32,
+            head_dim: head_dim as u32,
+            rotary_dim: rotary_dim as u32,
+            start_pos: 0,
+            seq_len: seq_len as u32,
+            max_seq_len: 0,
+        };
+        let half_rot = rotary_dim / 2;
+        self.encoder
+            .setComputePipelineState(&self.ctx.p_mrope_partial_inplace);
+        self.set_buf(x, 0);
+        self.set_buf(position_ids, 1);
+        self.set_buf(selector, 2);
+        self.set_buf(inv_freq, 3);
+        self.set_bytes(&params, 4);
+        let tg_x = half_rot.min(64).max(1);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: half_rot.div_ceil(tg_x),
+                height: n_heads,
+                depth: seq_len,
+            },
+            MTLSize {
+                width: tg_x,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_mrope_k_and_kv_write(
+        &self,
+        k_in: &MetalBuffer,
+        v_in: &MetalBuffer,
+        k_cache: &MetalBuffer,
+        v_cache: &MetalBuffer,
+        position_ids: &MetalBuffer,
+        selector: &MetalBuffer,
+        inv_freq: &MetalBuffer,
+        n_kv_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        start_pos: usize,
+        seq_len: usize,
+        max_seq_len: usize,
+    ) {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct MRopeParams {
+            n_heads: u32,
+            head_dim: u32,
+            rotary_dim: u32,
+            start_pos: u32,
+            seq_len: u32,
+            max_seq_len: u32,
+        }
+        let params = MRopeParams {
+            n_heads: n_kv_heads as u32,
+            head_dim: head_dim as u32,
+            rotary_dim: rotary_dim as u32,
+            start_pos: start_pos as u32,
+            seq_len: seq_len as u32,
+            max_seq_len: max_seq_len as u32,
+        };
+        self.encoder
+            .setComputePipelineState(&self.ctx.p_mrope_k_and_kv_write);
+        self.set_buf(k_in, 0);
+        self.set_buf(v_in, 1);
+        self.set_buf(k_cache, 2);
+        self.set_buf(v_cache, 3);
+        self.set_buf(position_ids, 4);
+        self.set_buf(selector, 5);
+        self.set_buf(inv_freq, 6);
+        self.set_bytes(&params, 7);
+        let tg_x = head_dim.min(64).max(1);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: head_dim.div_ceil(tg_x),
+                height: n_kv_heads,
+                depth: seq_len,
+            },
+            MTLSize {
+                width: tg_x,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_causal_conv1d_silu_split(
+        &self,
+        qkv_in: &MetalBuffer,
+        conv_state: &MetalBuffer,
+        conv_weight: &MetalBuffer,
+        q_out: &MetalBuffer,
+        k_out: &MetalBuffer,
+        v_out: &MetalBuffer,
+        seq_len: usize,
+        conv_dim: usize,
+        key_dim: usize,
+        value_dim: usize,
+        kernel_size: usize,
+    ) {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Conv1dSplitParams {
+            seq_len: u32,
+            conv_dim: u32,
+            key_dim: u32,
+            value_dim: u32,
+            kernel_size: u32,
+        }
+        let params = Conv1dSplitParams {
+            seq_len: seq_len as u32,
+            conv_dim: conv_dim as u32,
+            key_dim: key_dim as u32,
+            value_dim: value_dim as u32,
+            kernel_size: kernel_size as u32,
+        };
+        self.encoder
+            .setComputePipelineState(&self.ctx.p_causal_conv1d_silu_split);
+        self.set_buf(qkv_in, 0);
+        self.set_buf(conv_state, 1);
+        self.set_buf(conv_weight, 2);
+        self.set_buf(q_out, 3);
+        self.set_buf(k_out, 4);
+        self.set_buf(v_out, 5);
+        self.set_bytes(&params, 6);
+        let tg = 256usize;
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: conv_dim.div_ceil(tg),
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: tg,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    pub fn encode_l2_norm_qk_deltanet(
+        &self,
+        q: &MetalBuffer,
+        k: &MetalBuffer,
+        seq_len: usize,
+        num_k_heads: usize,
+        head_k_dim: usize,
+    ) {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct L2NormQkParams {
+            seq_len: u32,
+            num_k_heads: u32,
+            head_k_dim: u32,
+            q_scale: f32,
+        }
+        let params = L2NormQkParams {
+            seq_len: seq_len as u32,
+            num_k_heads: num_k_heads as u32,
+            head_k_dim: head_k_dim as u32,
+            q_scale: 1.0f32 / (head_k_dim as f32).sqrt(),
+        };
+        self.encoder
+            .setComputePipelineState(&self.ctx.p_l2_norm_qk_deltanet);
+        self.set_buf(q, 0);
+        self.set_buf(k, 1);
+        self.set_bytes(&params, 2);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: num_k_heads,
+                height: seq_len,
+                depth: 2,
+            },
+            MTLSize {
+                width: 32,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_gated_delta_recurrence(
+        &self,
+        q: &MetalBuffer,
+        k: &MetalBuffer,
+        v: &MetalBuffer,
+        a_in: &MetalBuffer,
+        b_in: &MetalBuffer,
+        a_log: &MetalBuffer,
+        dt_bias: &MetalBuffer,
+        state_io: &MetalBuffer,
+        y_out: &MetalBuffer,
+        seq_len: usize,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        head_k_dim: usize,
+        head_v_dim: usize,
+    ) {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct DeltaNetParams {
+            seq_len: u32,
+            num_k_heads: u32,
+            num_v_heads: u32,
+            head_k_dim: u32,
+            head_v_dim: u32,
+        }
+        let params = DeltaNetParams {
+            seq_len: seq_len as u32,
+            num_k_heads: num_k_heads as u32,
+            num_v_heads: num_v_heads as u32,
+            head_k_dim: head_k_dim as u32,
+            head_v_dim: head_v_dim as u32,
+        };
+        self.encoder
+            .setComputePipelineState(&self.ctx.p_gated_delta_recurrence);
+        self.set_buf(q, 0);
+        self.set_buf(k, 1);
+        self.set_buf(v, 2);
+        self.set_buf(a_in, 3);
+        self.set_buf(b_in, 4);
+        self.set_buf(a_log, 5);
+        self.set_buf(dt_bias, 6);
+        self.set_buf(state_io, 7);
+        self.set_buf(y_out, 8);
+        self.set_bytes(&params, 9);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: 1,
+                height: head_v_dim.div_ceil(4),
+                depth: num_v_heads,
+            },
+            MTLSize {
+                width: 32,
+                height: 4,
+                depth: 1,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_rms_norm_gated_silu(
+        &self,
+        x: &MetalBuffer,
+        z: &MetalBuffer,
+        weight: &MetalBuffer,
+        out: &MetalBuffer,
+        seq_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+        eps: f32,
+    ) {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct GatedRmsNormParams {
+            seq_len: u32,
+            num_heads: u32,
+            head_dim: u32,
+            eps: f32,
+        }
+        let params = GatedRmsNormParams {
+            seq_len: seq_len as u32,
+            num_heads: num_heads as u32,
+            head_dim: head_dim as u32,
+            eps,
+        };
+        self.encoder
+            .setComputePipelineState(&self.ctx.p_rms_norm_gated_silu);
+        self.set_buf(x, 0);
+        self.set_buf(z, 1);
+        self.set_buf(weight, 2);
+        self.set_buf(out, 3);
+        self.set_bytes(&params, 4);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: num_heads,
+                height: seq_len,
+                depth: 1,
+            },
+            MTLSize {
+                width: 32,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_moe_router_topk(
+        &self,
+        logits: &MetalBuffer,
+        topk_ids: &MetalBuffer,
+        topk_weights: &MetalBuffer,
+        seq_len: usize,
+        num_experts: usize,
+        top_k: usize,
+        norm_topk_prob: bool,
+    ) {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct MoeRouterParams {
+            seq_len: u32,
+            num_experts: u32,
+            top_k: u32,
+            norm_topk_prob: u32,
+        }
+        let params = MoeRouterParams {
+            seq_len: seq_len as u32,
+            num_experts: num_experts as u32,
+            top_k: top_k as u32,
+            norm_topk_prob: u32::from(norm_topk_prob),
+        };
+        self.encoder
+            .setComputePipelineState(&self.ctx.p_moe_router_topk);
+        self.set_buf(logits, 0);
+        self.set_buf(topk_ids, 1);
+        self.set_buf(topk_weights, 2);
+        self.set_bytes(&params, 3);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: seq_len,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 32,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_moe_q4_gate_up_swiglu(
+        &self,
+        x: &MetalBuffer,
+        topk_ids: &MetalBuffer,
+        gate_w: &MetalStackedMoeWeights,
+        up_w: &MetalStackedMoeWeights,
+        out: &MetalBuffer,
+        seq_len: usize,
+        top_k: usize,
+    ) {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct MoeLinearParams {
+            seq_len: u32,
+            top_k: u32,
+            out_features: u32,
+            in_features: u32,
+            group_size: u32,
+        }
+        let params = MoeLinearParams {
+            seq_len: seq_len as u32,
+            top_k: top_k as u32,
+            out_features: gate_w.out_features as u32,
+            in_features: gate_w.in_features as u32,
+            group_size: gate_w.group_size as u32,
+        };
+        let pipe = if gate_w.scale_is_bf16 {
+            &self.ctx.p_moe_q4_gate_up_swiglu_bf16
+        } else {
+            &self.ctx.p_moe_q4_gate_up_swiglu
+        };
+        self.encoder.setComputePipelineState(pipe);
+        self.set_buf(x, 0);
+        self.set_buf(topk_ids, 1);
+        self.set_buf(&gate_w.weight, 2);
+        self.set_buf(&gate_w.scales, 3);
+        self.set_buf(&gate_w.biases, 4);
+        self.set_buf(&up_w.weight, 5);
+        self.set_buf(&up_w.scales, 6);
+        self.set_buf(&up_w.biases, 7);
+        self.set_buf(out, 8);
+        self.set_bytes(&params, 9);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: gate_w.out_features.div_ceil(4),
+                height: top_k,
+                depth: seq_len,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_moe_q4_down_weighted(
+        &self,
+        x_slots: &MetalBuffer,
+        topk_ids: &MetalBuffer,
+        topk_weights: &MetalBuffer,
+        down_w: &MetalStackedMoeWeights,
+        out: &MetalBuffer,
+        seq_len: usize,
+        top_k: usize,
+    ) {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct MoeLinearParams {
+            seq_len: u32,
+            top_k: u32,
+            out_features: u32,
+            in_features: u32,
+            group_size: u32,
+        }
+        let params = MoeLinearParams {
+            seq_len: seq_len as u32,
+            top_k: top_k as u32,
+            out_features: down_w.out_features as u32,
+            in_features: down_w.in_features as u32,
+            group_size: down_w.group_size as u32,
+        };
+        let pipe = if down_w.scale_is_bf16 {
+            &self.ctx.p_moe_q4_down_weighted_bf16
+        } else {
+            &self.ctx.p_moe_q4_down_weighted
+        };
+        self.encoder.setComputePipelineState(pipe);
+        self.set_buf(x_slots, 0);
+        self.set_buf(topk_ids, 1);
+        self.set_buf(topk_weights, 2);
+        self.set_buf(&down_w.weight, 3);
+        self.set_buf(&down_w.scales, 4);
+        self.set_buf(&down_w.biases, 5);
+        self.set_buf(out, 6);
+        self.set_bytes(&params, 7);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: down_w.out_features.div_ceil(4),
+                height: seq_len,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    pub fn encode_add_sigmoid_gated_inplace(
+        &self,
+        dst: &MetalBuffer,
+        src: &MetalBuffer,
+        gate_scalar: &MetalBuffer,
+        seq_len: usize,
+        dim: usize,
+    ) {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct AddGatedParams {
+            seq_len: u32,
+            dim: u32,
+        }
+        let params = AddGatedParams {
+            seq_len: seq_len as u32,
+            dim: dim as u32,
+        };
+        self.encoder
+            .setComputePipelineState(&self.ctx.p_add_sigmoid_gated_inplace);
+        self.set_buf(dst, 0);
+        self.set_buf(src, 1);
+        self.set_buf(gate_scalar, 2);
+        self.set_bytes(&params, 3);
+        let tg_x = dim.min(256);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: dim.div_ceil(tg_x),
+                height: seq_len,
+                depth: 1,
+            },
+            MTLSize {
+                width: tg_x,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_layer_norm(
+        &self,
+        x: &MetalBuffer,
+        weight: &MetalBuffer,
+        bias: &MetalBuffer,
+        out: &MetalBuffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct LayerNormParams {
+            rows: u32,
+            dim: u32,
+            eps: f32,
+        }
+        let params = LayerNormParams {
+            rows: rows as u32,
+            dim: dim as u32,
+            eps,
+        };
+        self.encoder.setComputePipelineState(&self.ctx.p_layer_norm);
+        self.set_buf(x, 0);
+        self.set_buf(weight, 1);
+        self.set_buf(bias, 2);
+        self.set_buf(out, 3);
+        self.set_bytes(&params, 4);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: rows,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    /// Dense BF16 linear projection (uses Metal 4 native half x bfloat M5 Neural Accelerator GEMM).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_linear_bf16(
+        &self,
+        x: &MetalBuffer,
+        weight_bf16: &MetalBuffer,
+        bias: Option<&MetalBuffer>,
+        out: &MetalBuffer,
+        seq_len: usize,
+        out_features: usize,
+        in_features: usize,
+    ) {
+        let params = LinearDenseParams {
+            seq_len: seq_len as u32,
+            out_features: out_features as u32,
+            in_features: in_features as u32,
+            dtype_tag: 2,
+            has_linear_bias: u32::from(bias.is_some()),
+        };
+        let bias_buf = bias.unwrap_or(&self.ctx.dummy_buf);
+
+        #[cfg(mllm_metal4)]
+        if seq_len >= 8 {
+            self.encoder
+                .setComputePipelineState(&self.ctx.p_gemm_f16_bf16_m4);
+            self.set_buf(x, 0);
+            self.set_buf(weight_bf16, 1);
+            self.set_buf(bias_buf, 2);
+            self.set_buf(out, 3);
+            self.set_bytes(&params, 4);
+            self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                MTLSize {
+                    width: out_features.div_ceil(64),
+                    height: seq_len.div_ceil(64),
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 128,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            return;
+        }
+
+        self.encoder
+            .setComputePipelineState(&self.ctx.p_linear_dense);
+        self.set_buf(x, 0);
+        self.set_buf(weight_bf16, 1);
+        self.set_buf(bias_buf, 2);
+        self.set_buf(out, 3);
+        self.set_bytes(&params, 4);
+        let simds_per_tg = 4usize;
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: out_features.div_ceil(simds_per_tg),
+                height: seq_len,
+                depth: 1,
+            },
+            MTLSize {
+                width: simds_per_tg * 32,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    pub fn encode_vision_qkv_rope_inplace(
+        &self,
+        qkv: &MetalBuffer,
+        cos_tbl: &MetalBuffer,
+        sin_tbl: &MetalBuffer,
+        seq_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+    ) {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct VisionAttnParams {
+            seq_len: u32,
+            num_heads: u32,
+            head_dim: u32,
+            scale: f32,
+        }
+        let params = VisionAttnParams {
+            seq_len: seq_len as u32,
+            num_heads: num_heads as u32,
+            head_dim: head_dim as u32,
+            scale: 1.0f32 / (head_dim as f32).sqrt(),
+        };
+        let half_d = head_dim / 2;
+        self.encoder
+            .setComputePipelineState(&self.ctx.p_vision_qkv_rope_inplace);
+        self.set_buf(qkv, 0);
+        self.set_buf(cos_tbl, 1);
+        self.set_buf(sin_tbl, 2);
+        self.set_bytes(&params, 3);
+        let tg_x = half_d.min(64).max(1);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: half_d.div_ceil(tg_x),
+                height: num_heads,
+                depth: seq_len,
+            },
+            MTLSize {
+                width: tg_x,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    pub fn encode_vision_sdpa_bidirectional(
+        &self,
+        qkv: &MetalBuffer,
+        out: &MetalBuffer,
+        seq_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+    ) {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct VisionAttnParams {
+            seq_len: u32,
+            num_heads: u32,
+            head_dim: u32,
+            scale: f32,
+        }
+        let params = VisionAttnParams {
+            seq_len: seq_len as u32,
+            num_heads: num_heads as u32,
+            head_dim: head_dim as u32,
+            scale: 1.0f32 / (head_dim as f32).sqrt(),
+        };
+        self.encoder
+            .setComputePipelineState(&self.ctx.p_vision_sdpa_bidirectional);
+        self.set_buf(qkv, 0);
+        self.set_buf(out, 1);
+        self.set_bytes(&params, 2);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: num_heads,
+                height: seq_len,
+                depth: 1,
+            },
+            MTLSize {
+                width: 32,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    pub fn encode_gelu_tanh_inplace(&self, x: &MetalBuffer, count: usize) {
+        let count_u32 = count as u32;
+        self.encoder
+            .setComputePipelineState(&self.ctx.p_gelu_tanh_inplace);
+        self.set_buf(x, 0);
+        self.set_bytes(&count_u32, 1);
+        let tg = 256usize;
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: count.div_ceil(tg),
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: tg,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    pub fn encode_gelu_exact_inplace(&self, x: &MetalBuffer, count: usize) {
+        let count_u32 = count as u32;
+        self.encoder
+            .setComputePipelineState(&self.ctx.p_gelu_exact_inplace);
+        self.set_buf(x, 0);
+        self.set_bytes(&count_u32, 1);
+        let tg = 256usize;
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: count.div_ceil(tg),
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: tg,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    pub fn encode_splice_vision_embeds(
+        &self,
+        hidden: &MetalBuffer,
+        vis_embeds: &MetalBuffer,
+        dst_positions: &MetalBuffer,
+        num_vis_tokens: usize,
+        hidden_size: usize,
+    ) {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct SpliceVisionParams {
+            num_vis_tokens: u32,
+            hidden_size: u32,
+        }
+        let params = SpliceVisionParams {
+            num_vis_tokens: num_vis_tokens as u32,
+            hidden_size: hidden_size as u32,
+        };
+        self.encoder
+            .setComputePipelineState(&self.ctx.p_splice_vision_embeds);
+        self.set_buf(hidden, 0);
+        self.set_buf(vis_embeds, 1);
+        self.set_buf(dst_positions, 2);
+        self.set_bytes(&params, 3);
+        let tg_x = hidden_size.min(256);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: hidden_size.div_ceil(tg_x),
+                height: num_vis_tokens,
+                depth: 1,
+            },
+            MTLSize {
+                width: tg_x,
                 height: 1,
                 depth: 1,
             },

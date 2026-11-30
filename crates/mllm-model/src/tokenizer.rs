@@ -268,6 +268,9 @@ impl BpeTokenizer {
                 s.push_str("<|im_end|>\n");
             }
             s.push_str("<|im_start|>assistant\n");
+            if model_type.starts_with("qwen3_5") {
+                s.push_str("<think>\n\n</think>\n\n");
+            }
             s
         } else {
             messages

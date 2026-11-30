@@ -211,6 +211,30 @@ impl SafetensorsStore {
             Ok(WeightMatrix::Dense(weight))
         }
     }
+
+    /// Loads a 3D stacked MLX MoE expert weight tensor `[num_experts, out_features, in_packed]`
+    /// together with its `[num_experts, out_features, in_groups]` scales and biases.
+    pub fn load_stacked_q4_tensors(
+        &self,
+        prefix: &str,
+        num_experts: usize,
+        out_features: usize,
+        in_features: usize,
+    ) -> Result<(Tensor, Tensor, Tensor, u32, usize)> {
+        let weight = self.load_tensor(&format!("{prefix}.weight"))?;
+        let scales = self.load_tensor(&format!("{prefix}.scales"))?;
+        let biases = self.load_tensor(&format!("{prefix}.biases"))?;
+        if weight.shape().len() != 3 || weight.shape()[0] != num_experts || weight.shape()[1] != out_features {
+            return Err(ModelError::InvalidSafetensors(format!(
+                "unexpected MoE weight shape {:?} for {prefix} (expected [{num_experts}, {out_features}, *])",
+                weight.shape()
+            )));
+        }
+        let pack_factor = in_features / weight.shape()[2].max(1);
+        let bits = (32 / pack_factor.max(1)) as u32;
+        let group_size = in_features / scales.shape()[2].max(1);
+        Ok((weight, scales, biases, bits, group_size))
+    }
 }
 
 #[cfg(test)]

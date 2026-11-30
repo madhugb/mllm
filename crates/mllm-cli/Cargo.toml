@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 axum.workspace = true
+base64.workspace = true
 clap.workspace = true
 mllm-core.workspace = true
 mllm-model.workspace = true
