@@ -130,6 +130,10 @@ impl SafetensorsStore {
         self.tensors.contains_key(name)
     }
 
+    pub fn shards(&self) -> &[Arc<Mmap>] {
+        &self.shards
+    }
+
     pub fn tensor_names(&self) -> Vec<&str> {
         let mut names: Vec<&str> = self.tensors.keys().map(String::as_str).collect();
         names.sort_unstable();

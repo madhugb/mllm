@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use mllm_core::cpu_ops::{compute_rope_inv_freq, sample_token};
-use mllm_core::metal::{MetalBuffer, MetalContext, MetalStackedMoeWeights, MetalWeightMatrix};
+use mllm_core::metal::{InFlightCmd, MetalBuffer, MetalContext, MetalStackedMoeWeights, MetalWeightMatrix};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
@@ -161,7 +161,8 @@ struct Qwen35Layer {
 struct Qwen35Scratch {
     capacity_seq: usize,
     token_ids: MetalBuffer,
-    position_ids: MetalBuffer, // i32 [3 * seq]
+    position_ids: MetalBuffer,     // i32 [3 * seq]
+    position_ids_dec: MetalBuffer, // i32 [8]: double-buffered [slot0: 0..3, slot1: 4..7] for async decode
     hidden: MetalBuffer,
     normed: MetalBuffer,
     proj_out: MetalBuffer,
@@ -193,6 +194,12 @@ struct Qwen35Scratch {
     topk_ids: MetalBuffer,      // u32 [seq * top_k]
     topk_weights: MetalBuffer,  // f32 [seq * top_k]
     moe_hidden: MetalBuffer,    // f16 [seq * top_k * moe_inter]
+    moe_sorted_pairs: MetalBuffer, // u32 [seq * top_k]
+    moe_tile_exp_len: MetalBuffer, // u32 [num_experts + seq * top_k / 32 + 16]
+    moe_tile_start: MetalBuffer,   // u32 [num_experts + seq * top_k / 32 + 16]
+    moe_total_tiles: MetalBuffer,  // u32 [4]
+    moe_down_slots: Option<MetalBuffer>, // f16 [seq * top_k * h] (lazy for prefill)
+    moe_down_slots_cap: usize,
     shared_gate_f32: MetalBuffer, // f32 [seq]
     shared_mid: MetalBuffer,    // f16 [seq * shared_inter]
     shared_up: MetalBuffer,     // f16 [seq * shared_inter]
@@ -231,6 +238,7 @@ impl Qwen35Scratch {
             capacity_seq: cap,
             token_ids: ctx.alloc_u32(cap)?,
             position_ids: ctx.alloc_i32(cap * 3)?,
+            position_ids_dec: ctx.alloc_i32(8)?,
             hidden: ctx.alloc_f16(cap * h)?,
             normed: ctx.alloc_f16(cap * h)?,
             proj_out: ctx.alloc_f16(cap * h)?,
@@ -256,6 +264,12 @@ impl Qwen35Scratch {
             topk_ids: ctx.alloc_u32(cap * top_k)?,
             topk_weights: ctx.alloc_f32(cap * top_k)?,
             moe_hidden: ctx.alloc_f16(cap * top_k * moe_inter)?,
+            moe_sorted_pairs: ctx.alloc_u32(cap * top_k)?,
+            moe_tile_exp_len: ctx.alloc_u32(num_experts + (cap * top_k).div_ceil(16) + 16)?,
+            moe_tile_start: ctx.alloc_u32(num_experts + (cap * top_k).div_ceil(16) + 16)?,
+            moe_total_tiles: ctx.alloc_u32(4)?,
+            moe_down_slots: None,
+            moe_down_slots_cap: 0,
             shared_gate_f32: ctx.alloc_f32(cap)?,
             shared_mid: ctx.alloc_f16(cap * shared_inter)?,
             shared_up: ctx.alloc_f16(cap * shared_inter)?,
@@ -281,8 +295,16 @@ impl Qwen35Scratch {
 
     fn ensure_dequant_scratch(&mut self, ctx: &MetalContext) -> Result<()> {
         if self.dequant_scratch.is_none() {
-            // 12 MB L2-resident scratchpad for Metal 4 K=dynamic_extent prefill
-            self.dequant_scratch = Some(ctx.alloc_f16(6 * 1024 * 1024)?);
+            // 40 MB (20M FP16 elems) for double-buffered One-Shot INT8 Metal 4 Neural Accelerator QMM
+            self.dequant_scratch = Some(ctx.alloc_f16(20 * 1024 * 1024)?);
+        }
+        Ok(())
+    }
+
+    fn ensure_moe_down_slots(&mut self, ctx: &MetalContext, needed_elems: usize) -> Result<()> {
+        if self.moe_down_slots.is_none() || self.moe_down_slots_cap < needed_elems {
+            self.moe_down_slots = Some(ctx.alloc_f16(needed_elems)?);
+            self.moe_down_slots_cap = needed_elems;
         }
         Ok(())
     }
@@ -316,6 +338,9 @@ impl Qwen35MetalModel {
 
     pub fn load(config: ModelConfig, store: &SafetensorsStore) -> Result<Self> {
         let ctx = MetalContext::new()?;
+        let mut shard_cache: HashMap<usize, MetalBuffer> = HashMap::new();
+        // Overlap Qwen 3.5 Metal pipeline compilation with parallel aligned shard pre-copying.
+        ctx.prewarm_aligned_shards(store.shards(), &mut shard_cache, true)?;
         let default_bits = config.quantization.as_ref().map_or(4, |q| q.bits);
         let default_group = config.quantization.as_ref().map_or(64, |q| q.group_size);
 
@@ -340,7 +365,6 @@ impl Qwen35MetalModel {
             Ok(ctx.from_f32_slice(&v)?)
         };
 
-        let mut shard_cache: HashMap<usize, MetalBuffer> = HashMap::new();
         let h = config.hidden_size;
         let q_dim = config.num_attention_heads * config.head_dim();
         let key_dim = config.linear_num_key_heads * config.linear_key_head_dim;
@@ -654,18 +678,22 @@ impl Qwen35MetalModel {
         Ok((tokens, grids))
     }
 
-    /// Runs a single command-buffer forward pass (prefill or decode) and returns either
-    /// greedy GPU argmax token or full FP32 logits.
+    /// Encodes and submits a single command-buffer forward pass (prefill or decode).
+    /// Supports zero-bubble double-buffered async GPU pipelining (`gpu_in_slot` / `gpu_out_slot`).
     #[allow(clippy::too_many_arguments)]
-    fn forward_step(
+    fn encode_and_submit(
         &mut self,
         tokens: &[u32],
         position_ids: &[i32], // [3 * seq_len]
-        vis_splice: Option<(&MetalBuffer, &MetalBuffer, usize)>, // (vis_embeds, dst_positions, count)
+        vis_splice: Option<(&MetalBuffer, &MetalBuffer, usize)>,
         state: &mut Qwen35MetalState,
         run_gpu_argmax: bool,
-    ) -> Result<u32> {
-        let seq_len = tokens.len();
+        gpu_in_slot: Option<usize>,
+        gpu_out_slot: usize,
+        pipelined: bool,
+        wait_prev_event: bool,
+    ) -> Result<Option<InFlightCmd>> {
+        let seq_len = if gpu_in_slot.is_some() { 1 } else { tokens.len() };
         let start_pos = state.seq_len;
         if start_pos + seq_len > state.max_seq_len {
             return Err(ModelError::InvalidConfig(format!(
@@ -679,14 +707,26 @@ impl Qwen35MetalModel {
         if seq_len >= 128 {
             self.scratch.ensure_dequant_scratch(&self.ctx)?;
         }
+        if seq_len >= 8 && self.config.num_experts > 0 {
+            let needed = seq_len * self.config.num_experts_per_tok.max(1) * self.config.hidden_size;
+            self.scratch.ensure_moe_down_slots(&self.ctx, needed)?;
+        }
         let dq_scratch = if seq_len >= 128 {
             self.scratch.dequant_scratch.as_ref()
         } else {
             None
         };
 
-        self.scratch.token_ids.as_u32_slice_mut()[..seq_len].copy_from_slice(tokens);
-        self.scratch.position_ids.as_i32_slice_mut()[..3 * seq_len].copy_from_slice(position_ids);
+        let (pos_buf_is_dec, pos_byte_offset) = if gpu_in_slot.is_some() {
+            let slot_off = gpu_out_slot * 4; // 4 i32s (16 bytes) per slot
+            self.scratch.position_ids_dec.as_i32_slice_mut()[slot_off..slot_off + 3]
+                .copy_from_slice(&position_ids[..3]);
+            (true, slot_off * 4)
+        } else {
+            self.scratch.token_ids.as_u32_slice_mut()[..seq_len].copy_from_slice(tokens);
+            self.scratch.position_ids.as_i32_slice_mut()[..3 * seq_len].copy_from_slice(position_ids);
+            (false, 0usize)
+        };
 
         let h = self.config.hidden_size;
         let n_heads = self.config.num_attention_heads;
@@ -707,15 +747,25 @@ impl Qwen35MetalModel {
         let num_experts = self.config.num_experts;
         let top_k = self.config.num_experts_per_tok;
 
-        let batch = self.ctx.begin_batch()?;
+        let batch = self.ctx.begin_batch_with_event(wait_prev_event)?;
 
-        // 1. Token embeddings
-        batch.encode_embedding(
-            &self.embed_tokens,
-            &self.scratch.token_ids,
-            seq_len,
-            &self.scratch.hidden,
-        );
+        // 1. Token embeddings (GPU-to-GPU argmax handoff on pipelined decode!)
+        if let Some(in_slot) = gpu_in_slot {
+            batch.encode_embedding_at_offset(
+                &self.embed_tokens,
+                &self.scratch.argmax_out,
+                in_slot * 4,
+                1,
+                &self.scratch.hidden,
+            );
+        } else {
+            batch.encode_embedding(
+                &self.embed_tokens,
+                &self.scratch.token_ids,
+                seq_len,
+                &self.scratch.hidden,
+            );
+        }
         batch.barrier();
 
         // 1b. Optional multimodal vision feature splice at <|image_pad|> positions
@@ -733,64 +783,101 @@ impl Qwen35MetalModel {
         }
 
         // 2. 40 Hybrid Transformer Layers
+        // `pending_residual` tracks whether `scratch.proj_out` still needs to be added into `scratch.hidden`.
+        // During decode (`seq_len == 1`), MoE down fuses `hidden += out` in-place, and DeltaNet Quad /
+        // FullAttn QKV / Final LM-Head fuse RMSNorm directly into SRAM (-41 full GPU barriers/token!).
+        let mut pending_residual = false;
         for (l_idx, layer) in self.layers.iter().enumerate() {
-            if l_idx == 0 {
-                batch.encode_rms_norm(
-                    &self.scratch.hidden,
-                    0,
-                    &layer.input_layernorm,
-                    &self.scratch.normed,
-                    seq_len,
-                    h,
-                    eps,
-                );
-            } else {
-                batch.encode_rms_norm_residual(
-                    &self.scratch.hidden,
-                    &self.scratch.proj_out,
-                    &layer.input_layernorm,
-                    &self.scratch.normed,
-                    seq_len,
-                    h,
-                    eps,
-                );
-            }
-            batch.barrier();
-
-            // 2a. Attention branch: Gated DeltaNet OR Gated Full Attention
+            // 2a. Pre-Attention RMSNorm + Attention branch: Gated DeltaNet OR Gated Full Attention
             match &layer.attn {
                 AttnBranch::Linear(lin) => {
                     let lin_slot = state.linear_state[l_idx].as_ref().unwrap();
-                    batch.encode_linear_with_scratch(
-                        &self.scratch.normed,
-                        seq_len,
-                        &lin.in_proj_qkv,
-                        None,
-                        &self.scratch.lin_qkv,
-                        dq_scratch,
-                    );
-                    batch.encode_linear_with_scratch(
-                        &self.scratch.normed,
-                        seq_len,
-                        &lin.in_proj_z,
-                        None,
-                        &self.scratch.lin_z,
-                        dq_scratch,
-                    );
-                    batch.encode_linear(
-                        &self.scratch.normed,
-                        seq_len,
-                        &lin.in_proj_a,
-                        None,
-                        &self.scratch.lin_a,
-                    );
-                    batch.encode_linear(
-                        &self.scratch.normed,
-                        seq_len,
-                        &lin.in_proj_b,
-                        None,
-                        &self.scratch.lin_b,
-                    );
+                    if seq_len == 1
+                        && !pending_residual
+                        && batch.try_encode_qmv_quad_rms(
+                            &self.scratch.hidden,
+                            &layer.input_layernorm,
+                            eps,
+                            &lin.in_proj_qkv,
+                            &lin.in_proj_z,
+                            &lin.in_proj_a,
+                            &lin.in_proj_b,
+                            &self.scratch.lin_qkv,
+                            &self.scratch.lin_z,
+                            &self.scratch.lin_a,
+                            &self.scratch.lin_b,
+                        )
+                    {
+                        // Fused RMSNorm + 4-way DeltaNet QMV in ONE dispatch!
+                    } else {
+                        if !pending_residual {
+                            batch.encode_rms_norm(
+                                &self.scratch.hidden,
+                                0,
+                                &layer.input_layernorm,
+                                &self.scratch.normed,
+                                seq_len,
+                                h,
+                                eps,
+                            );
+                        } else {
+                            batch.encode_rms_norm_residual(
+                                &self.scratch.hidden,
+                                &self.scratch.proj_out,
+                                &layer.input_layernorm,
+                                &self.scratch.normed,
+                                seq_len,
+                                h,
+                                eps,
+                            );
+                        }
+                        batch.barrier();
+
+                        if !(seq_len == 1
+                            && batch.try_encode_qmv_quad(
+                                &self.scratch.normed,
+                                &lin.in_proj_qkv,
+                                &lin.in_proj_z,
+                                &lin.in_proj_a,
+                                &lin.in_proj_b,
+                                &self.scratch.lin_qkv,
+                                &self.scratch.lin_z,
+                                &self.scratch.lin_a,
+                                &self.scratch.lin_b,
+                            ))
+                        {
+                            batch.encode_linear_with_scratch(
+                                &self.scratch.normed,
+                                seq_len,
+                                &lin.in_proj_qkv,
+                                None,
+                                &self.scratch.lin_qkv,
+                                dq_scratch,
+                            );
+                            batch.encode_linear_with_scratch(
+                                &self.scratch.normed,
+                                seq_len,
+                                &lin.in_proj_z,
+                                None,
+                                &self.scratch.lin_z,
+                                dq_scratch,
+                            );
+                            batch.encode_linear(
+                                &self.scratch.normed,
+                                seq_len,
+                                &lin.in_proj_a,
+                                None,
+                                &self.scratch.lin_a,
+                            );
+                            batch.encode_linear(
+                                &self.scratch.normed,
+                                seq_len,
+                                &lin.in_proj_b,
+                                None,
+                                &self.scratch.lin_b,
+                            );
+                        }
+                    }
                     batch.barrier();
 
                     batch.encode_causal_conv1d_silu_split(
@@ -808,44 +895,65 @@ impl Qwen35MetalModel {
                     );
                     batch.barrier();
 
-                    batch.encode_l2_norm_qk_deltanet(
-                        &self.scratch.lin_q,
-                        &self.scratch.lin_k,
-                        seq_len,
-                        hk,
-                        dk,
-                    );
-                    batch.barrier();
+                    if seq_len == 1 && dk == 128 && dv == 128 {
+                        batch.encode_gated_delta_decode_fused(
+                            &self.scratch.lin_q,
+                            &self.scratch.lin_k,
+                            &self.scratch.lin_v,
+                            &self.scratch.lin_z,
+                            &self.scratch.lin_a,
+                            &self.scratch.lin_b,
+                            &lin.a_log,
+                            &lin.dt_bias,
+                            &lin.norm_weight,
+                            &lin_slot.ssm_state,
+                            &self.scratch.lin_normed,
+                            hk,
+                            hv,
+                            dk,
+                            eps,
+                        );
+                        batch.barrier();
+                    } else {
+                        batch.encode_l2_norm_qk_deltanet(
+                            &self.scratch.lin_q,
+                            &self.scratch.lin_k,
+                            seq_len,
+                            hk,
+                            dk,
+                        );
+                        batch.barrier();
 
-                    batch.encode_gated_delta_recurrence(
-                        &self.scratch.lin_q,
-                        &self.scratch.lin_k,
-                        &self.scratch.lin_v,
-                        &self.scratch.lin_a,
-                        &self.scratch.lin_b,
-                        &lin.a_log,
-                        &lin.dt_bias,
-                        &lin_slot.ssm_state,
-                        &self.scratch.lin_y,
-                        seq_len,
-                        hk,
-                        hv,
-                        dk,
-                        dv,
-                    );
-                    batch.barrier();
+                        batch.encode_gated_delta_recurrence(
+                            &self.scratch.lin_q,
+                            &self.scratch.lin_k,
+                            &self.scratch.lin_v,
+                            &self.scratch.lin_a,
+                            &self.scratch.lin_b,
+                            &lin.a_log,
+                            &lin.dt_bias,
+                            &lin_slot.ssm_state,
+                            &self.scratch.lin_y,
+                            seq_len,
+                            hk,
+                            hv,
+                            dk,
+                            dv,
+                        );
+                        batch.barrier();
 
-                    batch.encode_rms_norm_gated_silu(
-                        &self.scratch.lin_y,
-                        &self.scratch.lin_z,
-                        &lin.norm_weight,
-                        &self.scratch.lin_normed,
-                        seq_len,
-                        hv,
-                        dv,
-                        eps,
-                    );
-                    batch.barrier();
+                        batch.encode_rms_norm_gated_silu(
+                            &self.scratch.lin_y,
+                            &self.scratch.lin_z,
+                            &lin.norm_weight,
+                            &self.scratch.lin_normed,
+                            seq_len,
+                            hv,
+                            dv,
+                            eps,
+                        );
+                        batch.barrier();
+                    }
 
                     batch.encode_linear_with_scratch(
                         &self.scratch.lin_normed,
@@ -864,88 +972,191 @@ impl Qwen35MetalModel {
                     } else {
                         &self.scratch.q_full
                     };
-                    batch.encode_linear_with_scratch(
-                        &self.scratch.normed,
-                        seq_len,
-                        &fa.q_proj,
-                        None,
-                        q_target,
-                        dq_scratch,
-                    );
-                    batch.encode_linear_with_scratch(
-                        &self.scratch.normed,
-                        seq_len,
-                        &fa.k_proj,
-                        None,
-                        &self.scratch.k_full,
-                        dq_scratch,
-                    );
-                    batch.encode_linear_with_scratch(
-                        &self.scratch.normed,
-                        seq_len,
-                        &fa.v_proj,
-                        None,
-                        &self.scratch.v_full,
-                        dq_scratch,
-                    );
+                    if seq_len == 1
+                        && !pending_residual
+                        && batch.try_encode_qmv_qkv_rms(
+                            &self.scratch.hidden,
+                            &layer.input_layernorm,
+                            eps,
+                            &fa.q_proj,
+                            None,
+                            &fa.k_proj,
+                            None,
+                            &fa.v_proj,
+                            None,
+                            q_target,
+                            &self.scratch.k_full,
+                            &self.scratch.v_full,
+                        )
+                    {
+                        // Fused RMSNorm + FullAttn QKV in ONE dispatch!
+                    } else {
+                        if !pending_residual {
+                            batch.encode_rms_norm(
+                                &self.scratch.hidden,
+                                0,
+                                &layer.input_layernorm,
+                                &self.scratch.normed,
+                                seq_len,
+                                h,
+                                eps,
+                            );
+                        } else {
+                            batch.encode_rms_norm_residual(
+                                &self.scratch.hidden,
+                                &self.scratch.proj_out,
+                                &layer.input_layernorm,
+                                &self.scratch.normed,
+                                seq_len,
+                                h,
+                                eps,
+                            );
+                        }
+                        batch.barrier();
+
+                        if !(seq_len == 1
+                            && batch.try_encode_qmv_qkv(
+                                &self.scratch.normed,
+                                &fa.q_proj,
+                                None,
+                                &fa.k_proj,
+                                None,
+                                &fa.v_proj,
+                                None,
+                                q_target,
+                                &self.scratch.k_full,
+                                &self.scratch.v_full,
+                            ))
+                        {
+                            batch.encode_linear_with_scratch(
+                                &self.scratch.normed,
+                                seq_len,
+                                &fa.q_proj,
+                                None,
+                                q_target,
+                                dq_scratch,
+                            );
+                            batch.encode_linear_with_scratch(
+                                &self.scratch.normed,
+                                seq_len,
+                                &fa.k_proj,
+                                None,
+                                &self.scratch.k_full,
+                                dq_scratch,
+                            );
+                            batch.encode_linear_with_scratch(
+                                &self.scratch.normed,
+                                seq_len,
+                                &fa.v_proj,
+                                None,
+                                &self.scratch.v_full,
+                                dq_scratch,
+                            );
+                        }
+                    }
                     batch.barrier();
 
-                    if self.config.attn_output_gate {
-                        batch.encode_split_q_and_gate(
+                    let pos_buf = if pos_buf_is_dec {
+                        &self.scratch.position_ids_dec
+                    } else {
+                        &self.scratch.position_ids
+                    };
+
+                    if self.config.attn_output_gate && head_dim <= 256 {
+                        // Fused Split(Q,Gate)+RMSNorm(Q)+M-RoPE(Q) and RMSNorm(K)+M-RoPE(K)+KVWrite
+                        // in parallel before ONE single barrier (eliminates 3 dispatches + 2 barriers per full layer!)
+                        batch.encode_q_split_norm_mrope(
                             &self.scratch.q_and_gate,
+                            &fa.q_norm,
+                            pos_buf,
+                            pos_byte_offset,
+                            &self.mrope_selector,
+                            &self.inv_freq,
                             &self.scratch.q_full,
                             &self.scratch.attn_gate,
-                            seq_len,
                             n_heads,
                             head_dim,
+                            rotary_dim,
+                            seq_len,
+                            eps,
+                        );
+                        batch.encode_k_norm_mrope_kv_write(
+                            &self.scratch.k_full,
+                            &self.scratch.v_full,
+                            &fa.k_norm,
+                            pos_buf,
+                            pos_byte_offset,
+                            &self.mrope_selector,
+                            &self.inv_freq,
+                            &kv_slot.k,
+                            &kv_slot.v,
+                            n_kv,
+                            head_dim,
+                            rotary_dim,
+                            start_pos,
+                            seq_len,
+                            max_seq_len,
+                            eps,
+                        );
+                        batch.barrier();
+                    } else {
+                        if self.config.attn_output_gate {
+                            batch.encode_split_q_and_gate(
+                                &self.scratch.q_and_gate,
+                                &self.scratch.q_full,
+                                &self.scratch.attn_gate,
+                                seq_len,
+                                n_heads,
+                                head_dim,
+                            );
+                            batch.barrier();
+                        }
+
+                        // Per-head QK RMSNorm
+                        batch.encode_rms_norm_inplace(
+                            &self.scratch.q_full,
+                            &fa.q_norm,
+                            seq_len * n_heads,
+                            head_dim,
+                            eps,
+                        );
+                        batch.encode_rms_norm_inplace(
+                            &self.scratch.k_full,
+                            &fa.k_norm,
+                            seq_len * n_kv,
+                            head_dim,
+                            eps,
+                        );
+                        batch.barrier();
+
+                        // Partial Interleaved M-RoPE on Q and Fused M-RoPE(K) + KV Cache Write
+                        batch.encode_mrope_partial_inplace(
+                            &self.scratch.q_full,
+                            pos_buf,
+                            &self.mrope_selector,
+                            &self.inv_freq,
+                            n_heads,
+                            head_dim,
+                            rotary_dim,
+                            seq_len,
+                        );
+                        batch.encode_mrope_k_and_kv_write(
+                            &self.scratch.k_full,
+                            &self.scratch.v_full,
+                            &kv_slot.k,
+                            &kv_slot.v,
+                            pos_buf,
+                            &self.mrope_selector,
+                            &self.inv_freq,
+                            n_kv,
+                            head_dim,
+                            rotary_dim,
+                            start_pos,
+                            seq_len,
+                            max_seq_len,
                         );
                         batch.barrier();
                     }
-
-                    // Per-head QK RMSNorm
-                    batch.encode_rms_norm_inplace(
-                        &self.scratch.q_full,
-                        &fa.q_norm,
-                        seq_len * n_heads,
-                        head_dim,
-                        eps,
-                    );
-                    batch.encode_rms_norm_inplace(
-                        &self.scratch.k_full,
-                        &fa.k_norm,
-                        seq_len * n_kv,
-                        head_dim,
-                        eps,
-                    );
-                    batch.barrier();
-
-                    // Partial Interleaved M-RoPE on Q and Fused M-RoPE(K) + KV Cache Write
-                    batch.encode_mrope_partial_inplace(
-                        &self.scratch.q_full,
-                        &self.scratch.position_ids,
-                        &self.mrope_selector,
-                        &self.inv_freq,
-                        n_heads,
-                        head_dim,
-                        rotary_dim,
-                        seq_len,
-                    );
-                    batch.encode_mrope_k_and_kv_write(
-                        &self.scratch.k_full,
-                        &self.scratch.v_full,
-                        &kv_slot.k,
-                        &kv_slot.v,
-                        &self.scratch.position_ids,
-                        &self.mrope_selector,
-                        &self.inv_freq,
-                        n_kv,
-                        head_dim,
-                        rotary_dim,
-                        start_pos,
-                        seq_len,
-                        max_seq_len,
-                    );
-                    batch.barrier();
 
                     // Causal GQA Attention (head_dim=256 supported in both FlashAttn-2 & Split-KV!)
                     if seq_len == 1 && start_pos + 1 > 64 {
@@ -1067,7 +1278,7 @@ impl Qwen35MetalModel {
                         batch.barrier();
                     }
 
-                    // Softmax + Top-8 routing + shared expert down_proj
+                    // Softmax + Top-8 routing (tiny 1-TG kernel -> finishes in ~1 us!)
                     batch.encode_moe_router_topk(
                         &self.scratch.router_logits,
                         &self.scratch.topk_ids,
@@ -1077,48 +1288,107 @@ impl Qwen35MetalModel {
                         top_k,
                         self.config.norm_topk_prob,
                     );
-                    batch.encode_linear_with_scratch(
-                        &self.scratch.shared_mid,
-                        seq_len,
-                        &moe.shared_down,
-                        None,
-                        &self.scratch.shared_out,
-                        dq_scratch,
-                    );
+                    // On decode (seq_len < 8), overlap shared_down with moe_q4_gate_up_swiglu
+                    // so routed experts start IMMEDIATELY after the 1 us router_topk!
+                    if seq_len >= 8 {
+                        batch.encode_linear_with_scratch(
+                            &self.scratch.shared_mid,
+                            seq_len,
+                            &moe.shared_down,
+                            None,
+                            &self.scratch.shared_out,
+                            dq_scratch,
+                        );
+                    }
                     batch.barrier();
 
-                    // Active top-8 routed experts: fused gate+up+SwiGLU -> weighted down sum
-                    batch.encode_moe_q4_gate_up_swiglu(
-                        &self.scratch.normed,
-                        &self.scratch.topk_ids,
-                        &moe.switch_gate,
-                        &moe.switch_up,
-                        &self.scratch.moe_hidden,
-                        seq_len,
-                        top_k,
-                    );
-                    batch.barrier();
+                    // Active top-8 routed experts:
+                    // For prefill (seq_len >= 8), use Expert-Bucketed Metal 4 gather_qmm + fused shared add!
+                    let used_gather = if seq_len >= 8 {
+                        if let Some(down_slots) = self.scratch.moe_down_slots.as_ref() {
+                            batch.try_encode_moe_prefill_gather(
+                                &self.scratch.normed,
+                                &self.scratch.topk_ids,
+                                &self.scratch.topk_weights,
+                                &self.scratch.moe_sorted_pairs,
+                                &self.scratch.moe_tile_exp_len,
+                                &self.scratch.moe_tile_start,
+                                &self.scratch.moe_total_tiles,
+                                &moe.switch_gate,
+                                &moe.switch_up,
+                                &moe.switch_down,
+                                &self.scratch.moe_hidden,
+                                down_slots,
+                                &self.scratch.shared_out,
+                                &self.scratch.shared_gate_f32,
+                                &self.scratch.proj_out,
+                                seq_len,
+                                num_experts,
+                                top_k,
+                            )
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
 
-                    batch.encode_moe_q4_down_weighted(
-                        &self.scratch.moe_hidden,
-                        &self.scratch.topk_ids,
-                        &self.scratch.topk_weights,
-                        &moe.switch_down,
-                        &self.scratch.proj_out,
-                        seq_len,
-                        top_k,
-                    );
-                    batch.barrier();
+                    if used_gather {
+                        pending_residual = true;
+                        batch.barrier();
+                    } else {
+                        batch.encode_moe_q4_gate_up_swiglu(
+                            &self.scratch.normed,
+                            &self.scratch.topk_ids,
+                            &moe.switch_gate,
+                            &moe.switch_up,
+                            &self.scratch.moe_hidden,
+                            seq_len,
+                            top_k,
+                        );
+                        if seq_len < 8 {
+                            batch.encode_linear_with_scratch(
+                                &self.scratch.shared_mid,
+                                seq_len,
+                                &moe.shared_down,
+                                None,
+                                &self.scratch.shared_out,
+                                dq_scratch,
+                            );
+                        }
+                        batch.barrier();
 
-                    // Add sigmoid-gated shared expert output into proj_out
-                    batch.encode_add_sigmoid_gated_inplace(
-                        &self.scratch.proj_out,
-                        &self.scratch.shared_out,
-                        &self.scratch.shared_gate_f32,
-                        seq_len,
-                        h,
-                    );
-                    batch.barrier();
+                        // Fused MoE down projection + weighted top-k sum + sigmoid-gated shared expert add
+                        // (+ in-place residual add into `hidden` on decode so next layer fuses RMSNorm!)
+                        if seq_len == 1
+                            && batch.try_encode_moe_q4_down_weighted_add_shared_res(
+                                &self.scratch.moe_hidden,
+                                &self.scratch.topk_ids,
+                                &self.scratch.topk_weights,
+                                &moe.switch_down,
+                                &self.scratch.shared_out,
+                                &self.scratch.shared_gate_f32,
+                                &self.scratch.hidden,
+                                top_k,
+                            )
+                        {
+                            pending_residual = false;
+                        } else {
+                            batch.encode_moe_q4_down_weighted_add_shared(
+                                &self.scratch.moe_hidden,
+                                &self.scratch.topk_ids,
+                                &self.scratch.topk_weights,
+                                &moe.switch_down,
+                                &self.scratch.shared_out,
+                                &self.scratch.shared_gate_f32,
+                                &self.scratch.proj_out,
+                                seq_len,
+                                top_k,
+                            );
+                            pending_residual = true;
+                        }
+                        batch.barrier();
+                    }
                 }
                 MlpBranch::Dense(mlp) => {
                     if seq_len == 1
@@ -1163,56 +1433,128 @@ impl Qwen35MetalModel {
                         &self.scratch.proj_out,
                         dq_scratch,
                     );
+                    pending_residual = true;
                     batch.barrier();
                 }
             }
         }
 
-        // 3. Final Residual Add + Final RMSNorm (only last token needed for next-token logits!)
-        if seq_len == 1 {
-            batch.encode_rms_norm_residual(
-                &self.scratch.hidden,
-                &self.scratch.proj_out,
-                &self.final_norm,
-                &self.scratch.normed,
-                1,
-                h,
-                eps,
-            );
-        } else {
-            batch.encode_add_inplace(&self.scratch.hidden, &self.scratch.proj_out, seq_len * h);
-            batch.barrier();
-            let last_offset = (seq_len - 1) * h * 2;
-            batch.encode_rms_norm(
-                &self.scratch.hidden,
-                last_offset,
-                &self.final_norm,
-                &self.scratch.normed,
-                1,
-                h,
-                eps,
-            );
-        }
-        batch.barrier();
-
-        // 4. LM Head -> FP32 logits
+        // 3 & 4. Final RMSNorm + LM Head: fused persistent RMSNorm + LM-Head + Argmax on decode!
         let head = self.lm_head.as_ref().unwrap_or(&self.embed_tokens);
-        batch.encode_linear_f32out(&self.scratch.normed, 1, head, None, &self.scratch.logits);
-
-        if run_gpu_argmax {
-            batch.barrier();
-            batch.encode_argmax(
-                &self.scratch.logits,
+        if seq_len == 1
+            && !pending_residual
+            && run_gpu_argmax
+            && batch.try_encode_qmv_lm_head_argmax_rms(
+                &self.scratch.hidden,
+                &self.final_norm,
+                eps,
+                head,
                 &self.scratch.argmax_vals,
                 &self.scratch.argmax_idxs,
                 &self.scratch.argmax_out,
-                self.config.vocab_size,
-            );
+                gpu_out_slot * 4,
+            )
+        {
+            // Fused Final RMSNorm + LM-Head + Argmax wrote winning token directly!
+        } else {
+            if seq_len == 1 {
+                if pending_residual {
+                    batch.encode_rms_norm_residual(
+                        &self.scratch.hidden,
+                        &self.scratch.proj_out,
+                        &self.final_norm,
+                        &self.scratch.normed,
+                        1,
+                        h,
+                        eps,
+                    );
+                } else {
+                    batch.encode_rms_norm(
+                        &self.scratch.hidden,
+                        0,
+                        &self.final_norm,
+                        &self.scratch.normed,
+                        1,
+                        h,
+                        eps,
+                    );
+                }
+            } else {
+                if pending_residual {
+                    batch.encode_add_inplace(&self.scratch.hidden, &self.scratch.proj_out, seq_len * h);
+                    batch.barrier();
+                }
+                let last_offset = (seq_len - 1) * h * 2;
+                batch.encode_rms_norm(
+                    &self.scratch.hidden,
+                    last_offset,
+                    &self.final_norm,
+                    &self.scratch.normed,
+                    1,
+                    h,
+                    eps,
+                );
+            }
+            batch.barrier();
+
+            if run_gpu_argmax
+                && batch.try_encode_qmv_lm_head_argmax(
+                    &self.scratch.normed,
+                    head,
+                    &self.scratch.argmax_vals,
+                    &self.scratch.argmax_idxs,
+                    &self.scratch.argmax_out,
+                    gpu_out_slot * 4,
+                )
+            {
+                // Fused LM-Head + Argmax wrote winning token directly into argmax_out[gpu_out_slot]!
+            } else {
+                batch.encode_linear_f32out(&self.scratch.normed, 1, head, None, &self.scratch.logits);
+
+                if run_gpu_argmax {
+                    batch.barrier();
+                    batch.encode_argmax_at_offset(
+                        &self.scratch.logits,
+                        &self.scratch.argmax_vals,
+                        &self.scratch.argmax_idxs,
+                        &self.scratch.argmax_out,
+                        gpu_out_slot * 4,
+                        1,
+                        self.config.vocab_size,
+                    );
+                }
+            }
         }
 
-        batch.commit_and_wait();
         state.seq_len += seq_len;
+        if pipelined {
+            Ok(Some(batch.commit_pipelined()))
+        } else {
+            batch.commit_and_wait();
+            Ok(None)
+        }
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn forward_step(
+        &mut self,
+        tokens: &[u32],
+        position_ids: &[i32],
+        vis_splice: Option<(&MetalBuffer, &MetalBuffer, usize)>,
+        state: &mut Qwen35MetalState,
+        run_gpu_argmax: bool,
+    ) -> Result<u32> {
+        self.encode_and_submit(
+            tokens,
+            position_ids,
+            vis_splice,
+            state,
+            run_gpu_argmax,
+            None,
+            0,
+            false,
+            false,
+        )?;
         if run_gpu_argmax {
             Ok(self.scratch.argmax_out.as_u32_slice()[0])
         } else {
@@ -1300,20 +1642,78 @@ impl Qwen35MetalModel {
 
         let mut generated = 0usize;
         let t_decode = Instant::now();
-        for step in 0..max_new_tokens {
-            if eos_ids.contains(&next_tok) {
-                break;
-            }
-            on_token(next_tok);
-            generated += 1;
-            if step + 1 >= max_new_tokens {
-                break;
-            }
+        if greedy {
+            // Zero-bubble double-buffered async GPU pipelined decode!
+            // `next_tok` is already resident in `scratch.argmax_out[0]` on GPU.
+            if max_new_tokens > 0 && !eos_ids.contains(&next_tok) {
+                on_token(next_tok);
+                generated += 1;
 
-            let pos = state.seq_len as i32 + state.rope_delta;
-            let dec_pos = [pos, pos, pos];
-            next_tok = self.forward_step(&[next_tok], &dec_pos, None, &mut state, greedy)?;
-            if !greedy {
+                if generated < max_new_tokens && state.seq_len < max_seq {
+                    let pos = state.seq_len as i32 + state.rope_delta;
+                    let dec_pos = [pos, pos, pos];
+                    let mut cur_cmd = self.encode_and_submit(
+                        &[],
+                        &dec_pos,
+                        None,
+                        &mut state,
+                        true,
+                        Some(0),
+                        1,
+                        true,
+                        false,
+                    )?;
+                    let mut cur_out_slot = 1usize;
+
+                    while let Some(cmd) = cur_cmd.take() {
+                        let mut next_cmd = None;
+                        let next_out_slot = 1 - cur_out_slot;
+                        if generated + 1 < max_new_tokens && state.seq_len < max_seq {
+                            let npos = state.seq_len as i32 + state.rope_delta;
+                            let ndec_pos = [npos, npos, npos];
+                            next_cmd = self.encode_and_submit(
+                                &[],
+                                &ndec_pos,
+                                None,
+                                &mut state,
+                                true,
+                                Some(cur_out_slot),
+                                next_out_slot,
+                                true,
+                                true,
+                            )?;
+                        }
+
+                        cmd.wait();
+                        let tok = self.scratch.argmax_out.as_u32_slice()[cur_out_slot];
+                        if eos_ids.contains(&tok) {
+                            if let Some(nc) = next_cmd {
+                                nc.wait();
+                            }
+                            break;
+                        }
+
+                        on_token(tok);
+                        generated += 1;
+                        cur_cmd = next_cmd;
+                        cur_out_slot = next_out_slot;
+                    }
+                }
+            }
+        } else {
+            for step in 0..max_new_tokens {
+                if eos_ids.contains(&next_tok) {
+                    break;
+                }
+                on_token(next_tok);
+                generated += 1;
+                if step + 1 >= max_new_tokens {
+                    break;
+                }
+
+                let pos = state.seq_len as i32 + state.rope_delta;
+                let dec_pos = [pos, pos, pos];
+                let _ = self.forward_step(&[next_tok], &dec_pos, None, &mut state, false)?;
                 next_tok = sample_token(self.scratch.logits.as_f32_slice(), temperature, top_p, &mut rng);
             }
         }

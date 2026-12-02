@@ -492,9 +492,22 @@ impl MetalVisionTower {
         batch.encode_add_inplace(&hidden, &pos_emb_buf, seq_len * dim);
         batch.barrier();
 
-        // 3. 27 ViT transformer blocks
-        for blk in &self.blocks {
-            batch.encode_layer_norm(&hidden, &blk.norm1_w, &blk.norm1_b, &normed, seq_len, dim, 1e-6);
+        // 3. 27 ViT transformer blocks (residual adds fused into subsequent LayerNorm!)
+        for (b_idx, blk) in self.blocks.iter().enumerate() {
+            if b_idx == 0 {
+                batch.encode_layer_norm(&hidden, &blk.norm1_w, &blk.norm1_b, &normed, seq_len, dim, 1e-6);
+            } else {
+                batch.encode_layer_norm_residual(
+                    &hidden,
+                    &proj_out,
+                    &blk.norm1_w,
+                    &blk.norm1_b,
+                    &normed,
+                    seq_len,
+                    dim,
+                    1e-6,
+                );
+            }
             batch.barrier();
 
             batch.encode_linear_bf16(&normed, &blk.qkv_w, Some(&blk.qkv_b), &qkv, seq_len, dim * 3, dim);
@@ -509,10 +522,16 @@ impl MetalVisionTower {
             batch.encode_linear_bf16(&attn_out, &blk.proj_w, Some(&blk.proj_b), &proj_out, seq_len, dim, dim);
             batch.barrier();
 
-            batch.encode_add_inplace(&hidden, &proj_out, seq_len * dim);
-            batch.barrier();
-
-            batch.encode_layer_norm(&hidden, &blk.norm2_w, &blk.norm2_b, &normed, seq_len, dim, 1e-6);
+            batch.encode_layer_norm_residual(
+                &hidden,
+                &proj_out,
+                &blk.norm2_w,
+                &blk.norm2_b,
+                &normed,
+                seq_len,
+                dim,
+                1e-6,
+            );
             batch.barrier();
 
             batch.encode_linear_bf16(&normed, &blk.fc1_w, Some(&blk.fc1_b), &mlp_mid, seq_len, ff, dim);
@@ -523,13 +542,19 @@ impl MetalVisionTower {
 
             batch.encode_linear_bf16(&mlp_mid, &blk.fc2_w, Some(&blk.fc2_b), &proj_out, seq_len, dim, ff);
             batch.barrier();
-
-            batch.encode_add_inplace(&hidden, &proj_out, seq_len * dim);
-            batch.barrier();
         }
 
-        // 4. Spatial PatchMerger: LayerNorm(dim) -> reshape [merged_tokens, dim*4] -> fc1 -> GELU(exact) -> fc2
-        batch.encode_layer_norm(&hidden, &self.merger_norm_w, &self.merger_norm_b, &normed, seq_len, dim, 1e-6);
+        // 4. Spatial PatchMerger: Fused final residual + LayerNorm(dim) -> fc1 -> GELU(exact) -> fc2
+        batch.encode_layer_norm_residual(
+            &hidden,
+            &proj_out,
+            &self.merger_norm_w,
+            &self.merger_norm_b,
+            &normed,
+            seq_len,
+            dim,
+            1e-6,
+        );
         batch.barrier();
 
         batch.encode_linear_bf16(
