@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -26,6 +27,8 @@ struct TokenizerModelJson {
     vocab: HashMap<String, u32>,
     #[serde(default)]
     merges: Vec<MergeEntry>,
+    #[serde(default)]
+    byte_fallback: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -33,9 +36,14 @@ struct TokenizerJson {
     model: TokenizerModelJson,
     #[serde(default)]
     added_tokens: Vec<AddedToken>,
+    #[serde(default)]
+    normalizer: Option<serde_json::Value>,
+    #[serde(default)]
+    decoder: Option<serde_json::Value>,
 }
 
-/// Pure-Rust HuggingFace Byte-Level BPE tokenizer (supports Qwen 2.5 / Qwen 3 / Llama 3).
+/// Pure-Rust HuggingFace BPE tokenizer supporting both GPT-2 Byte-Level BPE
+/// (Qwen 2.5 / Qwen 3 / Qwen 3.5 / Llama 3) and Metaspace + ByteFallback BPE (Gemma 4).
 pub struct BpeTokenizer {
     vocab: HashMap<String, u32>,
     id_to_token: Vec<String>,
@@ -45,6 +53,9 @@ pub struct BpeTokenizer {
     merge_ranks: HashMap<(String, String), usize>,
     byte_to_char: [char; 256],
     char_to_byte: HashMap<char, u8>,
+    /// True for SentencePiece/Gemma-style `▁` metaspace + `<0xNN>` byte-fallback BPE.
+    metaspace_mode: bool,
+    unk_token_id: Option<u32>,
 }
 
 impl BpeTokenizer {
@@ -99,6 +110,19 @@ impl BpeTokenizer {
         }
 
         let (byte_to_char, char_to_byte) = build_gpt2_byte_maps();
+        let norm_has_metaspace = parsed
+            .normalizer
+            .as_ref()
+            .is_some_and(|v| v.to_string().contains('\u{2581}'));
+        let dec_has_metaspace = parsed
+            .decoder
+            .as_ref()
+            .is_some_and(|v| {
+                let s = v.to_string();
+                s.contains('\u{2581}') || s.contains("ByteFallback")
+            });
+        let metaspace_mode = parsed.model.byte_fallback || norm_has_metaspace || dec_has_metaspace;
+        let unk_token_id = vocab.get("<unk>").copied();
 
         Ok(Self {
             vocab,
@@ -108,6 +132,8 @@ impl BpeTokenizer {
             merge_ranks,
             byte_to_char,
             char_to_byte,
+            metaspace_mode,
+            unk_token_id,
         })
     }
 
@@ -158,13 +184,119 @@ impl BpeTokenizer {
             }
 
             let plain = &text[cursor..next_special];
-            for piece in pre_tokenize(plain) {
-                self.encode_piece(piece, &mut ids);
+            if self.metaspace_mode {
+                self.encode_metaspace_span(plain, &mut ids);
+            } else {
+                for piece in pre_tokenize(plain) {
+                    self.encode_piece(piece, &mut ids);
+                }
             }
             cursor = next_special;
         }
 
         ids
+    }
+
+    fn encode_metaspace_span(&self, span: &str, out: &mut Vec<u32>) {
+        if span.is_empty() {
+            return;
+        }
+        let mut symbols: Vec<String> = Vec::with_capacity(span.len());
+        for ch in span.chars() {
+            let mapped = if ch == ' ' { '\u{2581}' } else { ch };
+            let mut tmp = [0u8; 4];
+            let s = mapped.encode_utf8(&mut tmp);
+            if self.vocab.contains_key(s) {
+                symbols.push(s.to_string());
+            } else {
+                // ByteFallback: encode raw UTF-8 bytes as `<0xNN>`.
+                let mut orig = [0u8; 4];
+                for &b in ch.encode_utf8(&mut orig).as_bytes() {
+                    symbols.push(format!("<0x{b:02X}>"));
+                }
+            }
+        }
+
+        let n = symbols.len();
+        if n == 0 {
+            return;
+        }
+        if n >= 2 {
+            // O(N log N) linked-list + min-heap BPE merging (tie-break leftmost).
+            let mut prev: Vec<Option<usize>> = (0..n).map(|i| i.checked_sub(1)).collect();
+            let mut next: Vec<Option<usize>> =
+                (0..n).map(|i| if i + 1 < n { Some(i + 1) } else { None }).collect();
+            let mut alive = vec![true; n];
+            let mut version = vec![0u32; n];
+            let mut heap: BinaryHeap<Reverse<(usize, usize, u32, u32)>> = BinaryHeap::new();
+
+            for i in 0..n - 1 {
+                if let Some(&rank) = self
+                    .merge_ranks
+                    .get(&(symbols[i].clone(), symbols[i + 1].clone()))
+                {
+                    heap.push(Reverse((rank, i, 0, 0)));
+                }
+            }
+
+            while let Some(Reverse((_rank, left, v_left, v_right))) = heap.pop() {
+                if !alive[left] || version[left] != v_left {
+                    continue;
+                }
+                let Some(right) = next[left] else {
+                    continue;
+                };
+                if !alive[right] || version[right] != v_right {
+                    continue;
+                }
+
+                // Merge right into left.
+                let right_sym = std::mem::take(&mut symbols[right]);
+                symbols[left].push_str(&right_sym);
+                alive[right] = false;
+                version[left] += 1;
+
+                let after = next[right];
+                next[left] = after;
+                if let Some(a) = after {
+                    prev[a] = Some(left);
+                }
+
+                if let Some(p) = prev[left]
+                    && let Some(&r) = self
+                        .merge_ranks
+                        .get(&(symbols[p].clone(), symbols[left].clone()))
+                {
+                    heap.push(Reverse((r, p, version[p], version[left])));
+                }
+                if let Some(a) = next[left]
+                    && let Some(&r) = self
+                        .merge_ranks
+                        .get(&(symbols[left].clone(), symbols[a].clone()))
+                {
+                    heap.push(Reverse((r, left, version[left], version[a])));
+                }
+            }
+
+            let mut cur = Some(0usize);
+            while let Some(idx) = cur {
+                if alive[idx] {
+                    if let Some(&id) = self.vocab.get(&symbols[idx]) {
+                        out.push(id);
+                    } else if let Some(unk) = self.unk_token_id {
+                        out.push(unk);
+                    }
+                }
+                cur = next[idx];
+            }
+            return;
+        }
+
+        if let Some(&id) = self.vocab.get(&symbols[0]) {
+            out.push(id);
+        } else if let Some(unk) = self.unk_token_id {
+            out.push(unk);
+        }
     }
 
     fn encode_piece(&self, piece: &str, out: &mut Vec<u32>) {
@@ -215,6 +347,21 @@ impl BpeTokenizer {
         let Some(tok) = self.id_to_token.get(id as usize) else {
             return Vec::new();
         };
+        if self.metaspace_mode {
+            if let Some(byte) = parse_byte_fallback_token(tok) {
+                return vec![byte];
+            }
+            let mut bytes = Vec::with_capacity(tok.len());
+            for ch in tok.chars() {
+                if ch == '\u{2581}' {
+                    bytes.push(b' ');
+                } else {
+                    let mut tmp = [0u8; 4];
+                    bytes.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+                }
+            }
+            return bytes;
+        }
         let mut bytes = Vec::with_capacity(tok.len());
         for ch in tok.chars() {
             if let Some(&b) = self.char_to_byte.get(&ch) {
@@ -247,6 +394,9 @@ impl BpeTokenizer {
 
     /// Formats a multi-turn OpenAI-style message list `[(role, content)]`.
     pub fn format_messages(&self, model_type: &str, messages: &[(&str, &str)]) -> String {
+        if model_type.starts_with("gemma4") && self.token_to_id("<|turn>").is_some() {
+            return self.format_gemma4_messages(messages, false);
+        }
         if model_type.contains("llama") && self.token_to_id("<|start_header_id|>").is_some() {
             let mut s = String::from("<|begin_of_text|>");
             for &(role, content) in messages {
@@ -279,6 +429,48 @@ impl BpeTokenizer {
                 .collect::<Vec<_>>()
                 .join("\n")
         }
+    }
+
+    /// Formats messages using Gemma 4's official `<|turn>` / `<turn|>` chat template.
+    pub fn format_gemma4_messages(&self, messages: &[(&str, &str)], think: bool) -> String {
+        let mut s = String::from("<bos>");
+        let mut idx = 0usize;
+        let has_system = messages
+            .first()
+            .is_some_and(|(role, _)| *role == "system" || *role == "developer");
+        if think || has_system {
+            s.push_str("<|turn>system\n");
+            if think {
+                s.push_str("<|think|>\n");
+            }
+            if has_system {
+                s.push_str(messages[0].1.trim());
+                idx = 1;
+            }
+            s.push_str("<turn|>\n");
+        }
+        for &(role, content) in &messages[idx..] {
+            let mapped = if role == "assistant" { "model" } else { role };
+            s.push_str("<|turn>");
+            s.push_str(mapped);
+            s.push('\n');
+            s.push_str(content.trim());
+            s.push_str("<turn|>\n");
+        }
+        s.push_str("<|turn>model\n");
+        if !think {
+            s.push_str("<|channel>thought\n<channel|>");
+        }
+        s
+    }
+}
+
+fn parse_byte_fallback_token(tok: &str) -> Option<u8> {
+    let bytes = tok.as_bytes();
+    if bytes.len() == 6 && &bytes[0..3] == b"<0x" && bytes[5] == b'>' {
+        u8::from_str_radix(&tok[3..5], 16).ok()
+    } else {
+        None
     }
 }
 
@@ -551,5 +743,37 @@ mod tests {
         assert_eq!(ids, vec![16, 6, 11, 17]);
         assert_eq!(tok.decode(&ids, true), "hello world");
         assert_eq!(tok.decode(&ids, false), "<|im_start|>hello world<|im_end|>");
+    }
+
+    #[test]
+    fn test_metaspace_bpe_gemma4() {
+        let json = r#"{
+            "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "▁"},
+            "decoder": {"type": "Sequence", "decoders": [
+                {"type": "Replace", "pattern": {"String": "▁"}, "content": " "},
+                {"type": "ByteFallback"}
+            ]},
+            "model": {
+                "byte_fallback": true,
+                "vocab": {
+                    "<bos>": 2,
+                    "H": 10, "e": 11, "l": 12, "o": 13, "He": 14, "ll": 15, "Hell": 16, "Hello": 17,
+                    ",": 18, "▁": 19, "w": 20, "r": 21, "d": 22, "▁w": 23, "or": 24, "ld": 25, "▁wor": 26, "▁world": 27,
+                    "!": 28, "<0xF0>": 29, "<0x9F>": 30, "<0x9A>": 31, "<0x80>": 32
+                },
+                "merges": [
+                    ["H", "e"], ["l", "l"], ["He", "ll"], ["Hell", "o"],
+                    ["▁", "w"], ["o", "r"], ["l", "d"], ["▁w", "or"], ["▁wor", "ld"]
+                ]
+            },
+            "added_tokens": [
+                {"id": 2, "content": "<bos>", "special": true},
+                {"id": 105, "content": "<|turn>", "special": true}
+            ]
+        }"#;
+        let tok = BpeTokenizer::from_json_str(json).unwrap();
+        let ids = tok.encode("<bos><|turn>Hello, world!🚀");
+        assert_eq!(ids, vec![2, 105, 17, 18, 27, 28, 29, 30, 31, 32]);
+        assert_eq!(tok.decode(&ids, true), "Hello, world!🚀");
     }
 }

@@ -12,9 +12,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use mllm_model::{
-    BpeTokenizer, MetalTransformerModel, ModelConfig, PreprocessedImage, Qwen35MetalModel,
-    SpeculativeStrategy, StreamDecoder, TimeInfo, generate_speculative, preprocess_image_bytes,
-    preprocess_image_path,
+    BpeTokenizer, Gemma4MetalModel, Gemma4PreprocessedImage, MetalTransformerModel, ModelConfig,
+    PreprocessedImage, Qwen35MetalModel, SpeculativeStrategy, StreamDecoder, TimeInfo,
+    generate_speculative, preprocess_gemma4_image_bytes, preprocess_gemma4_image_path,
+    preprocess_image_bytes, preprocess_image_path,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -130,6 +131,25 @@ struct EngineJob {
 enum LoadedServerModel {
     Dense(MetalTransformerModel, Option<MetalTransformerModel>),
     Qwen35(Qwen35MetalModel),
+    Gemma4(Gemma4MetalModel),
+}
+
+fn decode_gemma4_image_url(
+    url: &str,
+    vcfg: &mllm_model::config::Gemma4VisionConfig,
+) -> std::result::Result<Gemma4PreprocessedImage, String> {
+    if let Some(rest) = url.strip_prefix("data:") {
+        let (_, b64) = rest
+            .split_once("base64,")
+            .ok_or_else(|| "data: URL must contain base64,".to_string())?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .map_err(|e| format!("invalid base64 image: {e}"))?;
+        preprocess_gemma4_image_bytes(&bytes, vcfg).map_err(|e| e.to_string())
+    } else {
+        let path = url.strip_prefix("file://").unwrap_or(url);
+        preprocess_gemma4_image_path(std::path::Path::new(path), vcfg).map_err(|e| e.to_string())
+    }
 }
 
 fn decode_image_url(
@@ -173,7 +193,7 @@ fn unix_timestamp() -> u64 {
 
 fn collect_eos_ids(cfg: &mllm_model::ModelConfig, tokenizer: &BpeTokenizer) -> Vec<u32> {
     let mut eos_ids = cfg.eos_token_ids();
-    for stop_lit in ["<|im_end|>", "<|eot_id|>", "<|endoftext|>", "</s>"] {
+    for stop_lit in ["<|im_end|>", "<|eot_id|>", "<|endoftext|>", "</s>", "<turn|>", "<eos>"] {
         if let Some(id) = tokenizer.token_to_id(stop_lit)
             && !eos_ids.contains(&id)
         {
@@ -205,7 +225,20 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
             let t0 = Instant::now();
             let tokenizer = BpeTokenizer::from_dir(&model_dir).map_err(|e| e.to_string())?;
             let probe = ModelConfig::from_dir(&model_dir).map_err(|e| e.to_string())?;
-            if probe.is_qwen3_5() {
+            if probe.is_gemma4() {
+                let model = Gemma4MetalModel::load_from_dir(&model_dir).map_err(|e| e.to_string())?;
+                let eos_ids = collect_eos_ids(&model.config, &tokenizer);
+                let summary = format!(
+                    "{} on {} ({:.1} MB active / {:.1} GB total weights, vision: {}) loaded in {:.1} ms",
+                    model.config.model_type,
+                    model.device_name(),
+                    model.active_weight_bytes() as f64 / (1024.0 * 1024.0),
+                    model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+                    model.has_vision(),
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+                Ok((LoadedServerModel::Gemma4(model), tokenizer, eos_ids, summary))
+            } else if probe.is_qwen3_5() {
                 let model = Qwen35MetalModel::load_from_dir(&model_dir).map_err(|e| e.to_string())?;
                 let eos_ids = collect_eos_ids(&model.config, &tokenizer);
                 let summary = format!(
@@ -265,6 +298,50 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
             };
 
             let res: std::result::Result<TimeInfo, String> = match &mut loaded {
+                LoadedServerModel::Gemma4(model) => (|| {
+                    let mut pre_imgs = Vec::with_capacity(job.image_urls.len());
+                    if !job.image_urls.is_empty() {
+                        let vcfg = model
+                            .config
+                            .gemma4_vision_config
+                            .as_ref()
+                            .ok_or_else(|| "model has no gemma4 vision_config".to_string())?;
+                        for url in &job.image_urls {
+                            pre_imgs.push(decode_gemma4_image_url(url, vcfg)?);
+                        }
+                    }
+                    let sys = job
+                        .messages
+                        .iter()
+                        .find(|(r, _)| r == "system")
+                        .map(|(_, c)| c.as_str());
+                    let user_text = job
+                        .messages
+                        .iter()
+                        .filter(|(r, _)| r != "system")
+                        .map(|(_, c)| c.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let prompt_tokens = model
+                        .build_prompt_tokens(&tokenizer, sys, &user_text, &pre_imgs, false)
+                        .map_err(|e| e.to_string())?;
+                    if prompt_tokens.is_empty() {
+                        return Err("encoded prompt is empty".into());
+                    }
+                    let (info, _) = model
+                        .generate_multimodal(
+                            &prompt_tokens,
+                            &pre_imgs,
+                            job.max_tokens,
+                            job.temperature,
+                            job.top_p,
+                            job.seed,
+                            &eos_ids,
+                            &mut on_tok,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    Ok(info)
+                })(),
                 LoadedServerModel::Qwen35(model) => (|| {
                     let mut pre_imgs = Vec::with_capacity(job.image_urls.len());
                     if !job.image_urls.is_empty() {

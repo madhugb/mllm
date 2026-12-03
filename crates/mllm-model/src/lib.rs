@@ -2,6 +2,8 @@ pub mod config;
 pub mod error;
 pub mod kv_cache;
 #[cfg(target_os = "macos")]
+pub mod gemma4_metal;
+#[cfg(target_os = "macos")]
 pub mod metal_transformer;
 #[cfg(target_os = "macos")]
 pub mod qwen3_5_metal;
@@ -15,6 +17,11 @@ pub mod vision;
 
 pub use config::ModelConfig;
 pub use error::{ModelError, Result};
+#[cfg(target_os = "macos")]
+pub use gemma4_metal::{
+    Gemma4MetalModel, Gemma4MetalState, Gemma4PreprocessedImage, preprocess_gemma4_image_bytes,
+    preprocess_gemma4_image_path,
+};
 pub use kv_cache::KvCache;
 #[cfg(target_os = "macos")]
 pub use metal_transformer::{MetalKvCache, MetalTransformerModel};

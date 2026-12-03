@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -28,6 +29,29 @@ pub struct QuantizationConfig {
     pub bits: u32,
     #[serde(default = "default_group_size")]
     pub group_size: usize,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+impl QuantizationConfig {
+    /// Resolve `(bits, group_size)` for a specific weight prefix, honoring
+    /// per-layer quantization overrides (e.g. 8-bit routers in 4-bit Gemma 4 MoE).
+    pub fn for_prefix(&self, prefix: &str) -> (u32, usize) {
+        if let Some(obj) = self.extra.get(prefix).and_then(|v| v.as_object()) {
+            let bits = obj
+                .get("bits")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .unwrap_or(self.bits);
+            let gs = obj
+                .get("group_size")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(self.group_size);
+            return (bits, gs);
+        }
+        (self.bits, self.group_size)
+    }
 }
 
 fn default_bits() -> u32 {
@@ -94,6 +118,60 @@ pub struct RopeParametersConfig {
     #[serde(default)]
     pub mrope_interleaved: bool,
     pub rope_type: Option<String>,
+    #[serde(default = "default_rope_factor")]
+    pub factor: f32,
+    pub full_attention: Option<Box<RopeParametersConfig>>,
+    pub sliding_attention: Option<Box<RopeParametersConfig>>,
+}
+
+fn default_rope_factor() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Gemma4VisionConfig {
+    #[serde(default)]
+    pub model_type: String,
+    pub num_hidden_layers: usize,
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    #[serde(default = "default_vision_patch_size")]
+    pub patch_size: usize,
+    #[serde(default = "default_gemma4_pooling_kernel")]
+    pub pooling_kernel_size: usize,
+    #[serde(default = "default_gemma4_output_length")]
+    pub default_output_length: usize,
+    #[serde(default = "default_gemma4_pos_embed_size")]
+    pub position_embedding_size: usize,
+    #[serde(default = "default_rms_norm_eps")]
+    pub rms_norm_eps: f32,
+    pub rope_parameters: Option<RopeParametersConfig>,
+    #[serde(default)]
+    pub standardize: bool,
+    #[serde(default)]
+    pub use_clipped_linears: bool,
+}
+
+fn default_gemma4_pooling_kernel() -> usize {
+    3
+}
+fn default_gemma4_output_length() -> usize {
+    280
+}
+fn default_gemma4_pos_embed_size() -> usize {
+    10240
+}
+
+impl Gemma4VisionConfig {
+    pub fn rope_theta(&self) -> f32 {
+        self.rope_parameters
+            .as_ref()
+            .map(|r| r.rope_theta)
+            .unwrap_or(100.0)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -227,12 +305,39 @@ pub struct ModelConfig {
     #[serde(default = "default_true")]
     pub norm_topk_prob: bool,
 
+    // Gemma 4 hybrid sliding/full attention, MoE, PLE, and KV-sharing fields
+    #[serde(default)]
+    pub attention_k_eq_v: bool,
+    #[serde(default)]
+    pub enable_moe_block: bool,
+    pub final_logit_softcapping: Option<f32>,
+    pub global_head_dim: Option<usize>,
+    pub num_global_key_value_heads: Option<usize>,
+    #[serde(default)]
+    pub hidden_size_per_layer_input: usize,
+    #[serde(default)]
+    pub vocab_size_per_layer_input: usize,
+    #[serde(default)]
+    pub num_kv_shared_layers: usize,
+    pub sliding_window: Option<usize>,
+    #[serde(default)]
+    pub top_k_experts: usize,
+    #[serde(default)]
+    pub use_double_wide_mlp: bool,
+    pub use_bidirectional_attention: Option<String>,
+    pub hidden_activation: Option<String>,
+
     // Multimodal / Vision fields
     pub vision_config: Option<VisionConfig>,
+    #[serde(skip)]
+    pub gemma4_vision_config: Option<Gemma4VisionConfig>,
     pub image_token_id: Option<u32>,
     pub video_token_id: Option<u32>,
     pub vision_start_token_id: Option<u32>,
     pub vision_end_token_id: Option<u32>,
+    pub boi_token_id: Option<u32>,
+    pub eoi_token_id: Option<u32>,
+    pub vision_soft_tokens_per_image: Option<usize>,
 
     #[serde(skip)]
     pub preprocessor: Option<PreprocessorConfig>,
@@ -265,7 +370,13 @@ impl ModelConfig {
                 inner.tie_word_embeddings = tie;
             }
             if let Some(vc) = raw.get("vision_config") {
-                inner.vision_config = serde_json::from_value(vc.clone()).ok();
+                if inner.model_type.starts_with("gemma4")
+                    || vc.get("model_type").and_then(|v| v.as_str()) == Some("gemma4_vision")
+                {
+                    inner.gemma4_vision_config = serde_json::from_value(vc.clone()).ok();
+                } else {
+                    inner.vision_config = serde_json::from_value(vc.clone()).ok();
+                }
             }
             inner.image_token_id = raw
                 .get("image_token_id")
@@ -283,6 +394,18 @@ impl ModelConfig {
                 .get("vision_end_token_id")
                 .and_then(|v| v.as_u64())
                 .map(|v| v as u32);
+            inner.boi_token_id = raw
+                .get("boi_token_id")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32);
+            inner.eoi_token_id = raw
+                .get("eoi_token_id")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32);
+            inner.vision_soft_tokens_per_image = raw
+                .get("vision_soft_tokens_per_image")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize);
             inner
         } else {
             serde_json::from_value(raw)?
@@ -307,8 +430,70 @@ impl ModelConfig {
         Ok(cfg)
     }
 
+    pub fn is_gemma4(&self) -> bool {
+        self.model_type.starts_with("gemma4")
+    }
+
     pub fn is_qwen3_5(&self) -> bool {
-        self.model_type.starts_with("qwen3_5") || !self.layer_types.is_empty()
+        self.model_type.starts_with("qwen3_5")
+            || (!self.is_gemma4() && self.layer_types.iter().any(|lt| lt == "linear_attention"))
+    }
+
+    pub fn gemma4_is_sliding_layer(&self, layer_idx: usize) -> bool {
+        if let Some(lt) = self.layer_types.get(layer_idx) {
+            lt == "sliding_attention"
+        } else {
+            (layer_idx + 1) % 6 != 0
+        }
+    }
+
+    pub fn gemma4_layer_head_dim(&self, layer_idx: usize) -> usize {
+        if !self.gemma4_is_sliding_layer(layer_idx) {
+            self.global_head_dim.unwrap_or_else(|| self.head_dim())
+        } else {
+            self.head_dim()
+        }
+    }
+
+    pub fn gemma4_layer_k_eq_v(&self, layer_idx: usize) -> bool {
+        self.attention_k_eq_v && !self.gemma4_is_sliding_layer(layer_idx)
+    }
+
+    pub fn gemma4_layer_kv_heads(&self, layer_idx: usize) -> usize {
+        if self.gemma4_layer_k_eq_v(layer_idx) {
+            self.num_global_key_value_heads
+                .unwrap_or_else(|| self.num_kv_heads())
+        } else {
+            self.num_kv_heads()
+        }
+    }
+
+    pub fn gemma4_rope_params(&self, is_sliding: bool) -> (f32, f32, f32, bool) {
+        // Returns (rope_theta, partial_rotary_factor, factor, is_proportional)
+        if let Some(rp) = &self.rope_parameters {
+            let sub = if is_sliding {
+                rp.sliding_attention.as_deref()
+            } else {
+                rp.full_attention.as_deref()
+            };
+            if let Some(s) = sub {
+                let is_prop = s.rope_type.as_deref() == Some("proportional");
+                return (s.rope_theta, s.partial_rotary_factor, s.factor, is_prop);
+            }
+        }
+        if is_sliding {
+            (10000.0, 1.0, 1.0, false)
+        } else {
+            (1_000_000.0, 0.25, 1.0, true)
+        }
+    }
+
+    pub fn gemma4_top_k_experts(&self) -> usize {
+        if self.top_k_experts > 0 {
+            self.top_k_experts
+        } else {
+            self.num_experts_per_tok
+        }
     }
 
     pub fn is_linear_layer(&self, layer_idx: usize) -> bool {

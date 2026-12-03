@@ -8,8 +8,9 @@ use std::time::Instant;
 use clap::{Parser, Subcommand, ValueEnum};
 #[cfg(target_os = "macos")]
 use mllm_model::{
-    MetalTransformerModel, PreprocessedImage, Qwen35MetalModel, SpeculativeStrategy,
-    generate_speculative, preprocess_image_path,
+    Gemma4MetalModel, Gemma4PreprocessedImage, MetalTransformerModel, PreprocessedImage,
+    Qwen35MetalModel, SpeculativeStrategy, generate_speculative, preprocess_gemma4_image_path,
+    preprocess_image_path,
 };
 use mllm_model::{BpeTokenizer, ModelConfig, SafetensorsStore, StreamDecoder, TimeInfo, TransformerModel};
 
@@ -169,7 +170,7 @@ fn main() {
 
 fn collect_eos_ids(cfg: &ModelConfig, tokenizer: &BpeTokenizer) -> Vec<u32> {
     let mut eos_ids = cfg.eos_token_ids();
-    for stop_lit in ["<|im_end|>", "<|eot_id|>", "<|endoftext|>", "</s>"] {
+    for stop_lit in ["<|im_end|>", "<|eot_id|>", "<|endoftext|>", "</s>", "<turn|>", "<eos>"] {
         if let Some(id) = tokenizer.token_to_id(stop_lit)
             && !eos_ids.contains(&id)
         {
@@ -222,7 +223,106 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     return Err("Metal backend is only available on macOS".into());
 
                     #[cfg(target_os = "macos")]
-                    if probe_cfg.is_qwen3_5() {
+                    if probe_cfg.is_gemma4() {
+                        let mut model = Gemma4MetalModel::load_from_dir(&model_dir)?;
+                        let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+                        let mut pre_imgs: Vec<Gemma4PreprocessedImage> =
+                            Vec::with_capacity(images.len());
+                        if !images.is_empty() {
+                            let vcfg = model.config.gemma4_vision_config.as_ref().ok_or(
+                                "model config has no gemma4 vision_config for --image prompts",
+                            )?;
+                            for img_path in &images {
+                                pre_imgs.push(preprocess_gemma4_image_path(img_path, vcfg)?);
+                            }
+                        }
+
+                        let prompt_tokens = if raw && pre_imgs.is_empty() {
+                            tokenizer.encode(&prompt)
+                        } else {
+                            model.build_prompt_tokens(
+                                &tokenizer,
+                                system.as_deref(),
+                                &prompt,
+                                &pre_imgs,
+                                think,
+                            )?
+                        };
+                        if prompt_tokens.is_empty() {
+                            return Err("encoded prompt is empty".into());
+                        }
+                        let eos_ids = collect_eos_ids(&model.config, &tokenizer);
+
+                        eprintln!(
+                            "[mllm] loaded {} on {} ({:.1} MB active / {:.1} GB total weights, {:.1} GB GPU budget) in {:.1} ms | prompt: {} tokens{}",
+                            model.config.model_type,
+                            model.device_name(),
+                            model.active_weight_bytes() as f64 / (1024.0 * 1024.0),
+                            model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+                            model.recommended_max_working_set_gb(),
+                            load_ms,
+                            prompt_tokens.len(),
+                            if pre_imgs.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" ({} image(s))", pre_imgs.len())
+                            }
+                        );
+
+                        let mut stdout = io::stdout().lock();
+                        let mut decoder = StreamDecoder::new(&tokenizer, true);
+                        let mut on_tok = |tok: u32| {
+                            let piece = decoder.push(tok);
+                            if !piece.is_empty() {
+                                let _ = write!(stdout, "{piece}");
+                                let _ = stdout.flush();
+                            }
+                        };
+
+                        let (time_info, vision_ms) = model.generate_multimodal(
+                            &prompt_tokens,
+                            &pre_imgs,
+                            max_tokens,
+                            temperature,
+                            top_p,
+                            seed,
+                            &eos_ids,
+                            &mut on_tok,
+                        )?;
+
+                        let tail = decoder.flush();
+                        if !tail.is_empty() {
+                            let _ = write!(stdout, "{tail}");
+                        }
+                        let _ = writeln!(stdout);
+                        let _ = stdout.flush();
+
+                        if !pre_imgs.is_empty() {
+                            eprintln!(
+                                "[mllm] vision: {:.1} ms | prefill: {} tok in {:.1} ms ({:.1} tok/s) | decode: {} tok in {:.1} ms ({:.1} tok/s) | bw: {:.1} GB/s",
+                                vision_ms,
+                                time_info.prompt_tokens,
+                                time_info.prompt_ms,
+                                time_info.prefill_tok_per_sec,
+                                time_info.completion_tokens,
+                                time_info.decode_ms,
+                                time_info.decode_tok_per_sec,
+                                time_info.effective_bandwidth_gbps,
+                            );
+                        } else {
+                            eprintln!(
+                                "[mllm] prefill: {} tok in {:.1} ms ({:.1} tok/s) | decode: {} tok in {:.1} ms ({:.1} tok/s) | bw: {:.1} GB/s",
+                                time_info.prompt_tokens,
+                                time_info.prompt_ms,
+                                time_info.prefill_tok_per_sec,
+                                time_info.completion_tokens,
+                                time_info.decode_ms,
+                                time_info.decode_tok_per_sec,
+                                time_info.effective_bandwidth_gbps,
+                            );
+                        }
+                    } else if probe_cfg.is_qwen3_5() {
                         let mut model = Qwen35MetalModel::load_from_dir(&model_dir)?;
                         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -523,7 +623,41 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     return Err("Metal backend is only available on macOS".into());
 
                     #[cfg(target_os = "macos")]
-                    if ModelConfig::from_dir(&model_dir)?.is_qwen3_5() {
+                    {
+                        let bench_cfg = ModelConfig::from_dir(&model_dir)?;
+                        if bench_cfg.is_gemma4() {
+                            let mut model = Gemma4MetalModel::load_from_dir(&model_dir)?;
+                            let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+                            let prompt_tokens: Vec<u32> = (0..prompt_len)
+                                .map(|i| ((i * 13 + 7) % model.config.vocab_size.max(1)) as u32)
+                                .collect();
+
+                            let _ = model.generate_multimodal(&prompt_tokens, &[], 4, 0.0, 1.0, 0, &[], |_| {})?;
+                            let (info, _) =
+                                model.generate_multimodal(&prompt_tokens, &[], gen_len, 0.0, 1.0, 0, &[], |_| {})?;
+
+                            println!("=== mllm bench (Metal: {}) ===", model.device_name());
+                            println!("model_type     : {}", model.config.model_type);
+                            println!(
+                                "active_weights : {:.2} MB (total {:.2} GB)",
+                                model.active_weight_bytes() as f64 / (1024.0 * 1024.0),
+                                model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+                            );
+                            println!("load_time      : {:.1} ms", load_ms);
+                            println!(
+                                "prefill        : {} tok in {:.1} ms ({:.1} tok/s)",
+                                info.prompt_tokens, info.prompt_ms, info.prefill_tok_per_sec
+                            );
+                            println!(
+                                "decode         : {} tok in {:.1} ms ({:.1} tok/s)",
+                                info.completion_tokens, info.decode_ms, info.decode_tok_per_sec
+                            );
+                            println!(
+                                "effective_bw   : {:.1} GB/s",
+                                info.effective_bandwidth_gbps
+                            );
+                        } else if bench_cfg.is_qwen3_5() {
                         let mut model = Qwen35MetalModel::load_from_dir(&model_dir)?;
                         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -634,6 +768,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                                 info.speculative_proposed
                             );
                         }
+                    }
                     }
                 }
                 CliDevice::Cpu => {
