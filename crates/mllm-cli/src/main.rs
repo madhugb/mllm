@@ -128,6 +128,16 @@ enum Commands {
         prefix_cache_mb: usize,
     },
 
+    /// Zero-socket offline JSON-lines stdin/stdout chat engine (Metal)
+    Stdio {
+        /// Path to model directory
+        model_dir: PathBuf,
+
+        /// Automatic Prefix Cache memory budget in MB (0 disables prefix caching)
+        #[arg(long, default_value_t = 1024)]
+        prefix_cache_mb: usize,
+    },
+
     /// Benchmark prefill & decode tok/s and achieved memory bandwidth (GB/s)
     Bench {
         /// Path to model directory
@@ -609,6 +619,25 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 draft_k,
                 host,
                 port,
+                prefix_cache_mb,
+            })?;
+        }
+
+        Commands::Stdio {
+            model_dir,
+            prefix_cache_mb,
+        } => {
+            #[cfg(not(target_os = "macos"))]
+            return Err("mllm stdio requires macOS Metal in v0.1".into());
+
+            #[cfg(target_os = "macos")]
+            server::run_stdio(server::ServerConfig {
+                model_dir,
+                draft_dir: None,
+                ngram: false,
+                draft_k: 5,
+                host: String::new(),
+                port: 0,
                 prefix_cache_mb,
             })?;
         }

@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::convert::Infallible;
+use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -294,6 +295,591 @@ fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
     idx
 }
 
+fn load_server_model(
+    model_dir: &PathBuf,
+    draft_dir: Option<&PathBuf>,
+    ngram: bool,
+    draft_k: usize,
+    prefix_cache_bytes: usize,
+) -> std::result::Result<(LoadedServerModel, BpeTokenizer, Vec<u32>, String, String), String> {
+    let t0 = Instant::now();
+    let tokenizer = BpeTokenizer::from_dir(model_dir).map_err(|e| e.to_string())?;
+    let probe = ModelConfig::from_dir(model_dir).map_err(|e| e.to_string())?;
+    let cache_desc = if prefix_cache_bytes > 0 {
+        format!("{} MB LRU", prefix_cache_bytes / (1024 * 1024))
+    } else {
+        "off".to_string()
+    };
+    if probe.is_gemma4() {
+        let model = Gemma4MetalModel::load_from_dir(model_dir).map_err(|e| e.to_string())?;
+        let eos_ids = collect_eos_ids(&model.config, &tokenizer);
+        let model_type = model.config.model_type.clone();
+        let summary = format!(
+            "{} on {} ({:.1} MB active / {:.1} GB total weights, vision: {}, prefix_cache: {}) loaded in {:.1} ms",
+            model.config.model_type,
+            model.device_name(),
+            model.active_weight_bytes() as f64 / (1024.0 * 1024.0),
+            model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+            model.has_vision(),
+            cache_desc,
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        Ok((
+            LoadedServerModel::Gemma4 {
+                model,
+                working_state: None,
+                working_tokens: Vec::new(),
+                cache: PrefixCache::new(prefix_cache_bytes),
+            },
+            tokenizer,
+            eos_ids,
+            model_type,
+            summary,
+        ))
+    } else if probe.is_qwen3_5() {
+        let model = Qwen35MetalModel::load_from_dir(model_dir).map_err(|e| e.to_string())?;
+        let eos_ids = collect_eos_ids(&model.config, &tokenizer);
+        let model_type = model.config.model_type.clone();
+        let summary = format!(
+            "{} on {} ({:.1} MB active / {:.1} GB total weights, vision: {}, prefix_cache: {}) loaded in {:.1} ms",
+            model.config.model_type,
+            model.device_name(),
+            model.active_weight_bytes() as f64 / (1024.0 * 1024.0),
+            model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+            model.has_vision(),
+            cache_desc,
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        Ok((
+            LoadedServerModel::Qwen35 {
+                model,
+                working_state: None,
+                working_tokens: Vec::new(),
+                cache: PrefixCache::new(prefix_cache_bytes),
+            },
+            tokenizer,
+            eos_ids,
+            model_type,
+            summary,
+        ))
+    } else {
+        let model = MetalTransformerModel::load_from_dir(model_dir).map_err(|e| e.to_string())?;
+        let draft = if let Some(dd) = draft_dir {
+            Some(MetalTransformerModel::load_from_dir(dd).map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        let eos_ids = collect_eos_ids(&model.config, &tokenizer);
+        let model_type = model.config.model_type.clone();
+        let spec_desc = if draft.is_some() {
+            format!("draft-model (k={draft_k})")
+        } else if ngram {
+            format!("n-gram (k={draft_k})")
+        } else {
+            "standard".to_string()
+        };
+        let summary = format!(
+            "{} on {} ({:.1} MB active weights, speculative: {}, prefix_cache: {}) loaded in {:.1} ms",
+            model.config.model_type,
+            model.device_name(),
+            model.active_weight_bytes() as f64 / (1024.0 * 1024.0),
+            spec_desc,
+            cache_desc,
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        Ok((
+            LoadedServerModel::Dense {
+                model,
+                draft,
+                working_kv: None,
+                working_tokens: Vec::new(),
+                cache: PrefixCache::new(prefix_cache_bytes),
+            },
+            tokenizer,
+            eos_ids,
+            model_type,
+            summary,
+        ))
+    }
+}
+
+fn execute_engine_job(
+    loaded: &mut LoadedServerModel,
+    tokenizer: &BpeTokenizer,
+    eos_ids: &[u32],
+    ngram: bool,
+    draft_k: usize,
+    job: EngineJob,
+) {
+    let use_json_grammar = job
+        .response_format
+        .as_ref()
+        .is_some_and(ResponseFormat::is_json);
+    let effective_thinking = !use_json_grammar && job.enable_thinking;
+
+    let mut decoder = StreamDecoder::new_preserving_markers(tokenizer);
+    let tx_clone = job.tx.clone();
+    let stops = job.stops.clone();
+    let max_stop_hold = stops
+        .iter()
+        .map(|s| s.len().saturating_sub(1))
+        .max()
+        .unwrap_or(0);
+    let mut accumulated = String::new();
+    let mut emitted_len = 0usize;
+    let mut stopped_by_seq = false;
+    let json_done = Cell::new(false);
+
+    let mut json_state = JsonGrammarState::new_object();
+    let mut json_picker_fn = |logits: &[f32]| -> Option<u32> {
+        if json_state.is_done() {
+            return None;
+        }
+        let tok = pick_json_constrained_token(logits, &json_state, eos_ids, |id| {
+            tokenizer.decode_token_bytes(id, true)
+        })?;
+        if eos_ids.contains(&tok) {
+            return None;
+        }
+        let bytes = tokenizer.decode_token_bytes(tok, true);
+        json_state.feed_bytes(&bytes);
+        if json_state.is_done() {
+            json_done.set(true);
+        }
+        Some(tok)
+    };
+
+    let mut on_tok = |tok: u32| -> bool {
+        let piece = decoder.push(tok);
+        if !piece.is_empty() {
+            if stops.is_empty() {
+                let _ = tx_clone.send(EngineEvent::Delta(piece));
+            } else {
+                accumulated.push_str(&piece);
+                if let Some(stop_pos) = find_stop_sequence(&accumulated, &stops) {
+                    if stop_pos > emitted_len {
+                        let _ = tx_clone.send(EngineEvent::Delta(
+                            accumulated[emitted_len..stop_pos].to_string(),
+                        ));
+                    }
+                    emitted_len = stop_pos;
+                    stopped_by_seq = true;
+                    return false;
+                }
+                let safe_end = floor_char_boundary(
+                    &accumulated,
+                    accumulated.len().saturating_sub(max_stop_hold),
+                );
+                if safe_end > emitted_len {
+                    let _ = tx_clone.send(EngineEvent::Delta(
+                        accumulated[emitted_len..safe_end].to_string(),
+                    ));
+                    emitted_len = safe_end;
+                }
+            }
+        }
+        !json_done.get()
+    };
+
+    let picker_opt: Option<&mut dyn FnMut(&[f32]) -> Option<u32>> = if use_json_grammar {
+        Some(&mut json_picker_fn)
+    } else {
+        None
+    };
+
+    let res: std::result::Result<TimeInfo, String> = match loaded {
+        LoadedServerModel::Gemma4 {
+            model,
+            working_state,
+            working_tokens,
+            cache,
+        } => (|| {
+            let mut pre_imgs = Vec::with_capacity(job.image_urls.len());
+            if !job.image_urls.is_empty() {
+                let vcfg = model
+                    .config
+                    .gemma4_vision_config
+                    .as_ref()
+                    .ok_or_else(|| "model has no gemma4 vision_config".to_string())?;
+                for url in &job.image_urls {
+                    pre_imgs.push(decode_gemma4_image_url(url, vcfg)?);
+                }
+            }
+            let prompt_tokens = if pre_imgs.is_empty() {
+                let prompt_str = format_gemma4_chat(
+                    &job.messages,
+                    &job.tools,
+                    effective_thinking,
+                    job.response_format.as_ref(),
+                );
+                tokenizer.encode(&prompt_str)
+            } else {
+                let mut sys = job
+                    .messages
+                    .iter()
+                    .find(|m| m.role == "system" || m.role == "developer")
+                    .map(|m| m.content.clone())
+                    .unwrap_or_default();
+                if let Some(instr) = job
+                    .response_format
+                    .as_ref()
+                    .and_then(ResponseFormat::system_instruction)
+                {
+                    if !sys.is_empty() {
+                        sys.push('\n');
+                    }
+                    sys.push_str(&instr);
+                }
+                let user_text = job
+                    .messages
+                    .iter()
+                    .filter(|m| m.role != "system" && m.role != "developer")
+                    .map(|m| m.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let sys_opt = (!sys.is_empty()).then_some(sys.as_str());
+                model
+                    .build_prompt_tokens(
+                        tokenizer,
+                        sys_opt,
+                        &user_text,
+                        &pre_imgs,
+                        effective_thinking,
+                    )
+                    .map_err(|e| e.to_string())?
+            };
+            if prompt_tokens.is_empty() {
+                return Err("encoded prompt is empty".into());
+            }
+            let (info, _) = model
+                .generate_with_prefix_cache_controlled(
+                    &prompt_tokens,
+                    &pre_imgs,
+                    working_state,
+                    working_tokens,
+                    cache,
+                    job.max_tokens,
+                    job.temperature,
+                    job.top_p,
+                    job.seed,
+                    eos_ids,
+                    picker_opt,
+                    &mut on_tok,
+                )
+                .map_err(|e| e.to_string())?;
+            Ok(info)
+        })(),
+        LoadedServerModel::Qwen35 {
+            model,
+            working_state,
+            working_tokens,
+            cache,
+        } => (|| {
+            let mut pre_imgs = Vec::with_capacity(job.image_urls.len());
+            if !job.image_urls.is_empty() {
+                let vcfg = model
+                    .config
+                    .vision_config
+                    .as_ref()
+                    .ok_or_else(|| "model has no vision_config".to_string())?;
+                let pp = model.config.preprocessor.clone().unwrap_or_default();
+                for url in &job.image_urls {
+                    pre_imgs.push(decode_image_url(url, vcfg, &pp)?);
+                }
+            }
+            let (prompt_tokens, checkpoint_len) = if pre_imgs.is_empty() {
+                let (prompt_str, sys_prefix) = format_qwen_chat(
+                    &model.config.model_type,
+                    &job.messages,
+                    &job.tools,
+                    effective_thinking,
+                    job.response_format.as_ref(),
+                );
+                let cp_len = sys_prefix.map(|sp| tokenizer.encode(&sp).len());
+                (tokenizer.encode(&prompt_str), cp_len)
+            } else {
+                let mut sys = job
+                    .messages
+                    .iter()
+                    .find(|m| m.role == "system" || m.role == "developer")
+                    .map(|m| m.content.clone())
+                    .unwrap_or_default();
+                if let Some(instr) = job
+                    .response_format
+                    .as_ref()
+                    .and_then(ResponseFormat::system_instruction)
+                {
+                    if !sys.is_empty() {
+                        sys.push('\n');
+                    }
+                    sys.push_str(&instr);
+                }
+                let user_text = job
+                    .messages
+                    .iter()
+                    .filter(|m| m.role != "system" && m.role != "developer")
+                    .map(|m| m.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let sys_opt = (!sys.is_empty()).then_some(sys.as_str());
+                let (toks, _) = model
+                    .build_prompt_tokens(
+                        tokenizer,
+                        sys_opt,
+                        &user_text,
+                        &pre_imgs,
+                        effective_thinking,
+                    )
+                    .map_err(|e| e.to_string())?;
+                (toks, None)
+            };
+            if prompt_tokens.is_empty() {
+                return Err("encoded prompt is empty".into());
+            }
+            let (info, _) = model
+                .generate_with_prefix_cache_controlled(
+                    &prompt_tokens,
+                    &pre_imgs,
+                    checkpoint_len,
+                    working_state,
+                    working_tokens,
+                    cache,
+                    job.max_tokens,
+                    job.temperature,
+                    job.top_p,
+                    job.seed,
+                    eos_ids,
+                    picker_opt,
+                    &mut on_tok,
+                )
+                .map_err(|e| e.to_string())?;
+            Ok(info)
+        })(),
+        LoadedServerModel::Dense {
+            model,
+            draft: draft_model,
+            working_kv,
+            working_tokens,
+            cache,
+        } => (|| {
+            if !job.image_urls.is_empty() {
+                return Err("loaded dense model does not support image_url inputs".into());
+            }
+            let prompt_str = if tokenizer.token_to_id("<|im_start|>").is_some() {
+                let (s, _) = format_qwen_chat(
+                    &model.config.model_type,
+                    &job.messages,
+                    &job.tools,
+                    effective_thinking,
+                    job.response_format.as_ref(),
+                );
+                s
+            } else {
+                let msg_refs: Vec<(&str, &str)> = job
+                    .messages
+                    .iter()
+                    .map(|m| (m.role.as_str(), m.content.as_str()))
+                    .collect();
+                tokenizer.format_messages(&model.config.model_type, &msg_refs)
+            };
+            let prompt_tokens = tokenizer.encode(&prompt_str);
+            if prompt_tokens.is_empty() {
+                return Err("encoded prompt is empty".into());
+            }
+            let can_speculate = !use_json_grammar && stops.is_empty();
+            let out = if can_speculate && draft_model.is_some() {
+                let draft = draft_model.as_mut().unwrap();
+                generate_speculative(
+                    model,
+                    SpeculativeStrategy::DraftModel { draft, draft_k },
+                    &prompt_tokens,
+                    job.max_tokens,
+                    job.temperature,
+                    job.top_p,
+                    job.seed,
+                    eos_ids,
+                    |tok| {
+                        let _ = on_tok(tok);
+                    },
+                )
+            } else if can_speculate && ngram {
+                generate_speculative(
+                    model,
+                    SpeculativeStrategy::NGram { draft_k },
+                    &prompt_tokens,
+                    job.max_tokens,
+                    job.temperature,
+                    job.top_p,
+                    job.seed,
+                    eos_ids,
+                    |tok| {
+                        let _ = on_tok(tok);
+                    },
+                )
+            } else {
+                model.generate_with_prefix_cache_controlled(
+                    &prompt_tokens,
+                    working_kv,
+                    working_tokens,
+                    cache,
+                    job.max_tokens,
+                    job.temperature,
+                    job.top_p,
+                    job.seed,
+                    eos_ids,
+                    picker_opt,
+                    &mut on_tok,
+                )
+            };
+            out.map_err(|e| e.to_string())
+        })(),
+    };
+
+    if !stopped_by_seq {
+        let tail = decoder.flush();
+        if stops.is_empty() {
+            if !tail.is_empty() {
+                let _ = job.tx.send(EngineEvent::Delta(tail));
+            }
+        } else {
+            accumulated.push_str(&tail);
+            let end_pos = if let Some(stop_pos) = find_stop_sequence(&accumulated, &stops) {
+                stopped_by_seq = true;
+                stop_pos
+            } else {
+                accumulated.len()
+            };
+            if end_pos > emitted_len {
+                let _ = job.tx.send(EngineEvent::Delta(
+                    accumulated[emitted_len..end_pos].to_string(),
+                ));
+            }
+        }
+    }
+
+    match res {
+        Ok(info) => {
+            let finish_reason = if stopped_by_seq || json_done.get() {
+                "stop"
+            } else if info.completion_tokens >= job.max_tokens {
+                "length"
+            } else {
+                "stop"
+            };
+            eprintln!(
+                "[mllm-serve] req: prompt={} tok (cached={} tok) in {:.1} ms | decode={} tok ({:.1} tok/s) | json={} think={}",
+                info.prompt_tokens,
+                info.cached_tokens,
+                info.prompt_ms,
+                info.completion_tokens,
+                info.decode_tok_per_sec,
+                use_json_grammar,
+                effective_thinking,
+            );
+            let _ = job.tx.send(EngineEvent::Done {
+                info,
+                finish_reason,
+            });
+        }
+        Err(e) => {
+            let _ = job.tx.send(EngineEvent::Error(e));
+        }
+    }
+}
+
+/// Zero-socket offline JSON-lines stdin/stdout chat engine.
+/// Loads the model once into Metal 4 GPU, serves unlimited sequential JSON-line
+/// `ChatCompletionRequest` objects with prefix caching, and releases GPU memory on EOF.
+pub fn run_stdio(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let prefix_cache_bytes = cfg.prefix_cache_mb.saturating_mul(1024 * 1024);
+    let (mut loaded, tokenizer, eos_ids, model_type, summary) =
+        load_server_model(&cfg.model_dir, None, false, 5, prefix_cache_bytes)
+            .map_err(|e| format!("failed to load model: {e}"))?;
+    eprintln!("[mllm-stdio] {summary}");
+
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout().lock();
+
+    for line_res in stdin.lock().lines() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req_num = REQ_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let req: ChatCompletionRequest = match serde_json::from_str(trimmed) {
+            Ok(r) => r,
+            Err(e) => {
+                let err = serde_json::json!({ "ok": false, "error": format!("invalid request JSON: {e}") });
+                writeln!(stdout, "{err}")?;
+                stdout.flush()?;
+                continue;
+            }
+        };
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<EngineEvent>();
+        let job = build_engine_job(req, tx);
+        execute_engine_job(&mut loaded, &tokenizer, &eos_ids, false, 5, job);
+
+        let mut raw_text = String::new();
+        let mut resp_json = None;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                EngineEvent::Delta(piece) => raw_text.push_str(&piece),
+                EngineEvent::Done {
+                    info,
+                    mut finish_reason,
+                } => {
+                    let parsed = parse_model_output(&model_type, &raw_text, req_num);
+                    if !parsed.tool_calls.is_empty() {
+                        finish_reason = "tool_calls";
+                    }
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("ok".into(), serde_json::json!(true));
+                    obj.insert(
+                        "content".into(),
+                        parsed
+                            .content
+                            .map(|c| serde_json::json!(c))
+                            .unwrap_or(serde_json::Value::Null),
+                    );
+                    if let Some(rc) = parsed.reasoning_content {
+                        obj.insert("reasoning_content".into(), serde_json::json!(rc));
+                    }
+                    if !parsed.tool_calls.is_empty() {
+                        obj.insert("tool_calls".into(), serde_json::json!(parsed.tool_calls));
+                    }
+                    obj.insert("finish_reason".into(), serde_json::json!(finish_reason));
+                    obj.insert(
+                        "usage".into(),
+                        serde_json::to_value(UsageJson {
+                            prompt_tokens: info.prompt_tokens,
+                            completion_tokens: info.completion_tokens,
+                            total_tokens: info.prompt_tokens + info.completion_tokens,
+                            prompt_tokens_details: PromptTokensDetailsJson {
+                                cached_tokens: info.cached_tokens,
+                            },
+                        })?,
+                    );
+                    obj.insert(
+                        "time_info".into(),
+                        serde_json::to_value(TimeInfoJson::from_info(0.0, &info))?,
+                    );
+                    resp_json = Some(serde_json::Value::Object(obj));
+                }
+                EngineEvent::Error(msg) => {
+                    resp_json = Some(serde_json::json!({ "ok": false, "error": msg }));
+                }
+            }
+        }
+        let out = resp_json
+            .unwrap_or_else(|| serde_json::json!({ "ok": false, "error": "no engine response" }));
+        writeln!(stdout, "{out}")?;
+        stdout.flush()?;
+    }
+    Ok(())
+}
+
 pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
     let model_id = cfg
         .model_dir
@@ -314,113 +900,13 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
 
     // Dedicated Metal GPU worker thread (keeps !Send Metal handles owned cleanly on one thread).
     std::thread::spawn(move || {
-        let init = (|| -> std::result::Result<
-            (LoadedServerModel, BpeTokenizer, Vec<u32>, String, String),
-            String,
-        > {
-            let t0 = Instant::now();
-            let tokenizer = BpeTokenizer::from_dir(&model_dir).map_err(|e| e.to_string())?;
-            let probe = ModelConfig::from_dir(&model_dir).map_err(|e| e.to_string())?;
-            let cache_desc = if prefix_cache_bytes > 0 {
-                format!("{} MB LRU", prefix_cache_bytes / (1024 * 1024))
-            } else {
-                "off".to_string()
-            };
-            if probe.is_gemma4() {
-                let model =
-                    Gemma4MetalModel::load_from_dir(&model_dir).map_err(|e| e.to_string())?;
-                let eos_ids = collect_eos_ids(&model.config, &tokenizer);
-                let model_type = model.config.model_type.clone();
-                let summary = format!(
-                    "{} on {} ({:.1} MB active / {:.1} GB total weights, vision: {}, prefix_cache: {}) loaded in {:.1} ms",
-                    model.config.model_type,
-                    model.device_name(),
-                    model.active_weight_bytes() as f64 / (1024.0 * 1024.0),
-                    model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
-                    model.has_vision(),
-                    cache_desc,
-                    t0.elapsed().as_secs_f64() * 1000.0
-                );
-                Ok((
-                    LoadedServerModel::Gemma4 {
-                        model,
-                        working_state: None,
-                        working_tokens: Vec::new(),
-                        cache: PrefixCache::new(prefix_cache_bytes),
-                    },
-                    tokenizer,
-                    eos_ids,
-                    model_type,
-                    summary,
-                ))
-            } else if probe.is_qwen3_5() {
-                let model =
-                    Qwen35MetalModel::load_from_dir(&model_dir).map_err(|e| e.to_string())?;
-                let eos_ids = collect_eos_ids(&model.config, &tokenizer);
-                let model_type = model.config.model_type.clone();
-                let summary = format!(
-                    "{} on {} ({:.1} MB active / {:.1} GB total weights, vision: {}, prefix_cache: {}) loaded in {:.1} ms",
-                    model.config.model_type,
-                    model.device_name(),
-                    model.active_weight_bytes() as f64 / (1024.0 * 1024.0),
-                    model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
-                    model.has_vision(),
-                    cache_desc,
-                    t0.elapsed().as_secs_f64() * 1000.0
-                );
-                Ok((
-                    LoadedServerModel::Qwen35 {
-                        model,
-                        working_state: None,
-                        working_tokens: Vec::new(),
-                        cache: PrefixCache::new(prefix_cache_bytes),
-                    },
-                    tokenizer,
-                    eos_ids,
-                    model_type,
-                    summary,
-                ))
-            } else {
-                let model =
-                    MetalTransformerModel::load_from_dir(&model_dir).map_err(|e| e.to_string())?;
-                let draft = if let Some(dd) = &draft_dir {
-                    Some(MetalTransformerModel::load_from_dir(dd).map_err(|e| e.to_string())?)
-                } else {
-                    None
-                };
-                let eos_ids = collect_eos_ids(&model.config, &tokenizer);
-                let model_type = model.config.model_type.clone();
-                let spec_desc = if draft.is_some() {
-                    format!("draft-model (k={draft_k})")
-                } else if ngram {
-                    format!("n-gram (k={draft_k})")
-                } else {
-                    "standard".to_string()
-                };
-                let summary = format!(
-                    "{} on {} ({:.1} MB active weights, speculative: {}, prefix_cache: {}) loaded in {:.1} ms",
-                    model.config.model_type,
-                    model.device_name(),
-                    model.active_weight_bytes() as f64 / (1024.0 * 1024.0),
-                    spec_desc,
-                    cache_desc,
-                    t0.elapsed().as_secs_f64() * 1000.0
-                );
-                Ok((
-                    LoadedServerModel::Dense {
-                        model,
-                        draft,
-                        working_kv: None,
-                        working_tokens: Vec::new(),
-                        cache: PrefixCache::new(prefix_cache_bytes),
-                    },
-                    tokenizer,
-                    eos_ids,
-                    model_type,
-                    summary,
-                ))
-            }
-        })();
+        let init = load_server_model(
+            &model_dir,
+            draft_dir.as_ref(),
+            ngram,
+            draft_k,
+            prefix_cache_bytes,
+        );
 
         let (mut loaded, tokenizer, eos_ids, model_type, summary) = match init {
             Ok(v) => v,
@@ -432,380 +918,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
         let _ = ready_tx.send(Ok((model_type, summary)));
 
         while let Some(job) = job_rx.blocking_recv() {
-            let use_json_grammar = job
-                .response_format
-                .as_ref()
-                .is_some_and(ResponseFormat::is_json);
-            let effective_thinking = !use_json_grammar && job.enable_thinking;
-
-            let mut decoder = StreamDecoder::new_preserving_markers(&tokenizer);
-            let tx_clone = job.tx.clone();
-            let stops = job.stops.clone();
-            let max_stop_hold = stops
-                .iter()
-                .map(|s| s.len().saturating_sub(1))
-                .max()
-                .unwrap_or(0);
-            let mut accumulated = String::new();
-            let mut emitted_len = 0usize;
-            let mut stopped_by_seq = false;
-            let json_done = Cell::new(false);
-
-            let mut json_state = JsonGrammarState::new_object();
-            let mut json_picker_fn = |logits: &[f32]| -> Option<u32> {
-                if json_state.is_done() {
-                    return None;
-                }
-                let tok = pick_json_constrained_token(logits, &json_state, &eos_ids, |id| {
-                    tokenizer.decode_token_bytes(id, true)
-                })?;
-                if eos_ids.contains(&tok) {
-                    return None;
-                }
-                let bytes = tokenizer.decode_token_bytes(tok, true);
-                json_state.feed_bytes(&bytes);
-                if json_state.is_done() {
-                    json_done.set(true);
-                }
-                Some(tok)
-            };
-
-            let mut on_tok = |tok: u32| -> bool {
-                let piece = decoder.push(tok);
-                if !piece.is_empty() {
-                    if stops.is_empty() {
-                        let _ = tx_clone.send(EngineEvent::Delta(piece));
-                    } else {
-                        accumulated.push_str(&piece);
-                        if let Some(stop_pos) = find_stop_sequence(&accumulated, &stops) {
-                            if stop_pos > emitted_len {
-                                let _ = tx_clone.send(EngineEvent::Delta(
-                                    accumulated[emitted_len..stop_pos].to_string(),
-                                ));
-                            }
-                            emitted_len = stop_pos;
-                            stopped_by_seq = true;
-                            return false;
-                        }
-                        let safe_end = floor_char_boundary(
-                            &accumulated,
-                            accumulated.len().saturating_sub(max_stop_hold),
-                        );
-                        if safe_end > emitted_len {
-                            let _ = tx_clone.send(EngineEvent::Delta(
-                                accumulated[emitted_len..safe_end].to_string(),
-                            ));
-                            emitted_len = safe_end;
-                        }
-                    }
-                }
-                !json_done.get()
-            };
-
-            let picker_opt: Option<&mut dyn FnMut(&[f32]) -> Option<u32>> = if use_json_grammar {
-                Some(&mut json_picker_fn)
-            } else {
-                None
-            };
-
-            let res: std::result::Result<TimeInfo, String> = match &mut loaded {
-                LoadedServerModel::Gemma4 {
-                    model,
-                    working_state,
-                    working_tokens,
-                    cache,
-                } => (|| {
-                    let mut pre_imgs = Vec::with_capacity(job.image_urls.len());
-                    if !job.image_urls.is_empty() {
-                        let vcfg = model
-                            .config
-                            .gemma4_vision_config
-                            .as_ref()
-                            .ok_or_else(|| "model has no gemma4 vision_config".to_string())?;
-                        for url in &job.image_urls {
-                            pre_imgs.push(decode_gemma4_image_url(url, vcfg)?);
-                        }
-                    }
-                    let prompt_tokens = if pre_imgs.is_empty() {
-                        let prompt_str = format_gemma4_chat(
-                            &job.messages,
-                            &job.tools,
-                            effective_thinking,
-                            job.response_format.as_ref(),
-                        );
-                        tokenizer.encode(&prompt_str)
-                    } else {
-                        let mut sys = job
-                            .messages
-                            .iter()
-                            .find(|m| m.role == "system" || m.role == "developer")
-                            .map(|m| m.content.clone())
-                            .unwrap_or_default();
-                        if let Some(instr) = job
-                            .response_format
-                            .as_ref()
-                            .and_then(ResponseFormat::system_instruction)
-                        {
-                            if !sys.is_empty() {
-                                sys.push('\n');
-                            }
-                            sys.push_str(&instr);
-                        }
-                        let user_text = job
-                            .messages
-                            .iter()
-                            .filter(|m| m.role != "system" && m.role != "developer")
-                            .map(|m| m.content.as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        let sys_opt = (!sys.is_empty()).then_some(sys.as_str());
-                        model
-                            .build_prompt_tokens(
-                                &tokenizer,
-                                sys_opt,
-                                &user_text,
-                                &pre_imgs,
-                                effective_thinking,
-                            )
-                            .map_err(|e| e.to_string())?
-                    };
-                    if prompt_tokens.is_empty() {
-                        return Err("encoded prompt is empty".into());
-                    }
-                    let (info, _) = model
-                        .generate_with_prefix_cache_controlled(
-                            &prompt_tokens,
-                            &pre_imgs,
-                            working_state,
-                            working_tokens,
-                            cache,
-                            job.max_tokens,
-                            job.temperature,
-                            job.top_p,
-                            job.seed,
-                            &eos_ids,
-                            picker_opt,
-                            &mut on_tok,
-                        )
-                        .map_err(|e| e.to_string())?;
-                    Ok(info)
-                })(),
-                LoadedServerModel::Qwen35 {
-                    model,
-                    working_state,
-                    working_tokens,
-                    cache,
-                } => (|| {
-                    let mut pre_imgs = Vec::with_capacity(job.image_urls.len());
-                    if !job.image_urls.is_empty() {
-                        let vcfg = model
-                            .config
-                            .vision_config
-                            .as_ref()
-                            .ok_or_else(|| "model has no vision_config".to_string())?;
-                        let pp = model.config.preprocessor.clone().unwrap_or_default();
-                        for url in &job.image_urls {
-                            pre_imgs.push(decode_image_url(url, vcfg, &pp)?);
-                        }
-                    }
-                    let (prompt_tokens, checkpoint_len) = if pre_imgs.is_empty() {
-                        let (prompt_str, sys_prefix) = format_qwen_chat(
-                            &model.config.model_type,
-                            &job.messages,
-                            &job.tools,
-                            effective_thinking,
-                            job.response_format.as_ref(),
-                        );
-                        let cp_len = sys_prefix.map(|sp| tokenizer.encode(&sp).len());
-                        (tokenizer.encode(&prompt_str), cp_len)
-                    } else {
-                        let mut sys = job
-                            .messages
-                            .iter()
-                            .find(|m| m.role == "system" || m.role == "developer")
-                            .map(|m| m.content.clone())
-                            .unwrap_or_default();
-                        if let Some(instr) = job
-                            .response_format
-                            .as_ref()
-                            .and_then(ResponseFormat::system_instruction)
-                        {
-                            if !sys.is_empty() {
-                                sys.push('\n');
-                            }
-                            sys.push_str(&instr);
-                        }
-                        let user_text = job
-                            .messages
-                            .iter()
-                            .filter(|m| m.role != "system" && m.role != "developer")
-                            .map(|m| m.content.as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        let sys_opt = (!sys.is_empty()).then_some(sys.as_str());
-                        let (toks, _) = model
-                            .build_prompt_tokens(
-                                &tokenizer,
-                                sys_opt,
-                                &user_text,
-                                &pre_imgs,
-                                effective_thinking,
-                            )
-                            .map_err(|e| e.to_string())?;
-                        (toks, None)
-                    };
-                    if prompt_tokens.is_empty() {
-                        return Err("encoded prompt is empty".into());
-                    }
-                    let (info, _) = model
-                        .generate_with_prefix_cache_controlled(
-                            &prompt_tokens,
-                            &pre_imgs,
-                            checkpoint_len,
-                            working_state,
-                            working_tokens,
-                            cache,
-                            job.max_tokens,
-                            job.temperature,
-                            job.top_p,
-                            job.seed,
-                            &eos_ids,
-                            picker_opt,
-                            &mut on_tok,
-                        )
-                        .map_err(|e| e.to_string())?;
-                    Ok(info)
-                })(),
-                LoadedServerModel::Dense {
-                    model,
-                    draft: draft_model,
-                    working_kv,
-                    working_tokens,
-                    cache,
-                } => (|| {
-                    if !job.image_urls.is_empty() {
-                        return Err("loaded dense model does not support image_url inputs".into());
-                    }
-                    let prompt_str = if tokenizer.token_to_id("<|im_start|>").is_some() {
-                        let (s, _) = format_qwen_chat(
-                            &model.config.model_type,
-                            &job.messages,
-                            &job.tools,
-                            effective_thinking,
-                            job.response_format.as_ref(),
-                        );
-                        s
-                    } else {
-                        let msg_refs: Vec<(&str, &str)> = job
-                            .messages
-                            .iter()
-                            .map(|m| (m.role.as_str(), m.content.as_str()))
-                            .collect();
-                        tokenizer.format_messages(&model.config.model_type, &msg_refs)
-                    };
-                    let prompt_tokens = tokenizer.encode(&prompt_str);
-                    if prompt_tokens.is_empty() {
-                        return Err("encoded prompt is empty".into());
-                    }
-                    let can_speculate = !use_json_grammar && stops.is_empty();
-                    let out = if can_speculate && draft_model.is_some() {
-                        let draft = draft_model.as_mut().unwrap();
-                        generate_speculative(
-                            model,
-                            SpeculativeStrategy::DraftModel { draft, draft_k },
-                            &prompt_tokens,
-                            job.max_tokens,
-                            job.temperature,
-                            job.top_p,
-                            job.seed,
-                            &eos_ids,
-                            |tok| {
-                                let _ = on_tok(tok);
-                            },
-                        )
-                    } else if can_speculate && ngram {
-                        generate_speculative(
-                            model,
-                            SpeculativeStrategy::NGram { draft_k },
-                            &prompt_tokens,
-                            job.max_tokens,
-                            job.temperature,
-                            job.top_p,
-                            job.seed,
-                            &eos_ids,
-                            |tok| {
-                                let _ = on_tok(tok);
-                            },
-                        )
-                    } else {
-                        model.generate_with_prefix_cache_controlled(
-                            &prompt_tokens,
-                            working_kv,
-                            working_tokens,
-                            cache,
-                            job.max_tokens,
-                            job.temperature,
-                            job.top_p,
-                            job.seed,
-                            &eos_ids,
-                            picker_opt,
-                            &mut on_tok,
-                        )
-                    };
-                    out.map_err(|e| e.to_string())
-                })(),
-            };
-
-            if !stopped_by_seq {
-                let tail = decoder.flush();
-                if stops.is_empty() {
-                    if !tail.is_empty() {
-                        let _ = job.tx.send(EngineEvent::Delta(tail));
-                    }
-                } else {
-                    accumulated.push_str(&tail);
-                    let end_pos = if let Some(stop_pos) = find_stop_sequence(&accumulated, &stops) {
-                        stopped_by_seq = true;
-                        stop_pos
-                    } else {
-                        accumulated.len()
-                    };
-                    if end_pos > emitted_len {
-                        let _ = job.tx.send(EngineEvent::Delta(
-                            accumulated[emitted_len..end_pos].to_string(),
-                        ));
-                    }
-                }
-            }
-
-            match res {
-                Ok(info) => {
-                    let finish_reason = if stopped_by_seq || json_done.get() {
-                        "stop"
-                    } else if info.completion_tokens >= job.max_tokens {
-                        "length"
-                    } else {
-                        "stop"
-                    };
-                    eprintln!(
-                        "[mllm-serve] req: prompt={} tok (cached={} tok) in {:.1} ms | decode={} tok ({:.1} tok/s) | json={} think={}",
-                        info.prompt_tokens,
-                        info.cached_tokens,
-                        info.prompt_ms,
-                        info.completion_tokens,
-                        info.decode_tok_per_sec,
-                        use_json_grammar,
-                        effective_thinking,
-                    );
-                    let _ = job.tx.send(EngineEvent::Done {
-                        info,
-                        finish_reason,
-                    });
-                }
-                Err(e) => {
-                    let _ = job.tx.send(EngineEvent::Error(e));
-                }
-            }
+            execute_engine_job(&mut loaded, &tokenizer, &eos_ids, ngram, draft_k, job);
         }
     });
 
@@ -945,17 +1058,7 @@ fn emit_stream_event(
         .is_ok()
 }
 
-async fn chat_completions_handler(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<ChatCompletionRequest>,
-) -> Response {
-    let req_num = REQ_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let req_id = format!("chatcmpl-mllm-{req_num}");
-    let created = unix_timestamp();
-    let model_name = req.model.unwrap_or_else(|| state.model_id.clone());
-    let model_type = state.model_type.clone();
-    let enqueued_at = Instant::now();
-
+fn build_engine_job(req: ChatCompletionRequest, tx: mpsc::UnboundedSender<EngineEvent>) -> EngineJob {
     let mut messages = Vec::with_capacity(req.messages.len());
     let mut image_urls = Vec::new();
     for m in req.messages {
@@ -1000,8 +1103,7 @@ async fn chat_completions_handler(
     let stops = req.stop.map(StopSpec::into_vec).unwrap_or_default();
     let max_tokens = req.max_completion_tokens.unwrap_or(req.max_tokens);
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<EngineEvent>();
-    let job = EngineJob {
+    EngineJob {
         messages,
         image_urls,
         tools: effective_tools,
@@ -1013,7 +1115,23 @@ async fn chat_completions_handler(
         top_p: req.top_p,
         seed: req.seed,
         tx,
-    };
+    }
+}
+
+async fn chat_completions_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ChatCompletionRequest>,
+) -> Response {
+    let req_num = REQ_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let req_id = format!("chatcmpl-mllm-{req_num}");
+    let created = unix_timestamp();
+    let model_name = req.model.clone().unwrap_or_else(|| state.model_id.clone());
+    let model_type = state.model_type.clone();
+    let stream = req.stream;
+    let enqueued_at = Instant::now();
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<EngineEvent>();
+    let job = build_engine_job(req, tx);
 
     if state.job_tx.send(job).is_err() {
         return (
@@ -1023,7 +1141,7 @@ async fn chat_completions_handler(
             .into_response();
     }
 
-    if req.stream {
+    if stream {
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<std::result::Result<Event, Infallible>>();
         tokio::spawn(async move {
             let mut parser = StreamOutputParser::new(&model_type, req_num);
