@@ -186,6 +186,24 @@ impl MetalBuffer {
     }
 
     #[inline]
+    pub fn as_u16_slice(&self) -> &[u16] {
+        let base = self.raw.contents().as_ptr() as *const u8;
+        unsafe {
+            let ptr = base.add(self.offset) as *const u16;
+            std::slice::from_raw_parts(ptr, self.len / 2)
+        }
+    }
+
+    #[inline]
+    pub fn as_u16_slice_mut(&mut self) -> &mut [u16] {
+        let base = self.raw.contents().as_ptr() as *mut u8;
+        unsafe {
+            let ptr = base.add(self.offset) as *mut u16;
+            std::slice::from_raw_parts_mut(ptr, self.len / 2)
+        }
+    }
+
+    #[inline]
     pub fn as_u32_slice(&self) -> &[u32] {
         let base = self.raw.contents().as_ptr() as *const u8;
         unsafe {

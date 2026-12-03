@@ -5,6 +5,7 @@ pub mod kv_cache;
 pub mod gemma4_metal;
 #[cfg(target_os = "macos")]
 pub mod metal_transformer;
+pub mod prefix_cache;
 #[cfg(target_os = "macos")]
 pub mod qwen3_5_metal;
 pub mod safetensors;
@@ -19,14 +20,15 @@ pub use config::ModelConfig;
 pub use error::{ModelError, Result};
 #[cfg(target_os = "macos")]
 pub use gemma4_metal::{
-    Gemma4MetalModel, Gemma4MetalState, Gemma4PreprocessedImage, preprocess_gemma4_image_bytes,
-    preprocess_gemma4_image_path,
+    Gemma4KvSnapshot, Gemma4MetalModel, Gemma4MetalState, Gemma4PreprocessedImage,
+    preprocess_gemma4_image_bytes, preprocess_gemma4_image_path,
 };
 pub use kv_cache::KvCache;
 #[cfg(target_os = "macos")]
-pub use metal_transformer::{MetalKvCache, MetalTransformerModel};
+pub use metal_transformer::{DenseKvSnapshot, MetalKvCache, MetalTransformerModel};
+pub use prefix_cache::{PrefixCache, PrefixCacheStats, PrefixSnapshot};
 #[cfg(target_os = "macos")]
-pub use qwen3_5_metal::{Qwen35MetalModel, Qwen35MetalState};
+pub use qwen3_5_metal::{Qwen35MetalModel, Qwen35MetalState, Qwen35StateSnapshot};
 pub use safetensors::SafetensorsStore;
 #[cfg(target_os = "macos")]
 pub use speculative::{SpeculativeStrategy, generate_speculative};

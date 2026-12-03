@@ -398,6 +398,7 @@ where
 
     Ok(TimeInfo {
         prompt_tokens: prompt_tokens.len(),
+        cached_tokens: 0,
         prompt_ms: prompt_sec * 1000.0,
         prefill_tok_per_sec,
         completion_tokens: generated,

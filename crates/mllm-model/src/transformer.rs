@@ -86,6 +86,7 @@ impl ScratchPad {
 #[derive(Debug, Clone)]
 pub struct TimeInfo {
     pub prompt_tokens: usize,
+    pub cached_tokens: usize,
     pub prompt_ms: f64,
     pub prefill_tok_per_sec: f64,
     pub completion_tokens: usize,
@@ -480,6 +481,7 @@ impl TransformerModel {
 
         Ok(TimeInfo {
             prompt_tokens: prompt_tokens.len(),
+            cached_tokens: 0,
             prompt_ms: prompt_sec * 1000.0,
             prefill_tok_per_sec,
             completion_tokens: generated,

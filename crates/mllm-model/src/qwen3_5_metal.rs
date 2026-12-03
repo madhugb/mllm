@@ -9,6 +9,7 @@ use rand_chacha::ChaCha8Rng;
 
 use crate::config::ModelConfig;
 use crate::error::{ModelError, Result};
+use crate::prefix_cache::{PrefixCache, PrefixSnapshot, pack_kv_f16, unpack_kv_f16};
 use crate::safetensors::SafetensorsStore;
 use crate::tokenizer::BpeTokenizer;
 use crate::transformer::TimeInfo;
@@ -30,9 +31,27 @@ struct LinearAttnSlot {
     ssm_state: MetalBuffer,  // F32 [Hv * Dv * Dk]
 }
 
+/// Compact packed hybrid snapshot (Full Attention KV + Gated DeltaNet conv1d/SSM state)
+/// for [`Qwen35MetalModel`] exact-prefix caching.
+pub struct Qwen35StateSnapshot {
+    full_kv: Vec<Option<(Vec<u16>, Vec<u16>)>>,
+    linear_state: Vec<Option<(Vec<u16>, Vec<f32>)>>,
+    seq_len: usize,
+    rope_delta: i32,
+    bytes: usize,
+}
+
+impl PrefixSnapshot for Qwen35StateSnapshot {
+    fn byte_len(&self) -> usize {
+        self.bytes
+    }
+}
+
 pub struct Qwen35MetalState {
     full_kv: Vec<Option<FullAttnKvSlot>>,
     linear_state: Vec<Option<LinearAttnSlot>>,
+    n_kv_heads: usize,
+    head_dim: usize,
     max_seq_len: usize,
     seq_len: usize,
     rope_delta: i32,
@@ -75,6 +94,8 @@ impl Qwen35MetalState {
         Ok(Self {
             full_kv,
             linear_state,
+            n_kv_heads: n_kv,
+            head_dim,
             max_seq_len,
             seq_len: 0,
             rope_delta: 0,
@@ -92,6 +113,92 @@ impl Qwen35MetalState {
 
     pub fn seq_len(&self) -> usize {
         self.seq_len
+    }
+
+    pub fn max_seq_len(&self) -> usize {
+        self.max_seq_len
+    }
+
+    /// Captures a complete packed snapshot of Full Attention KV + Gated DeltaNet states.
+    pub fn snapshot(&self) -> Qwen35StateSnapshot {
+        let len = self.seq_len;
+        let mut bytes = 0usize;
+        let mut full_kv = Vec::with_capacity(self.full_kv.len());
+        for slot in &self.full_kv {
+            if let Some(s) = slot {
+                let k = pack_kv_f16(
+                    s.k.as_u16_slice(),
+                    self.n_kv_heads,
+                    self.max_seq_len,
+                    self.head_dim,
+                    len,
+                );
+                let v = pack_kv_f16(
+                    s.v.as_u16_slice(),
+                    self.n_kv_heads,
+                    self.max_seq_len,
+                    self.head_dim,
+                    len,
+                );
+                bytes += (k.len() + v.len()) * 2;
+                full_kv.push(Some((k, v)));
+            } else {
+                full_kv.push(None);
+            }
+        }
+        let mut linear_state = Vec::with_capacity(self.linear_state.len());
+        for slot in &self.linear_state {
+            if let Some(s) = slot {
+                let conv = s.conv_state.as_u16_slice().to_vec();
+                let ssm = s.ssm_state.as_f32_slice().to_vec();
+                bytes += conv.len() * 2 + ssm.len() * 4;
+                linear_state.push(Some((conv, ssm)));
+            } else {
+                linear_state.push(None);
+            }
+        }
+        Qwen35StateSnapshot {
+            full_kv,
+            linear_state,
+            seq_len: len,
+            rope_delta: self.rope_delta,
+            bytes,
+        }
+    }
+
+    /// Restores an exact Full Attention KV + Gated DeltaNet snapshot into this live Metal state.
+    pub fn restore(&mut self, snap: &Qwen35StateSnapshot) {
+        let copy_len = snap.seq_len.min(self.max_seq_len);
+        for (dst_opt, src_opt) in self.full_kv.iter_mut().zip(snap.full_kv.iter()) {
+            if let (Some(dst), Some((src_k, src_v))) = (dst_opt, src_opt) {
+                unpack_kv_f16(
+                    src_k,
+                    snap.seq_len,
+                    dst.k.as_u16_slice_mut(),
+                    self.n_kv_heads,
+                    self.max_seq_len,
+                    self.head_dim,
+                    copy_len,
+                );
+                unpack_kv_f16(
+                    src_v,
+                    snap.seq_len,
+                    dst.v.as_u16_slice_mut(),
+                    self.n_kv_heads,
+                    self.max_seq_len,
+                    self.head_dim,
+                    copy_len,
+                );
+            }
+        }
+        for (dst_opt, src_opt) in self.linear_state.iter_mut().zip(snap.linear_state.iter()) {
+            if let (Some(dst), Some((src_conv, src_ssm))) = (dst_opt, src_opt) {
+                dst.conv_state.as_u16_slice_mut().copy_from_slice(src_conv);
+                dst.ssm_state.as_f32_slice_mut().copy_from_slice(src_ssm);
+            }
+        }
+        self.seq_len = copy_len;
+        self.rope_delta = snap.rope_delta;
     }
 }
 
@@ -1573,7 +1680,7 @@ impl Qwen35MetalModel {
         top_p: f32,
         seed: u64,
         eos_ids: &[u32],
-        mut on_token: F,
+        on_token: F,
     ) -> Result<(TimeInfo, f64)>
     where
         F: FnMut(u32),
@@ -1628,13 +1735,210 @@ impl Qwen35MetalModel {
         let mut state = self.create_state(max_seq)?;
         state.rope_delta = rope_delta;
 
+        let (info, _) = self.generate_with_state(
+            prompt_tokens,
+            0,
+            &position_ids,
+            vis_bufs.as_ref().map(|(e, p, n)| (e, p, *n)),
+            &mut state,
+            max_new_tokens,
+            temperature,
+            top_p,
+            seed,
+            eos_ids,
+            on_token,
+        )?;
+        let _ = t_total_start;
+        Ok((info, vision_ms))
+    }
+
+    /// Generates tokens reusing an active [`Qwen35MetalState`] + exact-prefix LRU
+    /// [`PrefixCache<Qwen35StateSnapshot>`] (Full Attention KV + Gated DeltaNet conv1d/SSM state).
+    ///
+    /// When `checkpoint_prefix_len` is provided (e.g. the token length of a shared system prompt),
+    /// Qwen 3.5 checkpoints the hybrid KV + DeltaNet state at that boundary on the first miss so
+    /// subsequent conversations sharing the same system prompt reuse it cleanly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_prefix_cache<F>(
+        &mut self,
+        prompt_tokens: &[u32],
+        images: &[PreprocessedImage],
+        checkpoint_prefix_len: Option<usize>,
+        working_state: &mut Option<Qwen35MetalState>,
+        working_tokens: &mut Vec<u32>,
+        prefix_cache: &mut PrefixCache<Qwen35StateSnapshot>,
+        max_new_tokens: usize,
+        temperature: f32,
+        top_p: f32,
+        seed: u64,
+        eos_ids: &[u32],
+        on_token: F,
+    ) -> Result<(TimeInfo, f64)>
+    where
+        F: FnMut(u32),
+    {
+        if !images.is_empty() {
+            return self.generate_multimodal(
+                prompt_tokens,
+                images,
+                max_new_tokens,
+                temperature,
+                top_p,
+                seed,
+                eos_ids,
+                on_token,
+            );
+        }
+        if prompt_tokens.is_empty() {
+            return Err(ModelError::InvalidConfig("prompt_tokens cannot be empty".into()));
+        }
+
+        let needed = (prompt_tokens.len() + max_new_tokens + 16)
+            .min(self.config.max_position_embeddings);
+        let needs_alloc = working_state
+            .as_ref()
+            .is_none_or(|st| st.max_seq_len() < needed);
+        if needs_alloc {
+            if let Some(old_st) = working_state.as_ref()
+                && !working_tokens.is_empty()
+                && prefix_cache.is_enabled()
+                && working_tokens.len() >= 16
+            {
+                prefix_cache.insert(working_tokens.clone(), old_st.snapshot());
+            }
+            let cap = needed
+                .max(4096)
+                .next_power_of_two()
+                .min(self.config.max_position_embeddings);
+            *working_state = Some(self.create_state(cap)?);
+            working_tokens.clear();
+        }
+
+        let state = working_state.as_mut().unwrap();
+        // Recurrent DeltaNet state can ONLY be extended from an exact strict prefix!
+        let live_exact = if prefix_cache.is_enabled()
+            && !working_tokens.is_empty()
+            && working_tokens.len() < prompt_tokens.len()
+            && prompt_tokens.starts_with(working_tokens.as_slice())
+        {
+            working_tokens.len()
+        } else {
+            0
+        };
+        let cache_exact = if prefix_cache.is_enabled() {
+            prefix_cache
+                .lookup_exact_prefix(prompt_tokens)
+                .map_or(0, |(_, l)| l)
+        } else {
+            0
+        };
+
+        let mut reuse_len = if live_exact > 0 && live_exact >= cache_exact {
+            // Zero-copy live continuation!
+            prefix_cache.record_hit(live_exact);
+            live_exact
+        } else if cache_exact > 0 {
+            if !working_tokens.is_empty() && working_tokens.len() >= 16 {
+                prefix_cache.insert(working_tokens.clone(), state.snapshot());
+            }
+            if let Some((snap, l)) = prefix_cache.lookup_exact_prefix(prompt_tokens) {
+                state.restore(snap);
+                prefix_cache.record_hit(l);
+                l
+            } else {
+                state.reset();
+                prefix_cache.record_miss();
+                0
+            }
+        } else {
+            if !working_tokens.is_empty() && prefix_cache.is_enabled() && working_tokens.len() >= 16
+            {
+                prefix_cache.insert(working_tokens.clone(), state.snapshot());
+            }
+            state.reset();
+            prefix_cache.record_miss();
+            0
+        };
+
+        // Optional system-prompt checkpoint so future requests sharing the same system prompt
+        // get an exact DeltaNet + KV hit even when the user question changes!
+        let mut checkpoint_ms = 0.0f64;
+        if let Some(cp_len) = checkpoint_prefix_len
+            && prefix_cache.is_enabled()
+            && cp_len >= 32
+            && cp_len > reuse_len
+            && cp_len < prompt_tokens.len()
+            && !prefix_cache.contains_exact(&prompt_tokens[..cp_len])
+        {
+            let t_cp = Instant::now();
+            let cp_slice = &prompt_tokens[reuse_len..cp_len];
+            let cp_pos = build_text_mrope_positions(reuse_len, cp_slice.len());
+            let _ = self.forward_step(cp_slice, &cp_pos, None, state, false)?;
+            prefix_cache.insert(prompt_tokens[..cp_len].to_vec(), state.snapshot());
+            checkpoint_ms = t_cp.elapsed().as_secs_f64() * 1000.0;
+            reuse_len = cp_len;
+        }
+
+        let reported_cached = if checkpoint_ms > 0.0 {
+            // Only count tokens that were already cached BEFORE this request
+            reuse_len.saturating_sub(checkpoint_prefix_len.unwrap_or(0).saturating_sub(live_exact.max(cache_exact)))
+        } else {
+            reuse_len
+        };
+
+        let suffix_len = prompt_tokens.len() - reuse_len;
+        let suffix_pos = build_text_mrope_positions(reuse_len, suffix_len);
+        let (mut info, final_tokens) = self.generate_with_state(
+            prompt_tokens,
+            reuse_len,
+            &suffix_pos,
+            None,
+            state,
+            max_new_tokens,
+            temperature,
+            top_p,
+            seed,
+            eos_ids,
+            on_token,
+        )?;
+        info.prompt_ms += checkpoint_ms;
+        info.cached_tokens = reported_cached;
+        let uncached = prompt_tokens.len().saturating_sub(reported_cached);
+        if info.prompt_ms > 0.0 {
+            info.prefill_tok_per_sec = uncached as f64 / (info.prompt_ms / 1000.0);
+        }
+        *working_tokens = final_tokens;
+        Ok((info, 0.0))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_with_state<F>(
+        &mut self,
+        prompt_tokens: &[u32],
+        cached_prefix_len: usize,
+        suffix_position_ids: &[i32],
+        vis_ref: Option<(&MetalBuffer, &MetalBuffer, usize)>,
+        state: &mut Qwen35MetalState,
+        max_new_tokens: usize,
+        temperature: f32,
+        top_p: f32,
+        seed: u64,
+        eos_ids: &[u32],
+        mut on_token: F,
+    ) -> Result<(TimeInfo, Vec<u32>)>
+    where
+        F: FnMut(u32),
+    {
+        let max_seq = state.max_seq_len();
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let greedy = temperature <= 1e-6;
+        let suffix = &prompt_tokens[cached_prefix_len..];
+        let mut state_tokens: Vec<u32> = Vec::with_capacity(prompt_tokens.len() + max_new_tokens);
+        state_tokens.extend_from_slice(prompt_tokens);
 
-        // 2. Prompt prefill
+        // 2. Prompt prefill (uncached suffix only)
         let t_prefill = Instant::now();
-        let vis_ref = vis_bufs.as_ref().map(|(e, p, n)| (e, p, *n));
-        let mut next_tok = self.forward_step(prompt_tokens, &position_ids, vis_ref, &mut state, greedy)?;
+        let mut next_tok = self.forward_step(suffix, suffix_position_ids, vis_ref, state, greedy)?;
         if !greedy {
             next_tok = sample_token(self.scratch.logits.as_f32_slice(), temperature, top_p, &mut rng);
         }
@@ -1656,13 +1960,14 @@ impl Qwen35MetalModel {
                         &[],
                         &dec_pos,
                         None,
-                        &mut state,
+                        state,
                         true,
                         Some(0),
                         1,
                         true,
                         false,
                     )?;
+                    state_tokens.push(next_tok);
                     let mut cur_out_slot = 1usize;
 
                     while let Some(cmd) = cur_cmd.take() {
@@ -1675,7 +1980,7 @@ impl Qwen35MetalModel {
                                 &[],
                                 &ndec_pos,
                                 None,
-                                &mut state,
+                                state,
                                 true,
                                 Some(cur_out_slot),
                                 next_out_slot,
@@ -1689,10 +1994,14 @@ impl Qwen35MetalModel {
                         if eos_ids.contains(&tok) {
                             if let Some(nc) = next_cmd {
                                 nc.wait();
+                                state_tokens.push(tok);
                             }
                             break;
                         }
 
+                        if next_cmd.is_some() {
+                            state_tokens.push(tok);
+                        }
                         on_token(tok);
                         generated += 1;
                         cur_cmd = next_cmd;
@@ -1707,21 +2016,26 @@ impl Qwen35MetalModel {
                 }
                 on_token(next_tok);
                 generated += 1;
-                if step + 1 >= max_new_tokens {
+                if step + 1 >= max_new_tokens || state.seq_len >= max_seq {
                     break;
                 }
 
                 let pos = state.seq_len as i32 + state.rope_delta;
                 let dec_pos = [pos, pos, pos];
-                let _ = self.forward_step(&[next_tok], &dec_pos, None, &mut state, false)?;
+                let _ = self.forward_step(&[next_tok], &dec_pos, None, state, false)?;
+                state_tokens.push(next_tok);
                 next_tok = sample_token(self.scratch.logits.as_f32_slice(), temperature, top_p, &mut rng);
             }
         }
+
+        debug_assert_eq!(state_tokens.len(), state.seq_len());
+
         let decode_s = t_decode.elapsed().as_secs_f64();
         let prompt_ms = prompt_time_s * 1000.0;
         let decode_ms = decode_s * 1000.0;
+        let uncached = prompt_tokens.len().saturating_sub(cached_prefix_len);
         let prefill_tok_per_sec = if prompt_time_s > 0.0 {
-            prompt_tokens.len() as f64 / prompt_time_s
+            uncached as f64 / prompt_time_s
         } else {
             0.0
         };
@@ -1737,11 +2051,11 @@ impl Qwen35MetalModel {
         } else {
             0.0
         };
-        let _ = t_total_start;
 
         Ok((
             TimeInfo {
                 prompt_tokens: prompt_tokens.len(),
+                cached_tokens: cached_prefix_len,
                 prompt_ms,
                 prefill_tok_per_sec,
                 completion_tokens: generated,
@@ -1752,7 +2066,17 @@ impl Qwen35MetalModel {
                 speculative_proposed: 0,
                 speculative_accepted: 0,
             },
-            vision_ms,
+            state_tokens,
         ))
     }
+}
+
+fn build_text_mrope_positions(start_pos: usize, len: usize) -> Vec<i32> {
+    let mut pos = Vec::with_capacity(3 * len);
+    for _ in 0..3 {
+        for i in 0..len {
+            pos.push((start_pos + i) as i32);
+        }
+    }
+    pos
 }

@@ -11,6 +11,9 @@ use rand_chacha::ChaCha8Rng;
 
 use crate::config::ModelConfig;
 use crate::error::{ModelError, Result};
+use crate::prefix_cache::{
+    PrefixCache, PrefixSnapshot, common_prefix_len, pack_kv_f16, unpack_kv_f16,
+};
 use crate::safetensors::SafetensorsStore;
 use crate::transformer::TimeInfo;
 
@@ -101,6 +104,75 @@ impl MetalKvCache {
     /// Bytes read from F16 KV cache per decode token at sequence length `pos`.
     pub fn bytes_per_decode_step(&self, pos: usize) -> usize {
         self.layers.len() * 2 * self.n_kv_heads * pos * self.head_dim * 2
+    }
+
+    /// Captures a compact packed KV snapshot of the current `0..self.seq_len` prefix.
+    pub fn snapshot(&self) -> DenseKvSnapshot {
+        let len = self.seq_len;
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for l in &self.layers {
+            let k = pack_kv_f16(
+                l.k.as_u16_slice(),
+                self.n_kv_heads,
+                self.max_seq_len,
+                self.head_dim,
+                len,
+            );
+            let v = pack_kv_f16(
+                l.v.as_u16_slice(),
+                self.n_kv_heads,
+                self.max_seq_len,
+                self.head_dim,
+                len,
+            );
+            layers.push((k, v));
+        }
+        DenseKvSnapshot {
+            layers,
+            seq_len: len,
+            n_kv_heads: self.n_kv_heads,
+            head_dim: self.head_dim,
+        }
+    }
+
+    /// Restores the first `copy_len` tokens from `snap` into this live Metal KV cache.
+    pub fn restore_prefix(&mut self, snap: &DenseKvSnapshot, copy_len: usize) {
+        let copy_len = copy_len.min(snap.seq_len).min(self.max_seq_len);
+        for (dst_layer, (src_k, src_v)) in self.layers.iter_mut().zip(snap.layers.iter()) {
+            unpack_kv_f16(
+                src_k,
+                snap.seq_len,
+                dst_layer.k.as_u16_slice_mut(),
+                self.n_kv_heads,
+                self.max_seq_len,
+                self.head_dim,
+                copy_len,
+            );
+            unpack_kv_f16(
+                src_v,
+                snap.seq_len,
+                dst_layer.v.as_u16_slice_mut(),
+                self.n_kv_heads,
+                self.max_seq_len,
+                self.head_dim,
+                copy_len,
+            );
+        }
+        self.seq_len = copy_len;
+    }
+}
+
+/// Compact packed F16 KV snapshot for [`MetalTransformerModel`] prefix caching.
+pub struct DenseKvSnapshot {
+    layers: Vec<(Vec<u16>, Vec<u16>)>,
+    seq_len: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+}
+
+impl PrefixSnapshot for DenseKvSnapshot {
+    fn byte_len(&self) -> usize {
+        self.layers.len() * 2 * self.n_kv_heads * self.seq_len * self.head_dim * 2
     }
 }
 
@@ -1204,7 +1276,7 @@ impl MetalTransformerModel {
         top_p: f32,
         seed: u64,
         eos_ids: &[u32],
-        mut on_token: F,
+        on_token: F,
     ) -> Result<TimeInfo>
     where
         F: FnMut(u32),
@@ -1212,15 +1284,154 @@ impl MetalTransformerModel {
         let max_seq = (prompt_tokens.len() + max_new_tokens + 16)
             .min(self.config.max_position_embeddings);
         let mut kv_cache = self.create_kv_cache(max_seq)?;
+        let (info, _) = self.generate_with_kv_cache(
+            prompt_tokens,
+            0,
+            &mut kv_cache,
+            max_new_tokens,
+            temperature,
+            top_p,
+            seed,
+            eos_ids,
+            on_token,
+        )?;
+        Ok(info)
+    }
+
+    /// Generates tokens reusing an active Metal KV cache + LRU [`PrefixCache<DenseKvSnapshot>`].
+    /// On linear multi-turn conversations this reuses the live GPU KV cache with **zero bytes copied**!
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_prefix_cache<F>(
+        &mut self,
+        prompt_tokens: &[u32],
+        working_kv: &mut Option<MetalKvCache>,
+        working_tokens: &mut Vec<u32>,
+        prefix_cache: &mut PrefixCache<DenseKvSnapshot>,
+        max_new_tokens: usize,
+        temperature: f32,
+        top_p: f32,
+        seed: u64,
+        eos_ids: &[u32],
+        on_token: F,
+    ) -> Result<TimeInfo>
+    where
+        F: FnMut(u32),
+    {
+        if prompt_tokens.is_empty() {
+            return Err(ModelError::InvalidConfig("prompt_tokens cannot be empty".into()));
+        }
+        let needed = (prompt_tokens.len() + max_new_tokens + 16)
+            .min(self.config.max_position_embeddings);
+        let needs_alloc = working_kv
+            .as_ref()
+            .is_none_or(|kv| kv.max_seq_len() < needed);
+        if needs_alloc {
+            if let Some(old_kv) = working_kv.as_ref()
+                && !working_tokens.is_empty()
+                && prefix_cache.is_enabled()
+                && working_tokens.len() >= 16
+            {
+                prefix_cache.insert(working_tokens.clone(), old_kv.snapshot());
+            }
+            let cap = needed
+                .max(4096)
+                .next_power_of_two()
+                .min(self.config.max_position_embeddings);
+            *working_kv = Some(self.create_kv_cache(cap)?);
+            working_tokens.clear();
+        }
+
+        let kv = working_kv.as_mut().unwrap();
+        let max_reuse = prompt_tokens.len().saturating_sub(1);
+        let live_lcp = if prefix_cache.is_enabled() {
+            common_prefix_len(working_tokens, prompt_tokens).min(max_reuse)
+        } else {
+            0
+        };
+
+        // Check LRU snapshot cache in case a different session has a longer match than live state.
+        let cache_lcp = if prefix_cache.is_enabled() {
+            prefix_cache
+                .lookup_truncatable(prompt_tokens)
+                .map_or(0, |(_, l)| l)
+        } else {
+            0
+        };
+
+        let reuse_len = if live_lcp > 0 && live_lcp >= cache_lcp {
+            if live_lcp < working_tokens.len() && working_tokens.len() >= 16 {
+                prefix_cache.insert(working_tokens.clone(), kv.snapshot());
+            }
+            kv.truncate(live_lcp);
+            prefix_cache.record_hit(live_lcp);
+            live_lcp
+        } else if cache_lcp > 0 {
+            if !working_tokens.is_empty() && working_tokens.len() >= 16 {
+                prefix_cache.insert(working_tokens.clone(), kv.snapshot());
+            }
+            if let Some((snap, l)) = prefix_cache.lookup_truncatable(prompt_tokens) {
+                kv.restore_prefix(snap, l);
+                prefix_cache.record_hit(l);
+                l
+            } else {
+                kv.reset();
+                prefix_cache.record_miss();
+                0
+            }
+        } else {
+            if !working_tokens.is_empty() && prefix_cache.is_enabled() && working_tokens.len() >= 16
+            {
+                prefix_cache.insert(working_tokens.clone(), kv.snapshot());
+            }
+            kv.reset();
+            prefix_cache.record_miss();
+            0
+        };
+
+        let (info, final_tokens) = self.generate_with_kv_cache(
+            prompt_tokens,
+            reuse_len,
+            kv,
+            max_new_tokens,
+            temperature,
+            top_p,
+            seed,
+            eos_ids,
+            on_token,
+        )?;
+        *working_tokens = final_tokens;
+        Ok(info)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_with_kv_cache<F>(
+        &mut self,
+        prompt_tokens: &[u32],
+        cached_prefix_len: usize,
+        kv_cache: &mut MetalKvCache,
+        max_new_tokens: usize,
+        temperature: f32,
+        top_p: f32,
+        seed: u64,
+        eos_ids: &[u32],
+        mut on_token: F,
+    ) -> Result<(TimeInfo, Vec<u32>)>
+    where
+        F: FnMut(u32),
+    {
+        let max_seq = kv_cache.max_seq_len();
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let greedy = temperature <= 0.0;
+        let suffix = &prompt_tokens[cached_prefix_len..];
+        let mut state_tokens: Vec<u32> = Vec::with_capacity(prompt_tokens.len() + max_new_tokens);
+        state_tokens.extend_from_slice(prompt_tokens);
 
-        // Prefill
+        // Prefill only the uncached prompt suffix!
         let t_prefill = Instant::now();
         let first_tok = if greedy {
-            self.forward_greedy(prompt_tokens, &mut kv_cache)?
+            self.forward_greedy(suffix, kv_cache)?
         } else {
-            let logits = self.forward(prompt_tokens, &mut kv_cache)?;
+            let logits = self.forward(suffix, kv_cache)?;
             sample_token(logits, temperature, top_p, &mut rng)
         };
         let prompt_sec = t_prefill.elapsed().as_secs_f64();
@@ -1237,19 +1448,20 @@ impl MetalTransformerModel {
                 generated += 1;
 
                 if generated < max_new_tokens && kv_cache.seq_len() < max_seq {
-                    // Launch step 1 asynchronously: reads argmax_out[0], writes argmax_out[1]
+                    // Launch step 1 asynchronously: reads argmax_out[0] (`first_tok`), writes argmax_out[1]
                     total_decode_bytes += self.active_weight_bytes
                         + kv_cache.bytes_per_decode_step(kv_cache.seq_len());
                     let (_, mut cur_cmd) = self.encode_and_submit(
                         &[],
                         Some(0),
                         1,
-                        &mut kv_cache,
+                        kv_cache,
                         false,
                         true,
                         true,
                         false,
                     )?;
+                    state_tokens.push(first_tok);
                     let mut cur_out_slot = 1usize;
 
                     while let Some(cmd) = cur_cmd.take() {
@@ -1261,7 +1473,7 @@ impl MetalTransformerModel {
                                 &[],
                                 Some(cur_out_slot),
                                 next_out_slot,
-                                &mut kv_cache,
+                                kv_cache,
                                 false,
                                 true,
                                 true,
@@ -1278,10 +1490,14 @@ impl MetalTransformerModel {
                             // Cleanly drain the 1 speculative lookahead buffer if submitted
                             if let Some(nc) = next_cmd {
                                 nc.wait();
+                                state_tokens.push(tok);
                             }
                             break;
                         }
 
+                        if next_cmd.is_some() {
+                            state_tokens.push(tok);
+                        }
                         on_token(tok);
                         generated += 1;
                         if next_cmd.is_some() {
@@ -1308,16 +1524,20 @@ impl MetalTransformerModel {
 
                 total_decode_bytes +=
                     self.active_weight_bytes + kv_cache.bytes_per_decode_step(kv_cache.seq_len());
-                let logits = self.forward(&[next_tok], &mut kv_cache)?;
+                let logits = self.forward(&[next_tok], kv_cache)?;
+                state_tokens.push(next_tok);
                 next_tok = sample_token(logits, temperature, top_p, &mut rng);
             }
         }
 
+        debug_assert_eq!(state_tokens.len(), kv_cache.seq_len());
+
         let decode_sec = t_decode.elapsed().as_secs_f64();
         let decode_steps = generated.saturating_sub(1);
 
+        let uncached_tokens = prompt_tokens.len().saturating_sub(cached_prefix_len);
         let prefill_tok_per_sec = if prompt_sec > 0.0 {
-            prompt_tokens.len() as f64 / prompt_sec
+            uncached_tokens as f64 / prompt_sec
         } else {
             0.0
         };
@@ -1332,18 +1552,22 @@ impl MetalTransformerModel {
             0.0
         };
 
-        Ok(TimeInfo {
-            prompt_tokens: prompt_tokens.len(),
-            prompt_ms: prompt_sec * 1000.0,
-            prefill_tok_per_sec,
-            completion_tokens: generated,
-            decode_ms: decode_sec * 1000.0,
-            decode_tok_per_sec,
-            effective_bandwidth_gbps,
-            speculative_acceptance_rate: None,
-            speculative_proposed: 0,
-            speculative_accepted: 0,
-        })
+        Ok((
+            TimeInfo {
+                prompt_tokens: prompt_tokens.len(),
+                cached_tokens: cached_prefix_len,
+                prompt_ms: prompt_sec * 1000.0,
+                prefill_tok_per_sec,
+                completion_tokens: generated,
+                decode_ms: decode_sec * 1000.0,
+                decode_tok_per_sec,
+                effective_bandwidth_gbps,
+                speculative_acceptance_rate: None,
+                speculative_proposed: 0,
+                speculative_accepted: 0,
+            },
+            state_tokens,
+        ))
     }
 }
 

@@ -122,6 +122,10 @@ enum Commands {
         /// Bind port
         #[arg(short, long, default_value_t = 8000)]
         port: u16,
+
+        /// Automatic Prefix Cache memory budget in MB (0 disables prefix caching)
+        #[arg(long, default_value_t = 2048)]
+        prefix_cache_mb: usize,
     },
 
     /// Benchmark prefill & decode tok/s and achieved memory bandwidth (GB/s)
@@ -592,6 +596,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             draft_k,
             host,
             port,
+            prefix_cache_mb,
         } => {
             #[cfg(not(target_os = "macos"))]
             return Err("mllm serve requires macOS Metal in v0.1".into());
@@ -604,6 +609,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 draft_k,
                 host,
                 port,
+                prefix_cache_mb,
             })?;
         }
 

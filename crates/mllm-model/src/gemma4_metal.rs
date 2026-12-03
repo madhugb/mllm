@@ -12,6 +12,9 @@ use rand_chacha::ChaCha8Rng;
 
 use crate::config::{Gemma4VisionConfig, ModelConfig};
 use crate::error::{ModelError, Result};
+use crate::prefix_cache::{
+    PrefixCache, PrefixSnapshot, common_prefix_len, pack_kv_f16, unpack_kv_f16,
+};
 use crate::safetensors::SafetensorsStore;
 use crate::tokenizer::BpeTokenizer;
 use crate::transformer::TimeInfo;
@@ -421,6 +424,21 @@ impl Gemma4MetalVisionTower {
 struct Gemma4KvSlot {
     k: MetalBuffer,
     v: MetalBuffer,
+    n_kv_heads: usize,
+    head_dim: usize,
+}
+
+/// Compact packed F16 KV snapshot for [`Gemma4MetalModel`] prefix caching.
+pub struct Gemma4KvSnapshot {
+    layers: Vec<Option<(Vec<u16>, Vec<u16>, usize, usize)>>,
+    seq_len: usize,
+    bytes: usize,
+}
+
+impl PrefixSnapshot for Gemma4KvSnapshot {
+    fn byte_len(&self) -> usize {
+        self.bytes
+    }
 }
 
 pub struct Gemma4MetalState {
@@ -441,6 +459,8 @@ impl Gemma4MetalState {
                 kv.push(Some(Gemma4KvSlot {
                     k: ctx.alloc_f16(elems)?,
                     v: ctx.alloc_f16(elems)?,
+                    n_kv_heads: n_kv,
+                    head_dim: hd,
                 }));
             } else {
                 kv.push(None);
@@ -457,8 +477,64 @@ impl Gemma4MetalState {
         self.seq_len = 0;
     }
 
+    pub fn truncate(&mut self, new_seq_len: usize) {
+        self.seq_len = new_seq_len.min(self.seq_len);
+    }
+
     pub fn seq_len(&self) -> usize {
         self.seq_len
+    }
+
+    pub fn max_seq_len(&self) -> usize {
+        self.max_seq_len
+    }
+
+    pub fn snapshot(&self) -> Gemma4KvSnapshot {
+        let len = self.seq_len;
+        let mut layers = Vec::with_capacity(self.kv.len());
+        let mut bytes = 0usize;
+        for slot in &self.kv {
+            if let Some(s) = slot {
+                let k = pack_kv_f16(s.k.as_u16_slice(), s.n_kv_heads, self.max_seq_len, s.head_dim, len);
+                let v = pack_kv_f16(s.v.as_u16_slice(), s.n_kv_heads, self.max_seq_len, s.head_dim, len);
+                bytes += (k.len() + v.len()) * 2;
+                layers.push(Some((k, v, s.n_kv_heads, s.head_dim)));
+            } else {
+                layers.push(None);
+            }
+        }
+        Gemma4KvSnapshot {
+            layers,
+            seq_len: len,
+            bytes,
+        }
+    }
+
+    pub fn restore_prefix(&mut self, snap: &Gemma4KvSnapshot, copy_len: usize) {
+        let copy_len = copy_len.min(snap.seq_len).min(self.max_seq_len);
+        for (dst_opt, src_opt) in self.kv.iter_mut().zip(snap.layers.iter()) {
+            if let (Some(dst), Some((src_k, src_v, _, _))) = (dst_opt, src_opt) {
+                unpack_kv_f16(
+                    src_k,
+                    snap.seq_len,
+                    dst.k.as_u16_slice_mut(),
+                    dst.n_kv_heads,
+                    self.max_seq_len,
+                    dst.head_dim,
+                    copy_len,
+                );
+                unpack_kv_f16(
+                    src_v,
+                    snap.seq_len,
+                    dst.v.as_u16_slice_mut(),
+                    dst.n_kv_heads,
+                    self.max_seq_len,
+                    dst.head_dim,
+                    copy_len,
+                );
+            }
+        }
+        self.seq_len = copy_len;
     }
 }
 
@@ -1816,7 +1892,7 @@ impl Gemma4MetalModel {
         top_p: f32,
         seed: u64,
         eos_ids: &[u32],
-        mut on_token: F,
+        on_token: F,
     ) -> Result<(TimeInfo, f64)>
     where
         F: FnMut(u32),
@@ -1887,17 +1963,173 @@ impl Gemma4MetalModel {
         let max_seq =
             (prompt_tokens.len() + max_new_tokens + 16).min(self.config.max_position_embeddings);
         let mut state = self.create_state(max_seq)?;
-        let mut rng = ChaCha8Rng::seed_from_u64(seed);
-        let greedy = temperature <= 1e-6;
-
-        // 2. Prompt prefill
-        let t_prefill = Instant::now();
-        let vis_ref = vis_bufs.as_ref().map(|(e, p, n)| (e, p, *n));
-        let mut next_tok = self.forward_step(
+        let (info, _) = self.generate_with_state(
             prompt_tokens,
-            vis_ref,
+            0,
+            vis_bufs.as_ref().map(|(e, p, n)| (e, p, *n)),
             vis_block_buf.as_ref(),
             &mut state,
+            max_new_tokens,
+            temperature,
+            top_p,
+            seed,
+            eos_ids,
+            on_token,
+        )?;
+        Ok((info, vision_ms))
+    }
+
+    /// Text generation reusing an active [`Gemma4MetalState`] + LRU [`PrefixCache<Gemma4KvSnapshot>`].
+    /// Falls back cleanly to uncached multimodal generation when `images` is non-empty.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_prefix_cache<F>(
+        &mut self,
+        prompt_tokens: &[u32],
+        images: &[Gemma4PreprocessedImage],
+        working_state: &mut Option<Gemma4MetalState>,
+        working_tokens: &mut Vec<u32>,
+        prefix_cache: &mut PrefixCache<Gemma4KvSnapshot>,
+        max_new_tokens: usize,
+        temperature: f32,
+        top_p: f32,
+        seed: u64,
+        eos_ids: &[u32],
+        on_token: F,
+    ) -> Result<(TimeInfo, f64)>
+    where
+        F: FnMut(u32),
+    {
+        if !images.is_empty() {
+            return self.generate_multimodal(
+                prompt_tokens,
+                images,
+                max_new_tokens,
+                temperature,
+                top_p,
+                seed,
+                eos_ids,
+                on_token,
+            );
+        }
+        if prompt_tokens.is_empty() {
+            return Err(ModelError::InvalidConfig("prompt_tokens cannot be empty".into()));
+        }
+
+        let needed = (prompt_tokens.len() + max_new_tokens + 16)
+            .min(self.config.max_position_embeddings);
+        let needs_alloc = working_state
+            .as_ref()
+            .is_none_or(|st| st.max_seq_len() < needed);
+        if needs_alloc {
+            if let Some(old_st) = working_state.as_ref()
+                && !working_tokens.is_empty()
+                && prefix_cache.is_enabled()
+                && working_tokens.len() >= 16
+            {
+                prefix_cache.insert(working_tokens.clone(), old_st.snapshot());
+            }
+            let cap = needed
+                .max(4096)
+                .next_power_of_two()
+                .min(self.config.max_position_embeddings);
+            *working_state = Some(self.create_state(cap)?);
+            working_tokens.clear();
+        }
+
+        let state = working_state.as_mut().unwrap();
+        let max_reuse = prompt_tokens.len().saturating_sub(1);
+        let live_lcp = if prefix_cache.is_enabled() {
+            common_prefix_len(working_tokens, prompt_tokens).min(max_reuse)
+        } else {
+            0
+        };
+        let cache_lcp = if prefix_cache.is_enabled() {
+            prefix_cache
+                .lookup_truncatable(prompt_tokens)
+                .map_or(0, |(_, l)| l)
+        } else {
+            0
+        };
+
+        let reuse_len = if live_lcp > 0 && live_lcp >= cache_lcp {
+            if live_lcp < working_tokens.len() && working_tokens.len() >= 16 {
+                prefix_cache.insert(working_tokens.clone(), state.snapshot());
+            }
+            state.truncate(live_lcp);
+            prefix_cache.record_hit(live_lcp);
+            live_lcp
+        } else if cache_lcp > 0 {
+            if !working_tokens.is_empty() && working_tokens.len() >= 16 {
+                prefix_cache.insert(working_tokens.clone(), state.snapshot());
+            }
+            if let Some((snap, l)) = prefix_cache.lookup_truncatable(prompt_tokens) {
+                state.restore_prefix(snap, l);
+                prefix_cache.record_hit(l);
+                l
+            } else {
+                state.reset();
+                prefix_cache.record_miss();
+                0
+            }
+        } else {
+            if !working_tokens.is_empty() && prefix_cache.is_enabled() && working_tokens.len() >= 16
+            {
+                prefix_cache.insert(working_tokens.clone(), state.snapshot());
+            }
+            state.reset();
+            prefix_cache.record_miss();
+            0
+        };
+
+        let (info, final_tokens) = self.generate_with_state(
+            prompt_tokens,
+            reuse_len,
+            None,
+            None,
+            state,
+            max_new_tokens,
+            temperature,
+            top_p,
+            seed,
+            eos_ids,
+            on_token,
+        )?;
+        *working_tokens = final_tokens;
+        Ok((info, 0.0))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_with_state<F>(
+        &mut self,
+        prompt_tokens: &[u32],
+        cached_prefix_len: usize,
+        vis_ref: Option<(&MetalBuffer, &MetalBuffer, usize)>,
+        vis_block_buf: Option<&MetalBuffer>,
+        state: &mut Gemma4MetalState,
+        max_new_tokens: usize,
+        temperature: f32,
+        top_p: f32,
+        seed: u64,
+        eos_ids: &[u32],
+        mut on_token: F,
+    ) -> Result<(TimeInfo, Vec<u32>)>
+    where
+        F: FnMut(u32),
+    {
+        let max_seq = state.max_seq_len();
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let greedy = temperature <= 1e-6;
+        let suffix = &prompt_tokens[cached_prefix_len..];
+        let mut state_tokens: Vec<u32> = Vec::with_capacity(prompt_tokens.len() + max_new_tokens);
+        state_tokens.extend_from_slice(prompt_tokens);
+
+        // 2. Prompt prefill (uncached suffix only!)
+        let t_prefill = Instant::now();
+        let mut next_tok = self.forward_step(
+            suffix,
+            vis_ref,
+            vis_block_buf,
+            state,
             greedy,
         )?;
         if !greedy {
@@ -1918,13 +2150,14 @@ impl Gemma4MetalModel {
                         &[],
                         None,
                         None,
-                        &mut state,
+                        state,
                         true,
                         Some(0),
                         1,
                         true,
                         false,
                     )?;
+                    state_tokens.push(next_tok);
                     let mut cur_out_slot = 1usize;
 
                     while let Some(cmd) = cur_cmd.take() {
@@ -1935,7 +2168,7 @@ impl Gemma4MetalModel {
                                 &[],
                                 None,
                                 None,
-                                &mut state,
+                                state,
                                 true,
                                 Some(cur_out_slot),
                                 next_out_slot,
@@ -1949,10 +2182,14 @@ impl Gemma4MetalModel {
                         if eos_ids.contains(&tok) {
                             if let Some(nc) = next_cmd {
                                 nc.wait();
+                                state_tokens.push(tok);
                             }
                             break;
                         }
 
+                        if next_cmd.is_some() {
+                            state_tokens.push(tok);
+                        }
                         on_token(tok);
                         generated += 1;
                         cur_cmd = next_cmd;
@@ -1967,19 +2204,23 @@ impl Gemma4MetalModel {
                 }
                 on_token(next_tok);
                 generated += 1;
-                if step + 1 >= max_new_tokens {
+                if step + 1 >= max_new_tokens || state.seq_len >= max_seq {
                     break;
                 }
-                let _ = self.forward_step(&[next_tok], None, None, &mut state, false)?;
+                let _ = self.forward_step(&[next_tok], None, None, state, false)?;
+                state_tokens.push(next_tok);
                 next_tok = sample_token(self.scratch.logits.as_f32_slice(), temperature, top_p, &mut rng);
             }
         }
 
+        debug_assert_eq!(state_tokens.len(), state.seq_len());
+
         let decode_s = t_decode.elapsed().as_secs_f64();
         let prompt_ms = prompt_time_s * 1000.0;
         let decode_ms = decode_s * 1000.0;
+        let uncached_tokens = prompt_tokens.len().saturating_sub(cached_prefix_len);
         let prefill_tok_per_sec = if prompt_time_s > 0.0 {
-            prompt_tokens.len() as f64 / prompt_time_s
+            uncached_tokens as f64 / prompt_time_s
         } else {
             0.0
         };
@@ -1998,6 +2239,7 @@ impl Gemma4MetalModel {
         Ok((
             TimeInfo {
                 prompt_tokens: prompt_tokens.len(),
+                cached_tokens: cached_prefix_len,
                 prompt_ms,
                 prefill_tok_per_sec,
                 completion_tokens: generated,
@@ -2008,7 +2250,7 @@ impl Gemma4MetalModel {
                 speculative_proposed: 0,
                 speculative_accepted: 0,
             },
-            vision_ms,
+            state_tokens,
         ))
     }
 

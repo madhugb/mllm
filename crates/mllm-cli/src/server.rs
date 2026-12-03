@@ -12,10 +12,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use mllm_model::{
-    BpeTokenizer, Gemma4MetalModel, Gemma4PreprocessedImage, MetalTransformerModel, ModelConfig,
-    PreprocessedImage, Qwen35MetalModel, SpeculativeStrategy, StreamDecoder, TimeInfo,
-    generate_speculative, preprocess_gemma4_image_bytes, preprocess_gemma4_image_path,
-    preprocess_image_bytes, preprocess_image_path,
+    BpeTokenizer, DenseKvSnapshot, Gemma4KvSnapshot, Gemma4MetalModel, Gemma4MetalState,
+    Gemma4PreprocessedImage, MetalKvCache, MetalTransformerModel, ModelConfig, PrefixCache,
+    PreprocessedImage, Qwen35MetalModel, Qwen35MetalState, Qwen35StateSnapshot,
+    SpeculativeStrategy, StreamDecoder, TimeInfo, generate_speculative,
+    preprocess_gemma4_image_bytes, preprocess_gemma4_image_path, preprocess_image_bytes,
+    preprocess_image_path,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -85,6 +87,7 @@ struct TimeInfoJson {
     total_time: f64,
     tokens_per_second: f64,
     effective_bandwidth_gbps: f64,
+    cached_tokens: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     speculative_acceptance_rate: Option<f64>,
 }
@@ -100,9 +103,15 @@ impl TimeInfoJson {
             total_time: queue_sec + prompt_time + completion_time,
             tokens_per_second: info.decode_tok_per_sec,
             effective_bandwidth_gbps: info.effective_bandwidth_gbps,
+            cached_tokens: info.cached_tokens,
             speculative_acceptance_rate: info.speculative_acceptance_rate,
         }
     }
+}
+
+#[derive(Debug, Serialize)]
+struct PromptTokensDetailsJson {
+    cached_tokens: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -110,6 +119,7 @@ struct UsageJson {
     prompt_tokens: usize,
     completion_tokens: usize,
     total_tokens: usize,
+    prompt_tokens_details: PromptTokensDetailsJson,
 }
 
 enum EngineEvent {
@@ -129,9 +139,25 @@ struct EngineJob {
 }
 
 enum LoadedServerModel {
-    Dense(MetalTransformerModel, Option<MetalTransformerModel>),
-    Qwen35(Qwen35MetalModel),
-    Gemma4(Gemma4MetalModel),
+    Dense {
+        model: MetalTransformerModel,
+        draft: Option<MetalTransformerModel>,
+        working_kv: Option<MetalKvCache>,
+        working_tokens: Vec<u32>,
+        cache: PrefixCache<DenseKvSnapshot>,
+    },
+    Qwen35 {
+        model: Qwen35MetalModel,
+        working_state: Option<Qwen35MetalState>,
+        working_tokens: Vec<u32>,
+        cache: PrefixCache<Qwen35StateSnapshot>,
+    },
+    Gemma4 {
+        model: Gemma4MetalModel,
+        working_state: Option<Gemma4MetalState>,
+        working_tokens: Vec<u32>,
+        cache: PrefixCache<Gemma4KvSnapshot>,
+    },
 }
 
 fn decode_gemma4_image_url(
@@ -183,6 +209,7 @@ pub struct ServerConfig {
     pub draft_k: usize,
     pub host: String,
     pub port: u16,
+    pub prefix_cache_mb: usize,
 }
 
 fn unix_timestamp() -> u64 {
@@ -218,6 +245,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
     let draft_dir = cfg.draft_dir.clone();
     let ngram = cfg.ngram;
     let draft_k = cfg.draft_k;
+    let prefix_cache_bytes = cfg.prefix_cache_mb.saturating_mul(1024 * 1024);
 
     // Dedicated Metal GPU worker thread (keeps !Send Metal handles owned cleanly on one thread).
     std::thread::spawn(move || {
@@ -225,32 +253,59 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
             let t0 = Instant::now();
             let tokenizer = BpeTokenizer::from_dir(&model_dir).map_err(|e| e.to_string())?;
             let probe = ModelConfig::from_dir(&model_dir).map_err(|e| e.to_string())?;
+            let cache_desc = if prefix_cache_bytes > 0 {
+                format!("{} MB LRU", prefix_cache_bytes / (1024 * 1024))
+            } else {
+                "off".to_string()
+            };
             if probe.is_gemma4() {
                 let model = Gemma4MetalModel::load_from_dir(&model_dir).map_err(|e| e.to_string())?;
                 let eos_ids = collect_eos_ids(&model.config, &tokenizer);
                 let summary = format!(
-                    "{} on {} ({:.1} MB active / {:.1} GB total weights, vision: {}) loaded in {:.1} ms",
+                    "{} on {} ({:.1} MB active / {:.1} GB total weights, vision: {}, prefix_cache: {}) loaded in {:.1} ms",
                     model.config.model_type,
                     model.device_name(),
                     model.active_weight_bytes() as f64 / (1024.0 * 1024.0),
                     model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
                     model.has_vision(),
+                    cache_desc,
                     t0.elapsed().as_secs_f64() * 1000.0
                 );
-                Ok((LoadedServerModel::Gemma4(model), tokenizer, eos_ids, summary))
+                Ok((
+                    LoadedServerModel::Gemma4 {
+                        model,
+                        working_state: None,
+                        working_tokens: Vec::new(),
+                        cache: PrefixCache::new(prefix_cache_bytes),
+                    },
+                    tokenizer,
+                    eos_ids,
+                    summary,
+                ))
             } else if probe.is_qwen3_5() {
                 let model = Qwen35MetalModel::load_from_dir(&model_dir).map_err(|e| e.to_string())?;
                 let eos_ids = collect_eos_ids(&model.config, &tokenizer);
                 let summary = format!(
-                    "{} on {} ({:.1} MB active / {:.1} GB total weights, vision: {}) loaded in {:.1} ms",
+                    "{} on {} ({:.1} MB active / {:.1} GB total weights, vision: {}, prefix_cache: {}) loaded in {:.1} ms",
                     model.config.model_type,
                     model.device_name(),
                     model.active_weight_bytes() as f64 / (1024.0 * 1024.0),
                     model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
                     model.has_vision(),
+                    cache_desc,
                     t0.elapsed().as_secs_f64() * 1000.0
                 );
-                Ok((LoadedServerModel::Qwen35(model), tokenizer, eos_ids, summary))
+                Ok((
+                    LoadedServerModel::Qwen35 {
+                        model,
+                        working_state: None,
+                        working_tokens: Vec::new(),
+                        cache: PrefixCache::new(prefix_cache_bytes),
+                    },
+                    tokenizer,
+                    eos_ids,
+                    summary,
+                ))
             } else {
                 let model = MetalTransformerModel::load_from_dir(&model_dir).map_err(|e| e.to_string())?;
                 let draft = if let Some(dd) = &draft_dir {
@@ -267,14 +322,26 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
                     "standard".to_string()
                 };
                 let summary = format!(
-                    "{} on {} ({:.1} MB active weights, speculative: {}) loaded in {:.1} ms",
+                    "{} on {} ({:.1} MB active weights, speculative: {}, prefix_cache: {}) loaded in {:.1} ms",
                     model.config.model_type,
                     model.device_name(),
                     model.active_weight_bytes() as f64 / (1024.0 * 1024.0),
                     spec_desc,
+                    cache_desc,
                     t0.elapsed().as_secs_f64() * 1000.0
                 );
-                Ok((LoadedServerModel::Dense(model, draft), tokenizer, eos_ids, summary))
+                Ok((
+                    LoadedServerModel::Dense {
+                        model,
+                        draft,
+                        working_kv: None,
+                        working_tokens: Vec::new(),
+                        cache: PrefixCache::new(prefix_cache_bytes),
+                    },
+                    tokenizer,
+                    eos_ids,
+                    summary,
+                ))
             }
         })();
 
@@ -298,7 +365,12 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
             };
 
             let res: std::result::Result<TimeInfo, String> = match &mut loaded {
-                LoadedServerModel::Gemma4(model) => (|| {
+                LoadedServerModel::Gemma4 {
+                    model,
+                    working_state,
+                    working_tokens,
+                    cache,
+                } => (|| {
                     let mut pre_imgs = Vec::with_capacity(job.image_urls.len());
                     if !job.image_urls.is_empty() {
                         let vcfg = model
@@ -310,28 +382,41 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
                             pre_imgs.push(decode_gemma4_image_url(url, vcfg)?);
                         }
                     }
-                    let sys = job
-                        .messages
-                        .iter()
-                        .find(|(r, _)| r == "system")
-                        .map(|(_, c)| c.as_str());
-                    let user_text = job
-                        .messages
-                        .iter()
-                        .filter(|(r, _)| r != "system")
-                        .map(|(_, c)| c.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    let prompt_tokens = model
-                        .build_prompt_tokens(&tokenizer, sys, &user_text, &pre_imgs, false)
-                        .map_err(|e| e.to_string())?;
+                    let prompt_tokens = if pre_imgs.is_empty() {
+                        let msg_refs: Vec<(&str, &str)> = job
+                            .messages
+                            .iter()
+                            .map(|(r, c)| (r.as_str(), c.as_str()))
+                            .collect();
+                        let prompt_str = tokenizer.format_gemma4_messages(&msg_refs, false);
+                        tokenizer.encode(&prompt_str)
+                    } else {
+                        let sys = job
+                            .messages
+                            .iter()
+                            .find(|(r, _)| r == "system")
+                            .map(|(_, c)| c.as_str());
+                        let user_text = job
+                            .messages
+                            .iter()
+                            .filter(|(r, _)| r != "system")
+                            .map(|(_, c)| c.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        model
+                            .build_prompt_tokens(&tokenizer, sys, &user_text, &pre_imgs, false)
+                            .map_err(|e| e.to_string())?
+                    };
                     if prompt_tokens.is_empty() {
                         return Err("encoded prompt is empty".into());
                     }
                     let (info, _) = model
-                        .generate_multimodal(
+                        .generate_with_prefix_cache(
                             &prompt_tokens,
                             &pre_imgs,
+                            working_state,
+                            working_tokens,
+                            cache,
                             job.max_tokens,
                             job.temperature,
                             job.top_p,
@@ -342,7 +427,12 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
                         .map_err(|e| e.to_string())?;
                     Ok(info)
                 })(),
-                LoadedServerModel::Qwen35(model) => (|| {
+                LoadedServerModel::Qwen35 {
+                    model,
+                    working_state,
+                    working_tokens,
+                    cache,
+                } => (|| {
                     let mut pre_imgs = Vec::with_capacity(job.image_urls.len());
                     if !job.image_urls.is_empty() {
                         let vcfg = model
@@ -355,28 +445,51 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
                             pre_imgs.push(decode_image_url(url, vcfg, &pp)?);
                         }
                     }
-                    let sys = job
-                        .messages
-                        .iter()
-                        .find(|(r, _)| r == "system")
-                        .map(|(_, c)| c.as_str());
-                    let user_text = job
-                        .messages
-                        .iter()
-                        .filter(|(r, _)| r != "system")
-                        .map(|(_, c)| c.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    let (prompt_tokens, _) = model
-                        .build_prompt_tokens(&tokenizer, sys, &user_text, &pre_imgs, false)
-                        .map_err(|e| e.to_string())?;
+                    let (prompt_tokens, checkpoint_len) = if pre_imgs.is_empty() {
+                        let msg_refs: Vec<(&str, &str)> = job
+                            .messages
+                            .iter()
+                            .map(|(r, c)| (r.as_str(), c.as_str()))
+                            .collect();
+                        let prompt_str = tokenizer.format_messages(&model.config.model_type, &msg_refs);
+                        let cp_len = job.messages.first().and_then(|(role, content)| {
+                            if role == "system" {
+                                let sys_prefix = format!("<|im_start|>system\n{content}<|im_end|>\n");
+                                Some(tokenizer.encode(&sys_prefix).len())
+                            } else {
+                                None
+                            }
+                        });
+                        (tokenizer.encode(&prompt_str), cp_len)
+                    } else {
+                        let sys = job
+                            .messages
+                            .iter()
+                            .find(|(r, _)| r == "system")
+                            .map(|(_, c)| c.as_str());
+                        let user_text = job
+                            .messages
+                            .iter()
+                            .filter(|(r, _)| r != "system")
+                            .map(|(_, c)| c.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let (toks, _) = model
+                            .build_prompt_tokens(&tokenizer, sys, &user_text, &pre_imgs, false)
+                            .map_err(|e| e.to_string())?;
+                        (toks, None)
+                    };
                     if prompt_tokens.is_empty() {
                         return Err("encoded prompt is empty".into());
                     }
                     let (info, _) = model
-                        .generate_multimodal(
+                        .generate_with_prefix_cache(
                             &prompt_tokens,
                             &pre_imgs,
+                            checkpoint_len,
+                            working_state,
+                            working_tokens,
+                            cache,
                             job.max_tokens,
                             job.temperature,
                             job.top_p,
@@ -387,7 +500,13 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
                         .map_err(|e| e.to_string())?;
                     Ok(info)
                 })(),
-                LoadedServerModel::Dense(model, draft_model) => (|| {
+                LoadedServerModel::Dense {
+                    model,
+                    draft: draft_model,
+                    working_kv,
+                    working_tokens,
+                    cache,
+                } => (|| {
                     if !job.image_urls.is_empty() {
                         return Err("loaded dense model does not support image_url inputs".into());
                     }
@@ -426,8 +545,11 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
                             &mut on_tok,
                         )
                     } else {
-                        model.generate(
+                        model.generate_with_prefix_cache(
                             &prompt_tokens,
+                            working_kv,
+                            working_tokens,
+                            cache,
                             job.max_tokens,
                             job.temperature,
                             job.top_p,
@@ -447,6 +569,14 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
 
             match res {
                 Ok(info) => {
+                    eprintln!(
+                        "[mllm-serve] req: prompt={} tok (cached={} tok) in {:.1} ms | decode={} tok ({:.1} tok/s)",
+                        info.prompt_tokens,
+                        info.cached_tokens,
+                        info.prompt_ms,
+                        info.completion_tokens,
+                        info.decode_tok_per_sec,
+                    );
                     let _ = job.tx.send(EngineEvent::Done(info));
                 }
                 Err(e) => {
@@ -603,6 +733,9 @@ async fn chat_completions_handler(
                                 prompt_tokens: info.prompt_tokens,
                                 completion_tokens: info.completion_tokens,
                                 total_tokens: info.prompt_tokens + info.completion_tokens,
+                                prompt_tokens_details: PromptTokensDetailsJson {
+                                    cached_tokens: info.cached_tokens,
+                                },
                             },
                             "time_info": TimeInfoJson::from_info(queue_sec, &info),
                         });
@@ -650,6 +783,9 @@ async fn chat_completions_handler(
                             prompt_tokens: info.prompt_tokens,
                             completion_tokens: info.completion_tokens,
                             total_tokens: info.prompt_tokens + info.completion_tokens,
+                            prompt_tokens_details: PromptTokensDetailsJson {
+                                cached_tokens: info.cached_tokens,
+                            },
                         },
                         "time_info": TimeInfoJson::from_info(queue_sec, &info),
                     });
