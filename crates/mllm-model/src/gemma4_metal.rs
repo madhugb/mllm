@@ -1892,10 +1892,42 @@ impl Gemma4MetalModel {
         top_p: f32,
         seed: u64,
         eos_ids: &[u32],
-        on_token: F,
+        mut on_token: F,
     ) -> Result<(TimeInfo, f64)>
     where
         F: FnMut(u32),
+    {
+        self.generate_multimodal_controlled(
+            prompt_tokens,
+            images,
+            max_new_tokens,
+            temperature,
+            top_p,
+            seed,
+            eos_ids,
+            None,
+            |tok| {
+                on_token(tok);
+                true
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_multimodal_controlled<F>(
+        &mut self,
+        prompt_tokens: &[u32],
+        images: &[Gemma4PreprocessedImage],
+        max_new_tokens: usize,
+        temperature: f32,
+        top_p: f32,
+        seed: u64,
+        eos_ids: &[u32],
+        logit_picker: Option<&mut dyn FnMut(&[f32]) -> Option<u32>>,
+        on_token: F,
+    ) -> Result<(TimeInfo, f64)>
+    where
+        F: FnMut(u32) -> bool,
     {
         if prompt_tokens.is_empty() {
             return Err(ModelError::InvalidConfig("prompt_tokens cannot be empty".into()));
@@ -1974,6 +2006,7 @@ impl Gemma4MetalModel {
             top_p,
             seed,
             eos_ids,
+            logit_picker,
             on_token,
         )?;
         Ok((info, vision_ms))
@@ -1994,13 +2027,53 @@ impl Gemma4MetalModel {
         top_p: f32,
         seed: u64,
         eos_ids: &[u32],
-        on_token: F,
+        mut on_token: F,
     ) -> Result<(TimeInfo, f64)>
     where
         F: FnMut(u32),
     {
+        self.generate_with_prefix_cache_controlled(
+            prompt_tokens,
+            images,
+            working_state,
+            working_tokens,
+            prefix_cache,
+            max_new_tokens,
+            temperature,
+            top_p,
+            seed,
+            eos_ids,
+            None,
+            |tok| {
+                on_token(tok);
+                true
+            },
+        )
+    }
+
+    /// Controlled Gemma 4 generation with prefix caching, optional custom logit picker,
+    /// and early-stop support (`on_token` returning `false` halts generation immediately).
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_prefix_cache_controlled<F>(
+        &mut self,
+        prompt_tokens: &[u32],
+        images: &[Gemma4PreprocessedImage],
+        working_state: &mut Option<Gemma4MetalState>,
+        working_tokens: &mut Vec<u32>,
+        prefix_cache: &mut PrefixCache<Gemma4KvSnapshot>,
+        max_new_tokens: usize,
+        temperature: f32,
+        top_p: f32,
+        seed: u64,
+        eos_ids: &[u32],
+        logit_picker: Option<&mut dyn FnMut(&[f32]) -> Option<u32>>,
+        on_token: F,
+    ) -> Result<(TimeInfo, f64)>
+    where
+        F: FnMut(u32) -> bool,
+    {
         if !images.is_empty() {
-            return self.generate_multimodal(
+            return self.generate_multimodal_controlled(
                 prompt_tokens,
                 images,
                 max_new_tokens,
@@ -2008,6 +2081,7 @@ impl Gemma4MetalModel {
                 top_p,
                 seed,
                 eos_ids,
+                logit_picker,
                 on_token,
             );
         }
@@ -2092,6 +2166,7 @@ impl Gemma4MetalModel {
             top_p,
             seed,
             eos_ids,
+            logit_picker,
             on_token,
         )?;
         *working_tokens = final_tokens;
@@ -2111,41 +2186,50 @@ impl Gemma4MetalModel {
         top_p: f32,
         seed: u64,
         eos_ids: &[u32],
+        mut logit_picker: Option<&mut dyn FnMut(&[f32]) -> Option<u32>>,
         mut on_token: F,
     ) -> Result<(TimeInfo, Vec<u32>)>
     where
-        F: FnMut(u32),
+        F: FnMut(u32) -> bool,
     {
         let max_seq = state.max_seq_len();
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
-        let greedy = temperature <= 1e-6;
+        let greedy = temperature <= 1e-6 && logit_picker.is_none();
         let suffix = &prompt_tokens[cached_prefix_len..];
         let mut state_tokens: Vec<u32> = Vec::with_capacity(prompt_tokens.len() + max_new_tokens);
         state_tokens.extend_from_slice(prompt_tokens);
 
         // 2. Prompt prefill (uncached suffix only!)
         let t_prefill = Instant::now();
-        let mut next_tok = self.forward_step(
+        let raw_tok = self.forward_step(
             suffix,
             vis_ref,
             vis_block_buf,
             state,
             greedy,
         )?;
-        if !greedy {
-            next_tok = sample_token(self.scratch.logits.as_f32_slice(), temperature, top_p, &mut rng);
-        }
+        let mut next_tok_opt = if greedy {
+            Some(raw_tok)
+        } else {
+            let logits = &self.scratch.logits.as_f32_slice()[..self.config.vocab_size];
+            if let Some(picker) = logit_picker.as_deref_mut() {
+                picker(logits)
+            } else {
+                Some(sample_token(logits, temperature, top_p, &mut rng))
+            }
+        };
         let prompt_time_s = t_prefill.elapsed().as_secs_f64();
 
         // 3. Autoregressive decode (double-buffered async GPU pipeline for greedy)
         let mut generated = 0usize;
         let t_decode = Instant::now();
         if greedy {
+            let next_tok = next_tok_opt.unwrap();
             if max_new_tokens > 0 && !eos_ids.contains(&next_tok) {
-                on_token(next_tok);
+                let keep_going = on_token(next_tok);
                 generated += 1;
 
-                if generated < max_new_tokens && state.seq_len < max_seq {
+                if keep_going && generated < max_new_tokens && state.seq_len < max_seq {
                     let mut cur_cmd = self.encode_and_submit(
                         &[],
                         None,
@@ -2187,29 +2271,42 @@ impl Gemma4MetalModel {
                             break;
                         }
 
+                        let keep_going = on_token(tok);
+                        generated += 1;
+                        if !keep_going {
+                            if let Some(nc) = next_cmd {
+                                nc.wait();
+                                state_tokens.push(tok);
+                            }
+                            break;
+                        }
+
                         if next_cmd.is_some() {
                             state_tokens.push(tok);
                         }
-                        on_token(tok);
-                        generated += 1;
                         cur_cmd = next_cmd;
                         cur_out_slot = next_out_slot;
                     }
                 }
             }
         } else {
-            for step in 0..max_new_tokens {
-                if eos_ids.contains(&next_tok) {
+            while let Some(next_tok) = next_tok_opt {
+                if generated >= max_new_tokens || eos_ids.contains(&next_tok) {
                     break;
                 }
-                on_token(next_tok);
+                let keep_going = on_token(next_tok);
                 generated += 1;
-                if step + 1 >= max_new_tokens || state.seq_len >= max_seq {
+                if !keep_going || generated >= max_new_tokens || state.seq_len >= max_seq {
                     break;
                 }
                 let _ = self.forward_step(&[next_tok], None, None, state, false)?;
                 state_tokens.push(next_tok);
-                next_tok = sample_token(self.scratch.logits.as_f32_slice(), temperature, top_p, &mut rng);
+                let logits = &self.scratch.logits.as_f32_slice()[..self.config.vocab_size];
+                next_tok_opt = if let Some(picker) = logit_picker.as_deref_mut() {
+                    picker(logits)
+                } else {
+                    Some(sample_token(logits, temperature, top_p, &mut rng))
+                };
             }
         }
 

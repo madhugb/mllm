@@ -12,6 +12,7 @@ pub mod safetensors;
 #[cfg(target_os = "macos")]
 pub mod speculative;
 pub mod tokenizer;
+pub mod tools;
 pub mod transformer;
 #[cfg(target_os = "macos")]
 pub mod vision;
@@ -33,6 +34,11 @@ pub use safetensors::SafetensorsStore;
 #[cfg(target_os = "macos")]
 pub use speculative::{SpeculativeStrategy, generate_speculative};
 pub use tokenizer::{BpeTokenizer, StreamDecoder};
+pub use tools::{
+    ChatMsg, FunctionCall, FunctionDefinition, JsonGrammarState, JsonSchemaSpec, ParsedCompletion,
+    ResponseFormat, StreamEvent, StreamOutputParser, ToolCall, ToolDefinition, find_stop_sequence,
+    format_gemma4_chat, format_qwen_chat, parse_model_output, pick_json_constrained_token,
+};
 pub use transformer::{TimeInfo, TransformerModel};
 #[cfg(target_os = "macos")]
 pub use vision::{PreprocessedImage, preprocess_image_bytes, preprocess_image_path};

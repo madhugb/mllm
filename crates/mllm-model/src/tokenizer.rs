@@ -344,6 +344,23 @@ impl BpeTokenizer {
             }
             return special.as_bytes().to_vec();
         }
+        self.decode_non_special_token_bytes(id)
+    }
+
+    /// Decodes a token while skipping control/EOS special tokens, but preserving structural
+    /// reasoning and tool-call tags (`<|channel>`, `<channel|>`, `<|tool_call>`, `<tool_call|>`,
+    /// `<|"|>`, `<think>`, `</think>`, `<tool_call>`, `</tool_call>`).
+    pub fn decode_token_bytes_preserving_markers(&self, id: u32) -> Vec<u8> {
+        if let Some(special) = self.special_token_ids.get(&id) {
+            if is_structural_marker(special) {
+                return special.as_bytes().to_vec();
+            }
+            return Vec::new();
+        }
+        self.decode_non_special_token_bytes(id)
+    }
+
+    fn decode_non_special_token_bytes(&self, id: u32) -> Vec<u8> {
         let Some(tok) = self.id_to_token.get(id as usize) else {
             return Vec::new();
         };
@@ -474,10 +491,32 @@ fn parse_byte_fallback_token(tok: &str) -> Option<u8> {
     }
 }
 
+fn is_structural_marker(tok: &str) -> bool {
+    matches!(
+        tok,
+        "<|channel>"
+            | "<channel|>"
+            | "<|tool_call>"
+            | "<tool_call|>"
+            | "<|\"|>"
+            | "<think>"
+            | "</think>"
+            | "<tool_call>"
+            | "</tool_call>"
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpecialTokenMode {
+    SkipAll,
+    KeepAll,
+    PreserveMarkers,
+}
+
 /// Buffers incomplete multi-byte UTF-8 sequences when streaming tokens one by one.
 pub struct StreamDecoder<'a> {
     tokenizer: &'a BpeTokenizer,
-    skip_special: bool,
+    mode: SpecialTokenMode,
     pending: Vec<u8>,
 }
 
@@ -485,13 +524,33 @@ impl<'a> StreamDecoder<'a> {
     pub fn new(tokenizer: &'a BpeTokenizer, skip_special: bool) -> Self {
         Self {
             tokenizer,
-            skip_special,
+            mode: if skip_special {
+                SpecialTokenMode::SkipAll
+            } else {
+                SpecialTokenMode::KeepAll
+            },
+            pending: Vec::new(),
+        }
+    }
+
+    /// Streams decoded UTF-8 text while skipping control/EOS special tokens,
+    /// but preserving structural thought & tool-call markers.
+    pub fn new_preserving_markers(tokenizer: &'a BpeTokenizer) -> Self {
+        Self {
+            tokenizer,
+            mode: SpecialTokenMode::PreserveMarkers,
             pending: Vec::new(),
         }
     }
 
     pub fn push(&mut self, token_id: u32) -> String {
-        let bytes = self.tokenizer.decode_token_bytes(token_id, self.skip_special);
+        let bytes = match self.mode {
+            SpecialTokenMode::SkipAll => self.tokenizer.decode_token_bytes(token_id, true),
+            SpecialTokenMode::KeepAll => self.tokenizer.decode_token_bytes(token_id, false),
+            SpecialTokenMode::PreserveMarkers => {
+                self.tokenizer.decode_token_bytes_preserving_markers(token_id)
+            }
+        };
         self.pending.extend_from_slice(&bytes);
 
         match std::str::from_utf8(&self.pending) {

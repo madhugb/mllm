@@ -1276,7 +1276,7 @@ impl MetalTransformerModel {
         top_p: f32,
         seed: u64,
         eos_ids: &[u32],
-        on_token: F,
+        mut on_token: F,
     ) -> Result<TimeInfo>
     where
         F: FnMut(u32),
@@ -1293,7 +1293,11 @@ impl MetalTransformerModel {
             top_p,
             seed,
             eos_ids,
-            on_token,
+            None,
+            |tok| {
+                on_token(tok);
+                true
+            },
         )?;
         Ok(info)
     }
@@ -1312,10 +1316,48 @@ impl MetalTransformerModel {
         top_p: f32,
         seed: u64,
         eos_ids: &[u32],
-        on_token: F,
+        mut on_token: F,
     ) -> Result<TimeInfo>
     where
         F: FnMut(u32),
+    {
+        self.generate_with_prefix_cache_controlled(
+            prompt_tokens,
+            working_kv,
+            working_tokens,
+            prefix_cache,
+            max_new_tokens,
+            temperature,
+            top_p,
+            seed,
+            eos_ids,
+            None,
+            |tok| {
+                on_token(tok);
+                true
+            },
+        )
+    }
+
+    /// Controlled generation with prefix caching, optional custom logit picker (e.g. constrained JSON),
+    /// and early-stop support (`on_token` returns `false` to halt generation immediately).
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_prefix_cache_controlled<F>(
+        &mut self,
+        prompt_tokens: &[u32],
+        working_kv: &mut Option<MetalKvCache>,
+        working_tokens: &mut Vec<u32>,
+        prefix_cache: &mut PrefixCache<DenseKvSnapshot>,
+        max_new_tokens: usize,
+        temperature: f32,
+        top_p: f32,
+        seed: u64,
+        eos_ids: &[u32],
+        logit_picker: Option<&mut dyn FnMut(&[f32]) -> Option<u32>>,
+        on_token: F,
+    ) -> Result<TimeInfo>
+    where
+        F: FnMut(u32) -> bool,
     {
         if prompt_tokens.is_empty() {
             return Err(ModelError::InvalidConfig("prompt_tokens cannot be empty".into()));
@@ -1397,6 +1439,7 @@ impl MetalTransformerModel {
             top_p,
             seed,
             eos_ids,
+            logit_picker,
             on_token,
         )?;
         *working_tokens = final_tokens;
@@ -1414,25 +1457,30 @@ impl MetalTransformerModel {
         top_p: f32,
         seed: u64,
         eos_ids: &[u32],
+        mut logit_picker: Option<&mut dyn FnMut(&[f32]) -> Option<u32>>,
         mut on_token: F,
     ) -> Result<(TimeInfo, Vec<u32>)>
     where
-        F: FnMut(u32),
+        F: FnMut(u32) -> bool,
     {
         let max_seq = kv_cache.max_seq_len();
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
-        let greedy = temperature <= 0.0;
+        let greedy = temperature <= 0.0 && logit_picker.is_none();
         let suffix = &prompt_tokens[cached_prefix_len..];
         let mut state_tokens: Vec<u32> = Vec::with_capacity(prompt_tokens.len() + max_new_tokens);
         state_tokens.extend_from_slice(prompt_tokens);
 
         // Prefill only the uncached prompt suffix!
         let t_prefill = Instant::now();
-        let first_tok = if greedy {
-            self.forward_greedy(suffix, kv_cache)?
+        let first_tok_opt = if greedy {
+            Some(self.forward_greedy(suffix, kv_cache)?)
         } else {
             let logits = self.forward(suffix, kv_cache)?;
-            sample_token(logits, temperature, top_p, &mut rng)
+            if let Some(picker) = logit_picker.as_deref_mut() {
+                picker(logits)
+            } else {
+                Some(sample_token(logits, temperature, top_p, &mut rng))
+            }
         };
         let prompt_sec = t_prefill.elapsed().as_secs_f64();
 
@@ -1441,13 +1489,14 @@ impl MetalTransformerModel {
         let t_decode = Instant::now();
 
         if greedy {
+            let first_tok = first_tok_opt.unwrap();
             // Zero-bubble double-buffered async GPU pipelined decode!
             // `first_tok` is already resident in `scratch.argmax_out[0]` on GPU.
             if max_new_tokens > 0 && !eos_ids.contains(&first_tok) {
-                on_token(first_tok);
+                let keep_going = on_token(first_tok);
                 generated += 1;
 
-                if generated < max_new_tokens && kv_cache.seq_len() < max_seq {
+                if keep_going && generated < max_new_tokens && kv_cache.seq_len() < max_seq {
                     // Launch step 1 asynchronously: reads argmax_out[0] (`first_tok`), writes argmax_out[1]
                     total_decode_bytes += self.active_weight_bytes
                         + kv_cache.bytes_per_decode_step(kv_cache.seq_len());
@@ -1495,12 +1544,18 @@ impl MetalTransformerModel {
                             break;
                         }
 
+                        let keep_going = on_token(tok);
+                        generated += 1;
+                        if !keep_going {
+                            if let Some(nc) = next_cmd {
+                                nc.wait();
+                                state_tokens.push(tok);
+                            }
+                            break;
+                        }
+
                         if next_cmd.is_some() {
                             state_tokens.push(tok);
-                        }
-                        on_token(tok);
-                        generated += 1;
-                        if next_cmd.is_some() {
                             total_decode_bytes += self.active_weight_bytes
                                 + kv_cache.bytes_per_decode_step(kv_cache.seq_len().saturating_sub(1));
                         }
@@ -1510,15 +1565,15 @@ impl MetalTransformerModel {
                 }
             }
         } else {
-            let mut next_tok = first_tok;
-            while generated < max_new_tokens {
-                if eos_ids.contains(&next_tok) {
+            let mut next_tok_opt = first_tok_opt;
+            while let Some(next_tok) = next_tok_opt {
+                if generated >= max_new_tokens || eos_ids.contains(&next_tok) {
                     break;
                 }
-                on_token(next_tok);
+                let keep_going = on_token(next_tok);
                 generated += 1;
 
-                if generated >= max_new_tokens || kv_cache.seq_len() >= max_seq {
+                if !keep_going || generated >= max_new_tokens || kv_cache.seq_len() >= max_seq {
                     break;
                 }
 
@@ -1526,7 +1581,11 @@ impl MetalTransformerModel {
                     self.active_weight_bytes + kv_cache.bytes_per_decode_step(kv_cache.seq_len());
                 let logits = self.forward(&[next_tok], kv_cache)?;
                 state_tokens.push(next_tok);
-                next_tok = sample_token(logits, temperature, top_p, &mut rng);
+                next_tok_opt = if let Some(picker) = logit_picker.as_deref_mut() {
+                    picker(logits)
+                } else {
+                    Some(sample_token(logits, temperature, top_p, &mut rng))
+                };
             }
         }
 

@@ -272,8 +272,8 @@ pub struct ModelConfig {
     pub tie_word_embeddings: bool,
     pub bos_token_id: Option<u32>,
     pub eos_token_id: Option<EosTokenId>,
-    #[serde(alias = "quantization_config")]
     pub quantization: Option<QuantizationConfig>,
+    pub quantization_config: Option<QuantizationConfig>,
     pub rope_scaling: Option<RopeScalingConfig>,
     pub rope_parameters: Option<RopeParametersConfig>,
 
@@ -411,6 +411,9 @@ impl ModelConfig {
             serde_json::from_value(raw)?
         };
 
+        if cfg.quantization.is_none() {
+            cfg.quantization = cfg.quantization_config.take();
+        }
         if let Some(rp) = &cfg.rope_parameters {
             cfg.rope_theta = rp.rope_theta;
         }
