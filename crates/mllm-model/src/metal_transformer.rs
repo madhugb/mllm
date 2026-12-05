@@ -591,10 +591,10 @@ impl MetalTransformerModel {
         self.scratch.ensure_capacity(&self.ctx, &self.config, seq_len)?;
         self.scratch
             .ensure_logits_capacity(&self.ctx, &self.config, logits_rows)?;
-        if seq_len >= 128 {
+        if seq_len >= 16 {
             self.scratch.ensure_dequant_scratch(&self.ctx, &self.config)?;
         }
-        let dq_scratch = if seq_len >= 128 {
+        let dq_scratch = if seq_len >= 16 {
             self.scratch.dequant_scratch.as_ref()
         } else {
             None

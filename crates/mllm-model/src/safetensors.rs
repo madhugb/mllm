@@ -193,15 +193,11 @@ impl SafetensorsStore {
                 && scales.shape().len() == 2
                 && weight.shape()[1] > 0
                 && scales.shape()[1] > 0
-                && expected_in_features.is_multiple_of(weight.shape()[1])
+                && expected_in_features > 0
+                && (weight.shape()[1] * 32).is_multiple_of(expected_in_features)
                 && expected_in_features.is_multiple_of(scales.shape()[1])
             {
-                let pack_factor = expected_in_features / weight.shape()[1];
-                let inferred_bits = if pack_factor > 0 && 32usize.is_multiple_of(pack_factor) {
-                    (32 / pack_factor) as u32
-                } else {
-                    default_bits
-                };
+                let inferred_bits = ((weight.shape()[1] * 32) / expected_in_features) as u32;
                 let inferred_group = expected_in_features / scales.shape()[1];
                 (inferred_bits, inferred_group)
             } else {
@@ -234,8 +230,7 @@ impl SafetensorsStore {
                 weight.shape()
             )));
         }
-        let pack_factor = in_features / weight.shape()[2].max(1);
-        let bits = (32 / pack_factor.max(1)) as u32;
+        let bits = ((weight.shape()[2] * 32) / in_features.max(1)) as u32;
         let group_size = in_features / scales.shape()[2].max(1);
         Ok((weight, scales, biases, bits, group_size))
     }

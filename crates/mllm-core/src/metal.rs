@@ -260,6 +260,7 @@ pub struct MetalStackedMoeWeights {
     pub num_experts: usize,
     pub out_features: usize,
     pub in_features: usize,
+    pub bits: u32,
     pub group_size: usize,
     pub scale_is_bf16: bool,
     pub byte_len: usize,
@@ -1187,6 +1188,11 @@ impl MetalContext {
         let ms = self.bind_tensor(scales, shard_cache)?;
         let mb = self.bind_tensor(biases, shard_cache)?;
         let byte_len = mw.len + ms.len + mb.len;
+        let bits = if weight.shape().len() == 3 && in_features > 0 {
+            ((weight.shape()[2] * 32) / in_features) as u32
+        } else {
+            4
+        };
         Ok(MetalStackedMoeWeights {
             weight: mw,
             scales: ms,
@@ -1194,6 +1200,7 @@ impl MetalContext {
             num_experts,
             out_features,
             in_features,
+            bits,
             group_size,
             scale_is_bf16: scales.dtype() == DType::BF16,
             byte_len,
@@ -1724,8 +1731,12 @@ impl<'a> MetalBatch<'a> {
                 bias_is_bf16,
                 ..
             } => {
-                let pack_factor = 32 / (*bits as usize);
-                let words_per_row = *in_features / pack_factor;
+                let work_x = if *bits == 6 {
+                    *in_features / 16
+                } else {
+                    let pack_factor = 32 / (*bits as usize);
+                    *in_features / pack_factor
+                };
                 let params = EmbedQuantParams {
                     seq_len: seq_len as u32,
                     hidden_size: *in_features as u32,
@@ -1743,9 +1754,9 @@ impl<'a> MetalBatch<'a> {
                 self.set_buf(out, 4);
                 self.set_bytes(&params, 5);
 
-                let tg_x = 64usize.min(words_per_row.max(1));
+                let tg_x = 64usize.min(work_x.max(1));
                 let grid = MTLSize {
-                    width: words_per_row.div_ceil(tg_x),
+                    width: work_x.div_ceil(tg_x),
                     height: seq_len,
                     depth: 1,
                 };
@@ -3494,6 +3505,94 @@ impl<'a> MetalBatch<'a> {
                     return;
                 }
 
+                #[cfg(mllm_metal4)]
+                if *bits == 6
+                    && seq_len >= 16
+                    && out_features.is_multiple_of(64)
+                    && in_features.is_multiple_of(64)
+                    && *scale_is_bf16 == *bias_is_bf16
+                    && let Some(scratch) = dequant_scratch
+                    && scratch.len >= 16 * 1024 * 1024
+                {
+                    // 6-bit Metal 4 Prefill: L2-chunked dequant_q6_to_f16 -> gemm_f16_m4 Neural Accelerator!
+                    #[repr(C)]
+                    #[derive(Clone, Copy)]
+                    struct DequantChunkParams {
+                        n_offset: u32,
+                        n_len: u32,
+                    }
+                    let row_bytes = *in_features * 2;
+                    let max_rows = (scratch.len / row_bytes) & !127usize;
+                    let chunk_n = (*out_features).min(max_rows.max(64));
+                    let n_strips = out_features.div_ceil(chunk_n);
+                    let dq_pipe = if *scale_is_bf16 != 0 {
+                        self.ctx.lazy_pso("dequant_q6_to_f16_bf16")
+                    } else {
+                        self.ctx.lazy_pso("dequant_q6_to_f16")
+                    };
+                    let chunks_per_row = *in_features / 16;
+
+                    for s in 0..n_strips {
+                        let no = s * chunk_n;
+                        let nl = (*out_features - no).min(chunk_n);
+                        let cp = DequantChunkParams {
+                            n_offset: no as u32,
+                            n_len: nl as u32,
+                        };
+                        self.encoder.setComputePipelineState(&dq_pipe);
+                        self.set_buf(weight, 0);
+                        self.set_buf(scales, 1);
+                        self.set_buf(biases, 2);
+                        self.set_buf(scratch, 3);
+                        self.set_bytes(&params, 4);
+                        self.set_bytes(&cp, 5);
+                        let tg_x = 16usize.min(chunks_per_row.max(1));
+                        let tg_y = 8usize.min(nl.max(1));
+                        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                            MTLSize {
+                                width: chunks_per_row.div_ceil(tg_x),
+                                height: nl.div_ceil(tg_y),
+                                depth: 1,
+                            },
+                            MTLSize {
+                                width: tg_x,
+                                height: tg_y,
+                                depth: 1,
+                            },
+                        );
+                        self.barrier();
+
+                        let (g_pipe, tile_n) = if out_f32 {
+                            (self.ctx.lazy_pso("gemm_f16_m4_f32out"), 64usize)
+                        } else if nl.is_multiple_of(128) {
+                            (self.ctx.lazy_pso("gemm_f16_m4_64x128"), 128usize)
+                        } else {
+                            (self.ctx.lazy_pso("gemm_f16_m4"), 64usize)
+                        };
+                        self.encoder.setComputePipelineState(&g_pipe);
+                        self.set_buf(x, 0);
+                        self.set_buf(scratch, 1);
+                        self.set_buf(bias_buf, 2);
+                        self.set_buf(out, 3);
+                        self.set_bytes(&params, 4);
+                        self.set_bytes(&cp, 5);
+                        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                            MTLSize {
+                                width: nl.div_ceil(tile_n),
+                                height: seq_len.div_ceil(64),
+                                depth: 1,
+                            },
+                            MTLSize {
+                                width: 128,
+                                height: 1,
+                                depth: 1,
+                            },
+                        );
+                        self.barrier();
+                    }
+                    return;
+                }
+
                 let _ = dequant_scratch;
 
                 if *bits == 4 && seq_len > 8 {
@@ -3797,6 +3896,36 @@ impl<'a> MetalBatch<'a> {
                             },
                         );
                     }
+                } else if *bits == 6 {
+                    let pipe = match (*scale_is_bf16 != 0, out_f32) {
+                        (false, false) => self.ctx.lazy_pso("qmv_mlx_q6"),
+                        (true, false) => self.ctx.lazy_pso("qmv_mlx_q6_bf16"),
+                        (false, true) => self.ctx.lazy_pso("qmv_mlx_q6_f32out"),
+                        (true, true) => self.ctx.lazy_pso("qmv_mlx_q6_bf16_f32out"),
+                    };
+                    self.encoder.setComputePipelineState(&pipe);
+                    self.set_buf(x, 0);
+                    self.set_buf(weight, 1);
+                    self.set_buf(scales, 2);
+                    self.set_buf(biases, 3);
+                    self.set_buf(bias_buf, 4);
+                    self.set_buf(out, 5);
+                    self.set_bytes(&params, 6);
+
+                    let simds_per_tg = 4usize;
+                    let rows_per_tg = simds_per_tg * 2;
+                    self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                        MTLSize {
+                            width: out_features.div_ceil(rows_per_tg),
+                            height: seq_len,
+                            depth: 1,
+                        },
+                        MTLSize {
+                            width: simds_per_tg * 32,
+                            height: 1,
+                            depth: 1,
+                        },
+                    );
                 } else {
                     let pipe = if out_f32 {
                         self.ctx.lazy_pso("qmv_mlx_q8_f32out")
@@ -4190,7 +4319,7 @@ impl<'a> MetalBatch<'a> {
             weight,
             scales,
             biases,
-            bits: 4,
+            bits,
             group_size,
             out_features,
             in_features,
@@ -4198,6 +4327,7 @@ impl<'a> MetalBatch<'a> {
             bias_is_bf16,
             ..
         } = lm_head
+            && (*bits == 4 || (*bits == 6 && in_features.is_multiple_of(16)))
             && *scale_is_bf16 == *bias_is_bf16
         {
             let params = LinearQuantParams {
@@ -4205,49 +4335,57 @@ impl<'a> MetalBatch<'a> {
                 out_features: *out_features as u32,
                 in_features: *in_features as u32,
                 group_size: *group_size as u32,
-                bits: 4,
+                bits: *bits,
                 scale_is_bf16: *scale_is_bf16,
                 bias_is_bf16: *bias_is_bf16,
                 has_linear_bias: 0,
             };
-            let use_u4_k32 = weight.offset.is_multiple_of(8)
-                && *in_features >= 768
-                && *in_features <= 1024
-                && in_features.is_multiple_of(32)
-                && *group_size == 64;
-            let use_u4 = !use_u4_k32
-                && weight.offset.is_multiple_of(16)
-                && *in_features >= 768
-                && in_features.is_multiple_of(32)
-                && *group_size == 64;
-            let use_hsg = !use_u4_k32
-                && !use_u4
-                && weight.offset.is_multiple_of(8)
-                && *in_features <= 1024
-                && in_features.is_multiple_of(64)
-                && *group_size == 64;
-            let pipe = if use_u4_k32 {
+            let pipe = if *bits == 6 {
                 if *scale_is_bf16 != 0 {
-                    self.ctx.lazy_pso("qmv_mlx_q4_argmax_u4_k32_bf16")
+                    self.ctx.lazy_pso("qmv_mlx_q6_argmax_bf16")
                 } else {
-                    self.ctx.p_qmv_mlx_q4_argmax_u4_k32.clone()
+                    self.ctx.lazy_pso("qmv_mlx_q6_argmax")
                 }
-            } else if use_u4 {
-                if *scale_is_bf16 != 0 {
-                    self.ctx.lazy_pso("qmv_mlx_q4_argmax_u4_bf16")
-                } else {
-                    self.ctx.p_qmv_mlx_q4_argmax_u4.clone()
-                }
-            } else if use_hsg {
-                if *scale_is_bf16 != 0 {
-                    self.ctx.lazy_pso("qmv_mlx_q4_argmax_hsg_u2_bf16")
-                } else {
-                    self.ctx.lazy_pso("qmv_mlx_q4_argmax_hsg_u2")
-                }
-            } else if *scale_is_bf16 != 0 {
-                self.ctx.lazy_pso("qmv_mlx_q4_argmax_bf16")
             } else {
-                self.ctx.lazy_pso("qmv_mlx_q4_argmax")
+                let use_u4_k32 = weight.offset.is_multiple_of(8)
+                    && *in_features >= 768
+                    && *in_features <= 1024
+                    && in_features.is_multiple_of(32)
+                    && *group_size == 64;
+                let use_u4 = !use_u4_k32
+                    && weight.offset.is_multiple_of(16)
+                    && *in_features >= 768
+                    && in_features.is_multiple_of(32)
+                    && *group_size == 64;
+                let use_hsg = !use_u4_k32
+                    && !use_u4
+                    && weight.offset.is_multiple_of(8)
+                    && *in_features <= 1024
+                    && in_features.is_multiple_of(64)
+                    && *group_size == 64;
+                if use_u4_k32 {
+                    if *scale_is_bf16 != 0 {
+                        self.ctx.lazy_pso("qmv_mlx_q4_argmax_u4_k32_bf16")
+                    } else {
+                        self.ctx.p_qmv_mlx_q4_argmax_u4_k32.clone()
+                    }
+                } else if use_u4 {
+                    if *scale_is_bf16 != 0 {
+                        self.ctx.lazy_pso("qmv_mlx_q4_argmax_u4_bf16")
+                    } else {
+                        self.ctx.p_qmv_mlx_q4_argmax_u4.clone()
+                    }
+                } else if use_hsg {
+                    if *scale_is_bf16 != 0 {
+                        self.ctx.lazy_pso("qmv_mlx_q4_argmax_hsg_u2_bf16")
+                    } else {
+                        self.ctx.lazy_pso("qmv_mlx_q4_argmax_hsg_u2")
+                    }
+                } else if *scale_is_bf16 != 0 {
+                    self.ctx.lazy_pso("qmv_mlx_q4_argmax_bf16")
+                } else {
+                    self.ctx.lazy_pso("qmv_mlx_q4_argmax")
+                }
             };
             let num_tgs = 256usize;
             self.encoder.setComputePipelineState(&pipe);
@@ -5615,17 +5753,28 @@ impl<'a> MetalBatch<'a> {
             in_features: gate_w.in_features as u32,
             group_size: gate_w.group_size as u32,
         };
-        let use_u4 = gate_w.group_size == 64
+        let use_u4 = gate_w.bits == 4
+            && gate_w.group_size == 64
             && gate_w.in_features >= 768
             && gate_w.in_features.is_multiple_of(32)
             && gate_w.out_features.is_multiple_of(2)
             && gate_w.weight.offset.is_multiple_of(16)
             && up_w.weight.offset.is_multiple_of(16);
-        let pipe = match (use_u4, gate_w.scale_is_bf16) {
-            (true, true) => &self.ctx.q35().p_moe_q4_gate_up_swiglu_u4_bf16,
-            (true, false) => &self.ctx.q35().p_moe_q4_gate_up_swiglu_u4,
-            (false, true) => &self.ctx.q35().p_moe_q4_gate_up_swiglu_bf16,
-            (false, false) => &self.ctx.q35().p_moe_q4_gate_up_swiglu,
+        let lazy_pipe;
+        let pipe = if gate_w.bits == 6 {
+            lazy_pipe = if gate_w.scale_is_bf16 {
+                self.ctx.lazy_pso("moe_q6_gate_up_swiglu_bf16")
+            } else {
+                self.ctx.lazy_pso("moe_q6_gate_up_swiglu")
+            };
+            &lazy_pipe
+        } else {
+            match (use_u4, gate_w.scale_is_bf16) {
+                (true, true) => &self.ctx.q35().p_moe_q4_gate_up_swiglu_u4_bf16,
+                (true, false) => &self.ctx.q35().p_moe_q4_gate_up_swiglu_u4,
+                (false, true) => &self.ctx.q35().p_moe_q4_gate_up_swiglu_bf16,
+                (false, false) => &self.ctx.q35().p_moe_q4_gate_up_swiglu,
+            }
         };
         self.encoder.setComputePipelineState(pipe);
         self.set_buf(x, 0);
@@ -5679,7 +5828,15 @@ impl<'a> MetalBatch<'a> {
             in_features: down_w.in_features as u32,
             group_size: down_w.group_size as u32,
         };
-        let pipe = if down_w.scale_is_bf16 {
+        let lazy_pipe;
+        let pipe = if down_w.bits == 6 {
+            lazy_pipe = if down_w.scale_is_bf16 {
+                self.ctx.lazy_pso("moe_q6_down_weighted_bf16")
+            } else {
+                self.ctx.lazy_pso("moe_q6_down_weighted")
+            };
+            &lazy_pipe
+        } else if down_w.scale_is_bf16 {
             &self.ctx.q35().p_moe_q4_down_weighted_bf16
         } else {
             &self.ctx.q35().p_moe_q4_down_weighted
@@ -5719,7 +5876,8 @@ impl<'a> MetalBatch<'a> {
         hidden: &MetalBuffer,
         top_k: usize,
     ) -> bool {
-        if !(down_w.in_features == 512
+        if !(down_w.bits == 4
+            && down_w.in_features == 512
             && down_w.group_size == 64
             && down_w.out_features.is_multiple_of(2)
             && down_w.weight.offset.is_multiple_of(8))
@@ -5802,15 +5960,26 @@ impl<'a> MetalBatch<'a> {
             in_features: down_w.in_features as u32,
             group_size: down_w.group_size as u32,
         };
-        let use_k512 = down_w.in_features == 512
+        let use_k512 = down_w.bits == 4
+            && down_w.in_features == 512
             && down_w.group_size == 64
             && down_w.out_features.is_multiple_of(2)
             && down_w.weight.offset.is_multiple_of(8);
-        let pipe = match (use_k512, down_w.scale_is_bf16) {
-            (true, true) => &self.ctx.q35().p_moe_q4_down_weighted_k512_add_shared_bf16,
-            (true, false) => &self.ctx.q35().p_moe_q4_down_weighted_k512_add_shared,
-            (false, true) => &self.ctx.q35().p_moe_q4_down_weighted_add_shared_bf16,
-            (false, false) => &self.ctx.q35().p_moe_q4_down_weighted_add_shared,
+        let lazy_pipe;
+        let pipe = if down_w.bits == 6 {
+            lazy_pipe = if down_w.scale_is_bf16 {
+                self.ctx.lazy_pso("moe_q6_down_weighted_add_shared_bf16")
+            } else {
+                self.ctx.lazy_pso("moe_q6_down_weighted_add_shared")
+            };
+            &lazy_pipe
+        } else {
+            match (use_k512, down_w.scale_is_bf16) {
+                (true, true) => &self.ctx.q35().p_moe_q4_down_weighted_k512_add_shared_bf16,
+                (true, false) => &self.ctx.q35().p_moe_q4_down_weighted_k512_add_shared,
+                (false, true) => &self.ctx.q35().p_moe_q4_down_weighted_add_shared_bf16,
+                (false, false) => &self.ctx.q35().p_moe_q4_down_weighted_add_shared,
+            }
         };
         self.encoder.setComputePipelineState(pipe);
         self.set_buf(x_slots, 0);
@@ -5955,7 +6124,15 @@ impl<'a> MetalBatch<'a> {
             in_features: gate_w.in_features as u32,
             group_size: gate_w.group_size as u32,
         };
-        let pipe = if gate_w.scale_is_bf16 {
+        let lazy_pipe;
+        let pipe = if gate_w.bits == 6 {
+            lazy_pipe = if gate_w.scale_is_bf16 {
+                self.ctx.lazy_pso("moe_gather_qmm_q6_gate_up_swiglu_bf16")
+            } else {
+                self.ctx.lazy_pso("moe_gather_qmm_q6_gate_up_swiglu")
+            };
+            &lazy_pipe
+        } else if gate_w.scale_is_bf16 {
             &self.ctx.q35().p_moe_gather_qmm_gate_up_swiglu_bf16
         } else {
             &self.ctx.q35().p_moe_gather_qmm_gate_up_swiglu
@@ -6019,7 +6196,15 @@ impl<'a> MetalBatch<'a> {
             in_features: down_w.in_features as u32,
             group_size: down_w.group_size as u32,
         };
-        let pipe = if down_w.scale_is_bf16 {
+        let lazy_pipe;
+        let pipe = if down_w.bits == 6 {
+            lazy_pipe = if down_w.scale_is_bf16 {
+                self.ctx.lazy_pso("moe_gather_qmm_q6_down_bf16")
+            } else {
+                self.ctx.lazy_pso("moe_gather_qmm_q6_down")
+            };
+            &lazy_pipe
+        } else if down_w.scale_is_bf16 {
             &self.ctx.q35().p_moe_gather_qmm_down_bf16
         } else {
             &self.ctx.q35().p_moe_gather_qmm_down
@@ -8027,7 +8212,7 @@ mod tests {
                     MetalWeightMatrix::Quantized { weight, scales, biases, byte_len, .. } => {
                         MetalStackedMoeWeights {
                             weight, scales, biases, num_experts, out_features: out_f, in_features: in_f,
-                            group_size: gs, scale_is_bf16: false, byte_len,
+                            group_size: gs, bits: 4, scale_is_bf16: false, byte_len,
                         }
                     }
                     _ => unreachable!(),
@@ -8229,6 +8414,286 @@ mod tests {
                 .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
                 .fold(0.0f32, f32::max);
             assert!(qmv_err < 1e-2, "qmv_mlx_q4_swiglu uint4 vs CPU parity failed: max_rel_err={qmv_err}");
+        }
+    }
+
+    fn make_q6_weight(
+        out_features: usize,
+        in_features: usize,
+        group_size: usize,
+        use_bf16: bool,
+    ) -> WeightMatrix {
+        assert_eq!((in_features * 6) % 32, 0);
+        let words_per_row = (in_features * 6) / 32;
+        let groups_per_row = in_features / group_size;
+        let mut packed = vec![0u32; out_features * words_per_row];
+        for r in 0..out_features {
+            let row = &mut packed[r * words_per_row..(r + 1) * words_per_row];
+            for k in 0..in_features {
+                let q = ((r * 17 + k * 11 + (k / 7) * 3) % 64) as u32;
+                let bit_off = k * 6;
+                let w = bit_off / 32;
+                let sh = bit_off % 32;
+                row[w] |= q << sh;
+                if sh > 26 {
+                    row[w + 1] |= q >> (32 - sh);
+                }
+            }
+        }
+        let weight = Tensor::from_u32(&packed, vec![out_features, words_per_row]).unwrap();
+        let mut s_bytes = Vec::with_capacity(out_features * groups_per_row * 2);
+        let mut b_bytes = Vec::with_capacity(out_features * groups_per_row * 2);
+        for i in 0..out_features * groups_per_row {
+            let s = 0.008 + ((i % 7) as f32) * 0.004;
+            let b = -0.25 + ((i % 5) as f32) * 0.1;
+            if use_bf16 {
+                s_bytes.extend_from_slice(&half::bf16::from_f32(s).to_le_bytes());
+                b_bytes.extend_from_slice(&half::bf16::from_f32(b).to_le_bytes());
+            } else {
+                s_bytes.extend_from_slice(&f16::from_f32(s).to_le_bytes());
+                b_bytes.extend_from_slice(&f16::from_f32(b).to_le_bytes());
+            }
+        }
+        let dt = if use_bf16 { DType::BF16 } else { DType::F16 };
+        let scales = Tensor::from_bytes(s_bytes, vec![out_features, groups_per_row], dt).unwrap();
+        let biases = Tensor::from_bytes(b_bytes, vec![out_features, groups_per_row], dt).unwrap();
+        WeightMatrix::Quantized(QuantizedTensor::new(weight, scales, biases, 6, group_size).unwrap())
+    }
+
+    #[test]
+    fn test_metal_vs_cpu_q6_embed_qmv_qmm_argmax_and_moe() {
+        let ctx = MetalContext::new().unwrap();
+        let mut cache = HashMap::new();
+
+        for use_bf16 in [false, true] {
+            // 1. 6-bit Embedding parity
+            {
+                let vocab = 37usize;
+                let h = 256usize;
+                let wm = make_q6_weight(vocab, h, 64, use_bf16);
+                let m_wm = ctx.bind_weight_matrix(&wm, &mut cache).unwrap();
+                let ids = vec![0u32, 7, 19, 36];
+                let m_ids = ctx.from_u32_slice(&ids).unwrap();
+                let m_out = ctx.alloc_f16(ids.len() * h).unwrap();
+                let b = ctx.begin_batch().unwrap();
+                b.encode_embedding(&m_wm, &m_ids, ids.len(), &m_out);
+                b.commit_and_wait();
+                let gpu = m_out.to_f32_vec_from_f16();
+                let qt = match &wm {
+                    WeightMatrix::Quantized(q) => q,
+                    _ => unreachable!(),
+                };
+                for (i, &tok) in ids.iter().enumerate() {
+                    let mut cpu_row = vec![0.0f32; h];
+                    qt.dequantize_row(tok as usize, &mut cpu_row).unwrap();
+                    let err = cpu_row
+                        .iter()
+                        .zip(&gpu[i * h..(i + 1) * h])
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(err < 3e-3, "q6 embedding mismatch (bf16={use_bf16}): err={err}");
+                }
+            }
+
+            // 2. 6-bit QMV (seq=1, seq=5, F16 & F32 out) and Metal 4 Prefill (seq=73) parity
+            {
+                let out_f = 128usize;
+                let in_f = 256usize;
+                let wm = make_q6_weight(out_f, in_f, 64, use_bf16);
+                let m_wm = ctx.bind_weight_matrix(&wm, &mut cache).unwrap();
+                let bias: Vec<f32> = (0..out_f).map(|i| (i as f32) * 0.01 - 0.5).collect();
+                let m_bias = ctx.from_f32_slice(&bias).unwrap();
+                let dq = ctx.alloc_f16(10 * 1024 * 1024).unwrap(); // 20 MB >= 16 MB
+
+                for &seq_len in &[1usize, 5, 73] {
+                    let x: Vec<f32> = (0..seq_len * in_f)
+                        .map(|i| f16::from_f32(((i as f32) * 0.037).sin() * 0.4).to_f32())
+                        .collect();
+                    let mut cpu_out = vec![0.0f32; seq_len * out_f];
+                    cpu_ops::linear(&x, seq_len, &wm, Some(&bias), &mut cpu_out).unwrap();
+
+                    let m_x = ctx.from_f16_of_f32_slice(&x).unwrap();
+                    let m_out16 = ctx.alloc_f16(seq_len * out_f).unwrap();
+                    let m_out32 = ctx.alloc_f32(seq_len * out_f).unwrap();
+                    let b = ctx.begin_batch().unwrap();
+                    b.encode_linear_with_scratch(&m_x, seq_len, &m_wm, Some(&m_bias), &m_out16, Some(&dq));
+                    b.encode_linear_f32out(&m_x, seq_len, &m_wm, Some(&m_bias), &m_out32);
+                    b.commit_and_wait();
+
+                    let err16 = cpu_out
+                        .iter()
+                        .zip(m_out16.to_f32_vec_from_f16().iter())
+                        .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
+                        .fold(0.0f32, f32::max);
+                    let err32 = cpu_out
+                        .iter()
+                        .zip(m_out32.as_f32_slice().iter())
+                        .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        err16 < 1e-2,
+                        "q6 linear f16 mismatch (bf16={use_bf16}, seq={seq_len}): err={err16}"
+                    );
+                    assert!(
+                        err32 < 1e-2,
+                        "q6 linear f32 mismatch (bf16={use_bf16}, seq={seq_len}): err={err32}"
+                    );
+                }
+            }
+
+            // 3. 6-bit Fused LM-Head Argmax parity
+            {
+                let vocab = 1031usize;
+                let h = 256usize;
+                let wm = make_q6_weight(vocab, h, 64, use_bf16);
+                let m_wm = ctx.bind_weight_matrix(&wm, &mut cache).unwrap();
+                let x: Vec<f32> = (0..h).map(|i| ((i as f32) * 0.19).sin() * 0.4).collect();
+                let m_x = ctx.from_f16_of_f32_slice(&x).unwrap();
+                let m_logits = ctx.alloc_f32(vocab).unwrap();
+                let m_pv = ctx.alloc_f32(256).unwrap();
+                let m_pi = ctx.alloc_u32(256).unwrap();
+                let m_tok_ref = ctx.alloc_u32(4).unwrap();
+                let m_tok_fused = ctx.alloc_u32(4).unwrap();
+                let b = ctx.begin_batch().unwrap();
+                b.encode_linear_f32out(&m_x, 1, &m_wm, None, &m_logits);
+                b.barrier();
+                b.encode_argmax(&m_logits, &m_pv, &m_pi, &m_tok_ref, vocab);
+                b.barrier();
+                assert!(b.try_encode_qmv_lm_head_argmax(&m_x, &m_wm, &m_pv, &m_pi, &m_tok_fused, 4));
+                b.commit_and_wait();
+                assert_eq!(
+                    m_tok_ref.as_u32_slice()[0],
+                    m_tok_fused.as_u32_slice()[1],
+                    "q6 fused argmax mismatch (bf16={use_bf16})"
+                );
+            }
+
+            // 4. 6-bit MoE Decode vs CPU & vs Metal 4 Gather-QMM Prefill parity
+            {
+                let seq = 73usize;
+                let num_experts = 16usize;
+                let top_k = 4usize;
+                let h = 256usize;
+                let inter = 128usize;
+                let gs = 64usize;
+
+                let mut make_stacked = |out_f: usize, in_f: usize| -> (WeightMatrix, MetalStackedMoeWeights) {
+                    let wm = make_q6_weight(num_experts * out_f, in_f, gs, use_bf16);
+                    let m = ctx.bind_weight_matrix(&wm, &mut cache).unwrap();
+                    let stacked = match m {
+                        MetalWeightMatrix::Quantized { weight, scales, biases, byte_len, .. } => {
+                            MetalStackedMoeWeights {
+                                weight, scales, biases, num_experts, out_features: out_f, in_features: in_f,
+                                group_size: gs, bits: 6, scale_is_bf16: use_bf16, byte_len,
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                    (wm, stacked)
+                };
+                let (wg_cpu, w_gate) = make_stacked(inter, h);
+                let (wu_cpu, w_up) = make_stacked(inter, h);
+                let (wd_cpu, w_down) = make_stacked(h, inter);
+
+                let x: Vec<f32> = (0..seq * h)
+                    .map(|i| f16::from_f32(((i as f32) * 0.051).sin() * 0.35).to_f32())
+                    .collect();
+                let shared_out: Vec<f32> = (0..seq * h)
+                    .map(|i| f16::from_f32(((i as f32) * 0.023).cos() * 0.25).to_f32())
+                    .collect();
+                let shared_gate: Vec<f32> = (0..seq).map(|i| ((i as f32) * 0.13).sin()).collect();
+                let mut topk_ids = Vec::with_capacity(seq * top_k);
+                let mut topk_wts = Vec::with_capacity(seq * top_k);
+                for t in 0..seq {
+                    topk_ids.push(0u32);
+                    topk_ids.push(((t % 5) + 1) as u32);
+                    topk_ids.push(((t % 7) + 6) as u32);
+                    topk_ids.push(((t % 2) + 13) as u32);
+                    topk_wts.extend_from_slice(&[0.4f32, 0.3, 0.2, 0.1]);
+                }
+
+                // CPU reference for token 0
+                let mut cpu_t0 = vec![0.0f32; h];
+                let mut row_buf = vec![0.0f32; h.max(inter)];
+                let qt_g = match &wg_cpu { WeightMatrix::Quantized(q) => q, _ => unreachable!() };
+                let qt_u = match &wu_cpu { WeightMatrix::Quantized(q) => q, _ => unreachable!() };
+                let qt_d = match &wd_cpu { WeightMatrix::Quantized(q) => q, _ => unreachable!() };
+                for slot in 0..top_k {
+                    let e = topk_ids[slot] as usize;
+                    let wt = topk_wts[slot];
+                    let mut hid = vec![0.0f32; inter];
+                    for r in 0..inter {
+                        qt_g.dequantize_row(e * inter + r, &mut row_buf[..h]).unwrap();
+                        let g: f32 = row_buf[..h].iter().zip(&x[..h]).map(|(a, b)| a * b).sum();
+                        qt_u.dequantize_row(e * inter + r, &mut row_buf[..h]).unwrap();
+                        let u: f32 = row_buf[..h].iter().zip(&x[..h]).map(|(a, b)| a * b).sum();
+                        hid[r] = (g / (1.0 + (-g).exp())) * u;
+                    }
+                    for r in 0..h {
+                        qt_d.dequantize_row(e * h + r, &mut row_buf[..inter]).unwrap();
+                        let d: f32 = row_buf[..inter].iter().zip(&hid).map(|(a, b)| a * b).sum();
+                        cpu_t0[r] += wt * d;
+                    }
+                }
+                let sg0 = 1.0f32 / (1.0 + (-shared_gate[0]).exp());
+                for r in 0..h {
+                    cpu_t0[r] += sg0 * shared_out[r];
+                }
+
+                let mx = ctx.from_f16_of_f32_slice(&x).unwrap();
+                let mids = ctx.from_u32_slice(&topk_ids).unwrap();
+                let mwts = ctx.from_f32_slice(&topk_wts).unwrap();
+                let msh_out = ctx.from_f16_of_f32_slice(&shared_out).unwrap();
+                let msh_gate = ctx.from_f32_slice(&shared_gate).unwrap();
+
+                // MoE Q6 decode path (gate_up_swiglu + down_weighted_add_shared)
+                let ref_hid = ctx.alloc_f16(seq * top_k * inter).unwrap();
+                let ref_out = ctx.alloc_f16(seq * h).unwrap();
+                let b = ctx.begin_batch().unwrap();
+                b.encode_moe_q4_gate_up_swiglu(&mx, &mids, &w_gate, &w_up, &ref_hid, seq, top_k);
+                b.barrier();
+                b.encode_moe_q4_down_weighted_add_shared(
+                    &ref_hid, &mids, &mwts, &w_down, &msh_out, &msh_gate, &ref_out, seq, top_k,
+                );
+                b.commit_and_wait();
+
+                let ref_vec = ref_out.to_f32_vec_from_f16();
+                let cpu_err = cpu_t0
+                    .iter()
+                    .zip(&ref_vec[..h])
+                    .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
+                    .fold(0.0f32, f32::max);
+                assert!(cpu_err < 1e-2, "q6 MoE decode vs CPU failed (bf16={use_bf16}): err={cpu_err}");
+
+                // Metal 4 Gather-QMM Q6 prefill path vs MoE Q6 decode path
+                let sorted_pairs = ctx.alloc_u32(seq * top_k).unwrap();
+                let tile_exp_len = ctx.alloc_u32(num_experts + (seq * top_k).div_ceil(16) + 16).unwrap();
+                let tile_start = ctx.alloc_u32(num_experts + (seq * top_k).div_ceil(16) + 16).unwrap();
+                let total_tiles = ctx.alloc_u32(4).unwrap();
+                let g_hid = ctx.alloc_f16(seq * top_k * inter).unwrap();
+                let g_down_slots = ctx.alloc_f16(seq * top_k * h).unwrap();
+                let g_out = ctx.alloc_f16(seq * h).unwrap();
+
+                let b2 = ctx.begin_batch().unwrap();
+                let used = b2.try_encode_moe_prefill_gather(
+                    &mx, &mids, &mwts, &sorted_pairs, &tile_exp_len, &tile_start, &total_tiles,
+                    &w_gate, &w_up, &w_down, &g_hid, &g_down_slots, &msh_out, &msh_gate, &g_out,
+                    seq, num_experts, top_k,
+                );
+                b2.commit_and_wait();
+                if used {
+                    let g_vec = g_out.to_f32_vec_from_f16();
+                    let gather_err = ref_vec
+                        .iter()
+                        .zip(&g_vec)
+                        .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        gather_err < 1e-2,
+                        "q6 MoE gather-QMM vs decode failed (bf16={use_bf16}): err={gather_err}"
+                    );
+                }
+            }
         }
     }
 }

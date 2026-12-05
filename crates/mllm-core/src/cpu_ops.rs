@@ -233,9 +233,8 @@ fn linear_quantized(
     let in_features = qt.in_features;
     let group_size = qt.group_size;
     let bits = qt.bits;
-    let pack_factor = 32 / bits as usize;
-    let words_per_row = in_features / pack_factor;
-    let words_per_group = group_size / pack_factor;
+    let words_per_row = (in_features * bits as usize) / 32;
+    let words_per_group = (group_size * bits as usize) / 32;
     let groups_per_row = in_features / group_size;
 
     let w_bytes = qt.weight.as_bytes();
@@ -288,7 +287,7 @@ fn linear_quantized(
                 }
                 *y_dst = acc + bias.map_or(0.0, |b| b[r]);
             }
-        } else {
+        } else if bits == 8 {
             // bits == 8
             for (r, y_dst) in y_row.iter_mut().enumerate() {
                 let w_row_base = r * words_per_row;
@@ -309,6 +308,37 @@ fn linear_quantized(
                             + ((word >> 8) & 0xFF) as f32 * x_row[xb + 1]
                             + ((word >> 16) & 0xFF) as f32 * x_row[xb + 2]
                             + ((word >> 24) & 0xFF) as f32 * x_row[xb + 3];
+                    }
+                    acc += scale * q_dot + qbias * x_gsums[g];
+                }
+                *y_dst = acc + bias.map_or(0.0, |b| b[r]);
+            }
+        } else {
+            // Generic little-endian bitstream (bits == 5 or 6)
+            let mask: u32 = (1u32 << bits) - 1;
+            let row_bytes_len = words_per_row * 4;
+            let bits_u = bits as usize;
+            for (r, y_dst) in y_row.iter_mut().enumerate() {
+                let row_bytes = &w_bytes[r * row_bytes_len..(r + 1) * row_bytes_len];
+                let sb_row_base = r * groups_per_row;
+                let mut acc = 0.0f32;
+                for g in 0..groups_per_row {
+                    let scale = read_scalar_f32(s_bytes, s_dtype, sb_row_base + g)?;
+                    let qbias = read_scalar_f32(b_bytes, b_dtype, sb_row_base + g)?;
+                    let x_base = g * group_size;
+                    let mut q_dot = 0.0f32;
+                    for k in 0..group_size {
+                        let bit_pos = (x_base + k) * bits_u;
+                        let bi = bit_pos >> 3;
+                        let bo = bit_pos & 7;
+                        let lo = row_bytes[bi] as u32;
+                        let hi = if bi + 1 < row_bytes_len {
+                            row_bytes[bi + 1] as u32
+                        } else {
+                            0
+                        };
+                        let q = (((lo | (hi << 8)) >> bo) & mask) as f32;
+                        q_dot += q * x_row[x_base + k];
                     }
                     acc += scale * q_dot + qbias * x_gsums[g];
                 }

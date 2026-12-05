@@ -811,14 +811,14 @@ impl Qwen35MetalModel {
         }
 
         self.scratch.ensure_capacity(&self.ctx, &self.config, seq_len)?;
-        if seq_len >= 128 {
+        if seq_len >= 16 {
             self.scratch.ensure_dequant_scratch(&self.ctx)?;
         }
         if seq_len >= 8 && self.config.num_experts > 0 {
             let needed = seq_len * self.config.num_experts_per_tok.max(1) * self.config.hidden_size;
             self.scratch.ensure_moe_down_slots(&self.ctx, needed)?;
         }
-        let dq_scratch = if seq_len >= 128 {
+        let dq_scratch = if seq_len >= 16 {
             self.scratch.dequant_scratch.as_ref()
         } else {
             None

@@ -214,6 +214,8 @@ impl Tensor {
 /// MLX affine-quantized 2D matrix `[out_features, in_features]`.
 /// Packed weights are stored as `U32` with little-endian bit packing:
 ///   - `bits = 4`: 8 weights per `u32`, `q = (word >> (i * 4)) & 0xF`
+///   - `bits = 5`: 32 weights per 5 `u32` words (little-endian bitstream)
+///   - `bits = 6`: 16 weights per 3 `u32` words (little-endian bitstream)
 ///   - `bits = 8`: 4 weights per `u32`, `q = (word >> (i * 8)) & 0xFF`
 /// Dequantization: `w = q * scale + bias` per group of `group_size` input elements.
 #[derive(Clone)]
@@ -235,10 +237,10 @@ impl QuantizedTensor {
         bits: u32,
         group_size: usize,
     ) -> Result<Self> {
-        if bits != 4 && bits != 8 {
+        if !matches!(bits, 4 | 5 | 6 | 8) {
             return Err(CoreError::UnsupportedQuant { bits, group_size });
         }
-        if group_size == 0 || !group_size.is_multiple_of(32 / bits as usize) {
+        if group_size == 0 || !(group_size * bits as usize).is_multiple_of(32) {
             return Err(CoreError::UnsupportedQuant { bits, group_size });
         }
         if weight.dtype() != DType::U32 {
@@ -255,10 +257,15 @@ impl QuantizedTensor {
                 biases.shape()
             )));
         }
-        let pack_factor = 32 / bits as usize;
         let out_features = weight.shape()[0];
         let packed_cols = weight.shape()[1];
-        let in_features = packed_cols * pack_factor;
+        let total_bits = packed_cols * 32;
+        if !total_bits.is_multiple_of(bits as usize) {
+            return Err(CoreError::InvalidShape(format!(
+                "packed weight cols {packed_cols} not divisible for bits={bits}"
+            )));
+        }
+        let in_features = total_bits / bits as usize;
         let groups_per_row = in_features / group_size;
 
         if !in_features.is_multiple_of(group_size)
@@ -305,9 +312,7 @@ impl QuantizedTensor {
             )));
         }
 
-        let pack_factor = 32 / self.bits as usize;
-        let words_per_row = self.in_features / pack_factor;
-        let words_per_group = self.group_size / pack_factor;
+        let words_per_row = (self.in_features * self.bits as usize) / 32;
         let groups_per_row = self.in_features / self.group_size;
 
         let w_bytes = self.weight.as_bytes();
@@ -316,23 +321,49 @@ impl QuantizedTensor {
         let s_dtype = self.scales.dtype();
         let b_dtype = self.biases.dtype();
 
-        let w_row_base = row * words_per_row;
         let sb_row_base = row * groups_per_row;
         let mask: u32 = (1u32 << self.bits) - 1;
 
-        for g in 0..groups_per_row {
-            let scale = read_scalar_f32(s_bytes, s_dtype, sb_row_base + g)?;
-            let bias = read_scalar_f32(b_bytes, b_dtype, sb_row_base + g)?;
-            let out_base = g * self.group_size;
-            let w_group_base = w_row_base + g * words_per_group;
+        if self.bits == 4 || self.bits == 8 {
+            let pack_factor = 32 / self.bits as usize;
+            let words_per_group = self.group_size / pack_factor;
+            let w_row_base = row * words_per_row;
+            for g in 0..groups_per_row {
+                let scale = read_scalar_f32(s_bytes, s_dtype, sb_row_base + g)?;
+                let bias = read_scalar_f32(b_bytes, b_dtype, sb_row_base + g)?;
+                let out_base = g * self.group_size;
+                let w_group_base = w_row_base + g * words_per_group;
 
-            for wi in 0..words_per_group {
-                let mut word = read_u32_le(w_bytes, w_group_base + wi);
-                let elem_base = out_base + wi * pack_factor;
-                for k in 0..pack_factor {
-                    let q = (word & mask) as f32;
-                    out[elem_base + k] = q * scale + bias;
-                    word >>= self.bits;
+                for wi in 0..words_per_group {
+                    let mut word = read_u32_le(w_bytes, w_group_base + wi);
+                    let elem_base = out_base + wi * pack_factor;
+                    for k in 0..pack_factor {
+                        let q = (word & mask) as f32;
+                        out[elem_base + k] = q * scale + bias;
+                        word >>= self.bits;
+                    }
+                }
+            }
+        } else {
+            let row_byte_offset = row * words_per_row * 4;
+            let row_bytes = &w_bytes[row_byte_offset..row_byte_offset + words_per_row * 4];
+            let bits = self.bits as usize;
+            for g in 0..groups_per_row {
+                let scale = read_scalar_f32(s_bytes, s_dtype, sb_row_base + g)?;
+                let bias = read_scalar_f32(b_bytes, b_dtype, sb_row_base + g)?;
+                let out_base = g * self.group_size;
+                for k in 0..self.group_size {
+                    let bit_pos = (out_base + k) * bits;
+                    let byte_idx = bit_pos >> 3;
+                    let bit_off = bit_pos & 7;
+                    let lo = row_bytes[byte_idx] as u32;
+                    let hi = if byte_idx + 1 < row_bytes.len() {
+                        row_bytes[byte_idx + 1] as u32
+                    } else {
+                        0
+                    };
+                    let q = (((lo | (hi << 8)) >> bit_off) & mask) as f32;
+                    out[out_base + k] = q * scale + bias;
                 }
             }
         }
