@@ -336,7 +336,7 @@ fn load_server_model(
             model_type,
             summary,
         ))
-    } else if probe.is_qwen3_5() {
+    } else if probe.is_qwen3_5() || probe.is_qwen4() {
         let model = Qwen35MetalModel::load_from_dir(model_dir).map_err(|e| e.to_string())?;
         let eos_ids = collect_eos_ids(&model.config, &tokenizer);
         let model_type = model.config.model_type.clone();

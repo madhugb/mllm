@@ -78,6 +78,9 @@ fn default_full_attn_interval() -> usize {
 fn default_linear_conv_kernel_dim() -> usize {
     4
 }
+fn default_ngram_seed() -> u64 {
+    1234
+}
 fn default_partial_rotary_factor() -> f32 {
     1.0
 }
@@ -305,6 +308,39 @@ pub struct ModelConfig {
     #[serde(default = "default_true")]
     pub norm_topk_prob: bool,
 
+    // Qwen 4 hybrid hyper-connections + N-gram PLE + QSA sparse attention fields
+    #[serde(default)]
+    pub hc_count: usize,
+    #[serde(default)]
+    pub hc_lowrank: usize,
+    pub output_gate_type: Option<String>,
+    #[serde(default)]
+    pub indexer_n_heads: usize,
+    #[serde(default)]
+    pub indexer_kv_heads: usize,
+    #[serde(default)]
+    pub indexer_head_dim: usize,
+    #[serde(default)]
+    pub indexer_budget: usize,
+    #[serde(default)]
+    pub indexer_compress_ratio: usize,
+    #[serde(default)]
+    pub ngram_size: usize,
+    #[serde(default)]
+    pub heads_per_ngram: usize,
+    #[serde(default)]
+    pub ngram_vocab_size_base: usize,
+    #[serde(default)]
+    pub ple_embed_dim: usize,
+    #[serde(default = "default_linear_conv_kernel_dim")]
+    pub ple_conv_kernel_size: usize,
+    #[serde(default)]
+    pub ple_layer_ids: Vec<usize>,
+    #[serde(default = "default_ngram_seed")]
+    pub seed: u64,
+    #[serde(skip)]
+    pub text_eos_token_id: Option<u32>,
+
     // Gemma 4 hybrid sliding/full attention, MoE, PLE, and KV-sharing fields
     #[serde(default)]
     pub attention_k_eq_v: bool,
@@ -353,6 +389,10 @@ impl ModelConfig {
 
         let mut cfg: Self = if let Some(text_cfg) = raw.get("text_config") {
             let mut inner: Self = serde_json::from_value(text_cfg.clone())?;
+            inner.text_eos_token_id = inner
+                .eos_token_id
+                .as_ref()
+                .and_then(|e| e.as_vec().into_iter().next());
             if let Some(mt) = raw.get("model_type").and_then(|v| v.as_str()) {
                 inner.model_type = mt.to_string();
             }
@@ -437,9 +477,24 @@ impl ModelConfig {
         self.model_type.starts_with("gemma4")
     }
 
+    pub fn is_qwen4(&self) -> bool {
+        self.model_type.starts_with("qwen4") || self.hc_count > 0
+    }
+
     pub fn is_qwen3_5(&self) -> bool {
-        self.model_type.starts_with("qwen3_5")
-            || (!self.is_gemma4() && self.layer_types.iter().any(|lt| lt == "linear_attention"))
+        !self.is_qwen4()
+            && (self.model_type.starts_with("qwen3_5")
+                || (!self.is_gemma4() && self.layer_types.iter().any(|lt| lt == "linear_attention")))
+    }
+
+    pub fn qwen4_ngram_eos_id(&self) -> u32 {
+        self.text_eos_token_id
+            .or_else(|| self.eos_token_ids().into_iter().next())
+            .unwrap_or(248044)
+    }
+
+    pub fn qwen4_uses_sigmoid_gate(&self) -> bool {
+        self.output_gate_type.as_deref() == Some("sigmoid")
     }
 
     pub fn gemma4_is_sliding_layer(&self, layer_idx: usize) -> bool {
@@ -502,7 +557,7 @@ impl ModelConfig {
     pub fn is_linear_layer(&self, layer_idx: usize) -> bool {
         if let Some(lt) = self.layer_types.get(layer_idx) {
             lt == "linear_attention"
-        } else if self.is_qwen3_5() {
+        } else if self.is_qwen3_5() || self.is_qwen4() {
             (layer_idx + 1) % self.full_attention_interval.max(1) != 0
         } else {
             false

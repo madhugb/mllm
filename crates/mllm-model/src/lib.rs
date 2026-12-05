@@ -8,6 +8,7 @@ pub mod metal_transformer;
 pub mod prefix_cache;
 #[cfg(target_os = "macos")]
 pub mod qwen3_5_metal;
+pub mod qwen4_ple;
 pub mod safetensors;
 #[cfg(target_os = "macos")]
 pub mod speculative;

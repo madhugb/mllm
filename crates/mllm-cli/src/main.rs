@@ -336,7 +336,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                                 time_info.effective_bandwidth_gbps,
                             );
                         }
-                    } else if probe_cfg.is_qwen3_5() {
+                    } else if probe_cfg.is_qwen3_5() || probe_cfg.is_qwen4() {
                         let mut model = Qwen35MetalModel::load_from_dir(&model_dir)?;
                         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -692,7 +692,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                                 "effective_bw   : {:.1} GB/s",
                                 info.effective_bandwidth_gbps
                             );
-                        } else if bench_cfg.is_qwen3_5() {
+                        } else if bench_cfg.is_qwen3_5() || bench_cfg.is_qwen4() {
                         let mut model = Qwen35MetalModel::load_from_dir(&model_dir)?;
                         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 

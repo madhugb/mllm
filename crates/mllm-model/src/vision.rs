@@ -282,7 +282,9 @@ impl MetalVisionTower {
         vcfg: &VisionConfig,
         shard_cache: &mut HashMap<usize, MetalBuffer>,
     ) -> Result<Self> {
-        let vp = if store.contains("vision_tower.patch_embed.proj.weight") {
+        let vp = if store.contains("model.vision_tower.patch_embed.proj.weight") {
+            "model.vision_tower"
+        } else if store.contains("vision_tower.patch_embed.proj.weight") {
             "vision_tower"
         } else if store.contains("visual.patch_embed.proj.weight") {
             "visual"
@@ -290,7 +292,46 @@ impl MetalVisionTower {
             "model.visual"
         };
 
-        let patch_proj_w = ctx.bind_tensor(&store.load_tensor(&format!("{vp}.patch_embed.proj.weight"))?, shard_cache)?;
+        let patch_tensor = store.load_tensor(&format!("{vp}.patch_embed.proj.weight"))?;
+        let is_cthw = patch_tensor.shape().len() == 2
+            || (patch_tensor.shape().len() == 5
+                && patch_tensor.shape()[1] == vcfg.in_channels
+                && patch_tensor.shape()[4] == vcfg.patch_size);
+        let patch_proj_w = if is_cthw {
+            // Permute (O, C, T, H, W) -> (O, T, H, W, C) to match preprocess_image_bytes NDHWC layout
+            let out_dim = vcfg.hidden_size;
+            let c_dim = vcfg.in_channels;
+            let t_dim = vcfg.temporal_patch_size;
+            let p_dim = vcfg.patch_size;
+            let in_dim = c_dim * t_dim * p_dim * p_dim;
+            let src = patch_tensor.as_bytes();
+            let elem_bytes = src.len() / (out_dim * in_dim);
+            let mut dst = vec![0u8; out_dim * in_dim * elem_bytes];
+            for o in 0..out_dim {
+                let s_row = &src[o * in_dim * elem_bytes..(o + 1) * in_dim * elem_bytes];
+                let d_row = &mut dst[o * in_dim * elem_bytes..(o + 1) * in_dim * elem_bytes];
+                for c in 0..c_dim {
+                    for ti in 0..t_dim {
+                        for hi in 0..p_dim {
+                            for wi in 0..p_dim {
+                                let s_idx = ((c * t_dim + ti) * p_dim + hi) * p_dim + wi;
+                                let d_idx = ((ti * p_dim + hi) * p_dim + wi) * c_dim + c;
+                                d_row[d_idx * elem_bytes..(d_idx + 1) * elem_bytes]
+                                    .copy_from_slice(&s_row[s_idx * elem_bytes..(s_idx + 1) * elem_bytes]);
+                            }
+                        }
+                    }
+                }
+            }
+            let permuted = mllm_core::tensor::Tensor::from_bytes(
+                dst,
+                vec![out_dim, in_dim],
+                patch_tensor.dtype(),
+            )?;
+            ctx.bind_tensor(&permuted, shard_cache)?
+        } else {
+            ctx.bind_tensor(&patch_tensor, shard_cache)?
+        };
         let patch_proj_b = ctx.from_f32_slice(&store.load_f32_vec(&format!("{vp}.patch_embed.proj.bias"))?)?;
         let pos_embed_cpu = store.load_f32_vec(&format!("{vp}.pos_embed.weight"))?;
 

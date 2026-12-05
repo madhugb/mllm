@@ -10,6 +10,7 @@ use rand_chacha::ChaCha8Rng;
 use crate::config::ModelConfig;
 use crate::error::{ModelError, Result};
 use crate::prefix_cache::{PrefixCache, PrefixSnapshot, pack_kv_f16, unpack_kv_f16};
+use crate::qwen4_ple::NGramPleTable;
 use crate::safetensors::SafetensorsStore;
 use crate::tokenizer::BpeTokenizer;
 use crate::transformer::TimeInfo;
@@ -24,18 +25,24 @@ use crate::vision::{
 struct FullAttnKvSlot {
     k: MetalBuffer,
     v: MetalBuffer,
+    idx_raw_k: Option<MetalBuffer>,   // Qwen4 QSA: F16 [max_seq_len * idx_hd]
+    idx_block_k: Option<MetalBuffer>, // Qwen4 QSA: F16 [max_seq_len * idx_hd]
 }
 
 struct LinearAttnSlot {
-    conv_state: MetalBuffer, // F16 [(kernel_size - 1) * conv_dim]
-    ssm_state: MetalBuffer,  // F32 [Hv * Dv * Dk]
+    conv_state: MetalBuffer,             // F16 [(kernel_size - 1) * conv_dim]
+    ssm_state: MetalBuffer,              // F32 [Hv * Dv * Dk]
+    ple_conv_state: Option<MetalBuffer>, // Qwen4 PLE: F16 [(ple_k - 1) * ngram_size * hc * h]
+    ple_prev_tokens: Vec<u32>,           // Qwen4 PLE: last (ngram_size - 1) tokens
 }
 
-/// Compact packed hybrid snapshot (Full Attention KV + Gated DeltaNet conv1d/SSM state)
-/// for [`Qwen35MetalModel`] exact-prefix caching.
+/// Compact packed hybrid snapshot (Full Attention KV + Gated DeltaNet conv1d/SSM state
+/// + optional Qwen4 QSA indexer & PLE state) for [`Qwen35MetalModel`] exact-prefix caching.
 pub struct Qwen35StateSnapshot {
     full_kv: Vec<Option<(Vec<u16>, Vec<u16>)>>,
+    idx_kv: Vec<Option<(Vec<u16>, Vec<u16>)>>,
     linear_state: Vec<Option<(Vec<u16>, Vec<f32>)>>,
+    ple_state: Vec<Option<(Vec<u16>, Vec<u32>)>>,
     seq_len: usize,
     rope_delta: i32,
     bytes: usize,
@@ -52,6 +59,9 @@ pub struct Qwen35MetalState {
     linear_state: Vec<Option<LinearAttnSlot>>,
     n_kv_heads: usize,
     head_dim: usize,
+    idx_head_dim: usize,
+    ple_eos_id: u32,
+    ple_hist_len: usize,
     max_seq_len: usize,
     seq_len: usize,
     rope_delta: i32,
@@ -64,28 +74,54 @@ impl Qwen35MetalState {
 
         let n_kv = cfg.num_kv_heads();
         let head_dim = cfg.head_dim();
+        let idx_hd = cfg.indexer_head_dim;
         let key_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim;
         let value_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim;
         let conv_dim = key_dim * 2 + value_dim;
         let conv_hist = cfg.linear_conv_kernel_dim.saturating_sub(1);
         let ssm_elems = cfg.linear_num_value_heads * cfg.linear_value_head_dim * cfg.linear_key_head_dim;
+        let ple_eos_id = cfg.qwen4_ngram_eos_id();
+        let ple_hist_len = cfg.ngram_size.saturating_sub(1);
+        let ple_state_len = cfg.ple_conv_kernel_size.saturating_sub(1) * cfg.ngram_size;
+        let hc_dim = cfg.hc_count * cfg.hidden_size;
 
         for l in 0..cfg.num_hidden_layers {
+            let has_ple = cfg.is_qwen4() && cfg.ple_layer_ids.contains(&(l + 1));
             if cfg.is_linear_layer(l) {
                 let mut conv = ctx.alloc_f16(conv_hist * conv_dim)?;
                 conv.zero_fill();
                 let mut ssm = ctx.alloc_f32(ssm_elems)?;
                 ssm.zero_fill();
+                let (ple_conv_state, ple_prev_tokens) = if has_ple {
+                    let mut pcs = ctx.alloc_f16(ple_state_len * hc_dim)?;
+                    pcs.zero_fill();
+                    (Some(pcs), vec![ple_eos_id; ple_hist_len])
+                } else {
+                    (None, Vec::new())
+                };
                 full_kv.push(None);
                 linear_state.push(Some(LinearAttnSlot {
                     conv_state: conv,
                     ssm_state: ssm,
+                    ple_conv_state,
+                    ple_prev_tokens,
                 }));
             } else {
                 let kv_elems = n_kv * max_seq_len * head_dim;
+                let (idx_raw_k, idx_block_k) = if cfg.is_qwen4() && idx_hd > 0 {
+                    let mut rk = ctx.alloc_f16(max_seq_len * idx_hd)?;
+                    rk.zero_fill();
+                    let mut bk = ctx.alloc_f16(max_seq_len * idx_hd)?;
+                    bk.zero_fill();
+                    (Some(rk), Some(bk))
+                } else {
+                    (None, None)
+                };
                 full_kv.push(Some(FullAttnKvSlot {
                     k: ctx.alloc_f16(kv_elems)?,
                     v: ctx.alloc_f16(kv_elems)?,
+                    idx_raw_k,
+                    idx_block_k,
                 }));
                 linear_state.push(None);
             }
@@ -96,6 +132,9 @@ impl Qwen35MetalState {
             linear_state,
             n_kv_heads: n_kv,
             head_dim,
+            idx_head_dim: idx_hd,
+            ple_eos_id,
+            ple_hist_len,
             max_seq_len,
             seq_len: 0,
             rope_delta: 0,
@@ -108,6 +147,11 @@ impl Qwen35MetalState {
         for slot in self.linear_state.iter_mut().flatten() {
             slot.conv_state.zero_fill();
             slot.ssm_state.zero_fill();
+            if let Some(pcs) = &mut slot.ple_conv_state {
+                pcs.zero_fill();
+                slot.ple_prev_tokens.clear();
+                slot.ple_prev_tokens.resize(self.ple_hist_len, self.ple_eos_id);
+            }
         }
     }
 
@@ -119,11 +163,12 @@ impl Qwen35MetalState {
         self.max_seq_len
     }
 
-    /// Captures a complete packed snapshot of Full Attention KV + Gated DeltaNet states.
+    /// Captures a complete packed snapshot of Full Attention KV + Gated DeltaNet (+ Qwen4) states.
     pub fn snapshot(&self) -> Qwen35StateSnapshot {
         let len = self.seq_len;
         let mut bytes = 0usize;
         let mut full_kv = Vec::with_capacity(self.full_kv.len());
+        let mut idx_kv = Vec::with_capacity(self.full_kv.len());
         for slot in &self.full_kv {
             if let Some(s) = slot {
                 let k = pack_kv_f16(
@@ -142,34 +187,61 @@ impl Qwen35MetalState {
                 );
                 bytes += (k.len() + v.len()) * 2;
                 full_kv.push(Some((k, v)));
+                if let (Some(rk), Some(bk)) = (&s.idx_raw_k, &s.idx_block_k) {
+                    let n = len * self.idx_head_dim;
+                    let rk_v = rk.as_u16_slice()[..n].to_vec();
+                    let bk_v = bk.as_u16_slice()[..n].to_vec();
+                    bytes += (rk_v.len() + bk_v.len()) * 2;
+                    idx_kv.push(Some((rk_v, bk_v)));
+                } else {
+                    idx_kv.push(None);
+                }
             } else {
                 full_kv.push(None);
+                idx_kv.push(None);
             }
         }
         let mut linear_state = Vec::with_capacity(self.linear_state.len());
+        let mut ple_state = Vec::with_capacity(self.linear_state.len());
         for slot in &self.linear_state {
             if let Some(s) = slot {
                 let conv = s.conv_state.as_u16_slice().to_vec();
                 let ssm = s.ssm_state.as_f32_slice().to_vec();
                 bytes += conv.len() * 2 + ssm.len() * 4;
                 linear_state.push(Some((conv, ssm)));
+                if let Some(pcs) = &s.ple_conv_state {
+                    let pv = pcs.as_u16_slice().to_vec();
+                    let pt = s.ple_prev_tokens.clone();
+                    bytes += pv.len() * 2 + pt.len() * 4;
+                    ple_state.push(Some((pv, pt)));
+                } else {
+                    ple_state.push(None);
+                }
             } else {
                 linear_state.push(None);
+                ple_state.push(None);
             }
         }
         Qwen35StateSnapshot {
             full_kv,
+            idx_kv,
             linear_state,
+            ple_state,
             seq_len: len,
             rope_delta: self.rope_delta,
             bytes,
         }
     }
 
-    /// Restores an exact Full Attention KV + Gated DeltaNet snapshot into this live Metal state.
+    /// Restores an exact Full Attention KV + Gated DeltaNet (+ Qwen4) snapshot into this live Metal state.
     pub fn restore(&mut self, snap: &Qwen35StateSnapshot) {
         let copy_len = snap.seq_len.min(self.max_seq_len);
-        for (dst_opt, src_opt) in self.full_kv.iter_mut().zip(snap.full_kv.iter()) {
+        for ((dst_opt, src_opt), idx_opt) in self
+            .full_kv
+            .iter_mut()
+            .zip(snap.full_kv.iter())
+            .zip(snap.idx_kv.iter())
+        {
             if let (Some(dst), Some((src_k, src_v))) = (dst_opt, src_opt) {
                 unpack_kv_f16(
                     src_k,
@@ -189,12 +261,28 @@ impl Qwen35MetalState {
                     self.head_dim,
                     copy_len,
                 );
+                if let (Some(rk), Some(bk), Some((srk, sbk))) =
+                    (&mut dst.idx_raw_k, &mut dst.idx_block_k, idx_opt)
+                {
+                    let n = copy_len * self.idx_head_dim;
+                    rk.as_u16_slice_mut()[..n].copy_from_slice(&srk[..n]);
+                    bk.as_u16_slice_mut()[..n].copy_from_slice(&sbk[..n]);
+                }
             }
         }
-        for (dst_opt, src_opt) in self.linear_state.iter_mut().zip(snap.linear_state.iter()) {
+        for ((dst_opt, src_opt), ple_opt) in self
+            .linear_state
+            .iter_mut()
+            .zip(snap.linear_state.iter())
+            .zip(snap.ple_state.iter())
+        {
             if let (Some(dst), Some((src_conv, src_ssm))) = (dst_opt, src_opt) {
                 dst.conv_state.as_u16_slice_mut().copy_from_slice(src_conv);
                 dst.ssm_state.as_f32_slice_mut().copy_from_slice(src_ssm);
+                if let (Some(pcs), Some((spv, spt))) = (&mut dst.ple_conv_state, ple_opt) {
+                    pcs.as_u16_slice_mut().copy_from_slice(spv);
+                    dst.ple_prev_tokens = spt.clone();
+                }
             }
         }
         self.seq_len = copy_len;
@@ -218,6 +306,12 @@ struct LinearAttnLayer {
     out_proj: MetalWeightMatrix,
 }
 
+struct QsaIndexerWeights {
+    index_qk_proj: MetalWeightMatrix, // [(idx_nh + 1) * idx_hd, hidden]
+    q_layernorm: MetalBuffer,         // F32 [idx_hd]
+    k_layernorm: MetalBuffer,         // F32 [idx_hd]
+}
+
 struct FullAttnLayer {
     q_proj: MetalWeightMatrix, // [H * D * 2, hidden] when attn_output_gate else [H * D, hidden]
     k_proj: MetalWeightMatrix,
@@ -225,6 +319,27 @@ struct FullAttnLayer {
     o_proj: MetalWeightMatrix,
     q_norm: MetalBuffer,
     k_norm: MetalBuffer,
+    indexer: Option<QsaIndexerWeights>,
+}
+
+struct HyperConnWeights {
+    hc_norm: MetalBuffer,          // F32 [hc * hidden]
+    down: MetalWeightMatrix,       // [lowrank (+ hc), hc * hidden]
+    up: MetalWeightMatrix,         // [hc * hidden, lowrank]
+    use_combine: bool,
+}
+
+struct PleLayerWeights {
+    ple_index: usize,
+    ngram: NGramPleTable,
+    key_proj: MetalWeightMatrix,   // [hc * hidden, ple_embed_dim]
+    value_proj: MetalWeightMatrix, // [hidden, ple_embed_dim]
+    norm_key: MetalBuffer,         // F32 [hc * hidden]
+    norm_query: MetalBuffer,       // F32 [hc * hidden]
+    norm_conv: MetalBuffer,        // F32 [hc * hidden]
+    conv_weight: MetalBuffer,      // F32 [hc * hidden * k]
+    k: usize,
+    dilation: usize,
 }
 
 enum AttnBranch {
@@ -255,10 +370,87 @@ enum MlpBranch {
 }
 
 struct Qwen35Layer {
-    input_layernorm: MetalBuffer,
+    input_layernorm: Option<MetalBuffer>,
+    attn_hc: Option<HyperConnWeights>,
+    ple: Option<PleLayerWeights>,
     attn: AttnBranch,
-    post_attention_layernorm: MetalBuffer,
+    post_attention_layernorm: Option<MetalBuffer>,
+    mlp_hc: Option<HyperConnWeights>,
     mlp: MlpBranch,
+}
+
+struct Qwen4Scratch {
+    hyper: MetalBuffer,         // F16 [cap * hc * h]
+    hc_normed: MetalBuffer,     // F16 [cap * hc * h]
+    hc_down: MetalBuffer,       // F16 [cap * (lowrank + hc)]
+    hc_mid: MetalBuffer,        // F16 [cap * lowrank]
+    hc_up: MetalBuffer,         // F16 [cap * hc * h]
+    hc_inject: MetalBuffer,     // F32 [cap * hc]
+    ple_embs: Vec<MetalBuffer>, // F16 [cap * ple_embed_dim] per PLE layer
+    ple_key: MetalBuffer,       // F16 [cap * hc * h]
+    ple_key_norm: MetalBuffer,  // F16 [cap * hc * h]
+    ple_val: MetalBuffer,       // F16 [cap * h]
+    ple_gated: MetalBuffer,     // F16 [cap * hc * h]
+    qsa_qk: MetalBuffer,        // F16 [cap * (idx_nh + 1) * idx_hd]
+    qsa_q_f32: MetalBuffer,     // F32 [cap * idx_nh * idx_hd]
+    qsa_scores: Option<MetalBuffer>,
+    qsa_scores_cap: usize,
+    qsa_sel_blocks: Option<MetalBuffer>,
+    qsa_sel_cap: usize,
+}
+
+impl Qwen4Scratch {
+    fn new(ctx: &MetalContext, cfg: &ModelConfig, cap: usize) -> Result<Self> {
+        let h = cfg.hidden_size;
+        let hc = cfg.hc_count.max(1);
+        let hc_dim = hc * h;
+        let lowrank = cfg.hc_lowrank.max(1);
+        let ple_dim = cfg.ple_embed_dim.max(1);
+        let n_ple = cfg.ple_layer_ids.len().max(1);
+        let idx_nh = cfg.indexer_n_heads.max(1);
+        let idx_kvh = cfg.indexer_kv_heads.max(1);
+        let idx_hd = cfg.indexer_head_dim.max(1);
+        let mut ple_embs = Vec::with_capacity(n_ple);
+        for _ in 0..n_ple {
+            ple_embs.push(ctx.alloc_f16(cap * ple_dim)?);
+        }
+        Ok(Self {
+            hyper: ctx.alloc_f16(cap * hc_dim)?,
+            hc_normed: ctx.alloc_f16(cap * hc_dim)?,
+            hc_down: ctx.alloc_f16(cap * (lowrank + hc))?,
+            hc_mid: ctx.alloc_f16(cap * lowrank)?,
+            hc_up: ctx.alloc_f16(cap * hc_dim)?,
+            hc_inject: ctx.alloc_f32(cap * hc)?,
+            ple_embs,
+            ple_key: ctx.alloc_f16(cap * hc_dim)?,
+            ple_key_norm: ctx.alloc_f16(cap * hc_dim)?,
+            ple_val: ctx.alloc_f16(cap * h)?,
+            ple_gated: ctx.alloc_f16(cap * hc_dim)?,
+            qsa_qk: ctx.alloc_f16(cap * (idx_nh + idx_kvh) * idx_hd)?,
+            qsa_q_f32: ctx.alloc_f32(cap * idx_nh * idx_hd)?,
+            qsa_scores: None,
+            qsa_scores_cap: 0,
+            qsa_sel_blocks: None,
+            qsa_sel_cap: 0,
+        })
+    }
+
+    fn ensure_qsa_select(
+        &mut self,
+        ctx: &MetalContext,
+        scores_elems: usize,
+        sel_elems: usize,
+    ) -> Result<()> {
+        if self.qsa_scores.is_none() || self.qsa_scores_cap < scores_elems {
+            self.qsa_scores = Some(ctx.alloc_f32(scores_elems)?);
+            self.qsa_scores_cap = scores_elems;
+        }
+        if self.qsa_sel_blocks.is_none() || self.qsa_sel_cap < sel_elems {
+            self.qsa_sel_blocks = Some(ctx.alloc_u32(sel_elems)?);
+            self.qsa_sel_cap = sel_elems;
+        }
+        Ok(())
+    }
 }
 
 // ============================================================================
@@ -320,6 +512,9 @@ struct Qwen35Scratch {
 
     // Lazy 12 MB L2-resident FP16 scratchpad for long-prefill two-stage GEMM
     dequant_scratch: Option<MetalBuffer>,
+
+    // Optional Qwen 4 scratchpad (Hyper-Connections + PLE + QSA Indexer)
+    q4: Option<Qwen4Scratch>,
 }
 
 impl Qwen35Scratch {
@@ -328,7 +523,7 @@ impl Qwen35Scratch {
         let h = cfg.hidden_size;
         let q_dim = cfg.num_attention_heads * cfg.head_dim();
         let kv_dim = cfg.num_kv_heads() * cfg.head_dim();
-        let q_proj_dim = if cfg.attn_output_gate { q_dim * 2 } else { q_dim };
+        let q_proj_dim = if cfg.attn_output_gate || cfg.is_qwen4() { q_dim * 2 } else { q_dim };
         let key_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim;
         let val_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim;
         let conv_dim = key_dim * 2 + val_dim;
@@ -386,6 +581,11 @@ impl Qwen35Scratch {
             argmax_idxs: ctx.alloc_u32(256)?,
             argmax_out: ctx.alloc_u32(4)?,
             dequant_scratch: None,
+            q4: if cfg.is_qwen4() {
+                Some(Qwen4Scratch::new(ctx, cfg, cap)?)
+            } else {
+                None
+            },
         })
     }
 
@@ -426,7 +626,9 @@ pub struct Qwen35MetalModel {
     pub config: ModelConfig,
     embed_tokens: MetalWeightMatrix,
     layers: Vec<Qwen35Layer>,
-    final_norm: MetalBuffer,
+    final_norm: Option<MetalBuffer>,
+    hc_mixer: Option<HyperConnWeights>,
+    has_ple: bool,
     lm_head: Option<MetalWeightMatrix>,
     vision_tower: Option<MetalVisionTower>,
     inv_freq: MetalBuffer,
@@ -446,8 +648,12 @@ impl Qwen35MetalModel {
     pub fn load(config: ModelConfig, store: &SafetensorsStore) -> Result<Self> {
         let ctx = MetalContext::new()?;
         let mut shard_cache: HashMap<usize, MetalBuffer> = HashMap::new();
+        let is_qwen4 = config.is_qwen4();
         // Overlap Qwen 3.5 Metal pipeline compilation with parallel aligned shard pre-copying.
-        ctx.prewarm_aligned_shards(store.shards(), &mut shard_cache, true)?;
+        // For Qwen 4, skip global prewarm so pure N-gram PLE shards stay CPU mmap-backed (~11-17 GB saved).
+        if !is_qwen4 {
+            ctx.prewarm_aligned_shards(store.shards(), &mut shard_cache, true)?;
+        }
         let default_bits = config.quantization.as_ref().map_or(4, |q| q.bits);
         let default_group = config.quantization.as_ref().map_or(64, |q| q.group_size);
 
@@ -459,9 +665,16 @@ impl Qwen35MetalModel {
             ("model", "lm_head")
         };
 
-        // Detect whether RMSNorm weights still need the +1.0 Gemma/Qwen3.5 offset
-        // (MLX-sanitized checkpoints starting with `language_model.` already have +1.0 baked in).
-        let needs_norm_offset = !store.contains("language_model.model.norm.weight");
+        // Detect whether RMSNorm weights still need the +1.0 Gemma/Qwen3.5 offset:
+        // - Qwen3.5/3.6: MLX-sanitized checkpoints starting with `language_model.` already have +1.0 baked in.
+        // - Qwen4: mlx-lm / mlx-community `model.` checkpoints with per-head `ngram_embedding.0` already hold 1+w;
+        //   only raw HF (`model.language_model.`) or `shards.0` checkpoints need +1.0.
+        let needs_norm_offset = if is_qwen4 {
+            store.contains("model.language_model.embed_tokens.weight")
+                || store.contains("language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0.weight")
+        } else {
+            !store.contains("language_model.model.norm.weight")
+        };
         let load_norm = |name: &str| -> Result<MetalBuffer> {
             let mut v = store.load_f32_vec(name)?;
             if needs_norm_offset {
@@ -473,9 +686,26 @@ impl Qwen35MetalModel {
         };
 
         let h = config.hidden_size;
+        let hc = config.hc_count.max(1);
+        let hc_dim = hc * h;
+        let lowrank = config.hc_lowrank;
         let q_dim = config.num_attention_heads * config.head_dim();
         let key_dim = config.linear_num_key_heads * config.linear_key_head_dim;
         let val_dim = config.linear_num_value_heads * config.linear_value_head_dim;
+
+        let load_hc = |prefix: &str, use_combine: bool, shard_cache: &mut HashMap<usize, MetalBuffer>| -> Result<(HyperConnWeights, usize)> {
+            let hc_norm = load_norm(&format!("{prefix}.hc_norm.weight"))?;
+            let down = ctx.bind_weight_matrix(
+                &store.load_weight_matrix(&format!("{prefix}.input_mix_weight_down"), hc_dim, default_bits, default_group)?,
+                shard_cache,
+            )?;
+            let up = ctx.bind_weight_matrix(
+                &store.load_weight_matrix(&format!("{prefix}.input_mix_weight_up"), lowrank, default_bits, default_group)?,
+                shard_cache,
+            )?;
+            let bytes = down.byte_len() + up.byte_len();
+            Ok((HyperConnWeights { hc_norm, down, up, use_combine }, bytes))
+        };
 
         let embed_wm = store.load_weight_matrix(
             &format!("{lm_prefix}.embed_tokens"),
@@ -488,10 +718,57 @@ impl Qwen35MetalModel {
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         let mut active_weight_bytes = 0usize;
         let mut total_weight_bytes = embed_tokens.byte_len();
+        let mut has_ple = false;
 
         for l in 0..config.num_hidden_layers {
             let p = format!("{lm_prefix}.layers.{l}");
-            let input_layernorm = load_norm(&format!("{p}.input_layernorm.weight"))?;
+            let (input_layernorm, attn_hc) = if is_qwen4 {
+                let (hcw, bytes) = load_hc(&format!("{p}.attn_hyper_connection"), true, &mut shard_cache)?;
+                active_weight_bytes += bytes;
+                total_weight_bytes += bytes;
+                (None, Some(hcw))
+            } else {
+                (Some(load_norm(&format!("{p}.input_layernorm.weight"))?), None)
+            };
+
+            let ple = if is_qwen4 {
+                if let Some(ple_idx) = config.ple_layer_ids.iter().position(|&id| id == l + 1) {
+                    has_ple = true;
+                    let pp = format!("{p}.ple");
+                    let ngram = NGramPleTable::load(store, &pp, &config, ple_idx, default_bits, default_group)?;
+                    let key_proj = ctx.bind_weight_matrix(
+                        &store.load_weight_matrix(&format!("{pp}.key_proj"), config.ple_embed_dim, default_bits, default_group)?,
+                        &mut shard_cache,
+                    )?;
+                    let value_proj = ctx.bind_weight_matrix(
+                        &store.load_weight_matrix(&format!("{pp}.value_proj"), config.ple_embed_dim, default_bits, default_group)?,
+                        &mut shard_cache,
+                    )?;
+                    let norm_key = load_norm(&format!("{pp}.norm_key.weight"))?;
+                    let norm_query = load_norm(&format!("{pp}.norm_query.weight"))?;
+                    let norm_conv = load_norm(&format!("{pp}.norm_conv.weight"))?;
+                    let conv_weight = ctx.from_f32_slice(&store.load_f32_vec(&format!("{pp}.conv1d.weight"))?)?;
+                    let bytes = key_proj.byte_len() + value_proj.byte_len();
+                    active_weight_bytes += bytes;
+                    total_weight_bytes += bytes;
+                    Some(PleLayerWeights {
+                        ple_index: ple_idx,
+                        ngram,
+                        key_proj,
+                        value_proj,
+                        norm_key,
+                        norm_query,
+                        norm_conv,
+                        conv_weight,
+                        k: config.ple_conv_kernel_size,
+                        dilation: config.ngram_size,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
 
             let attn = if config.is_linear_layer(l) {
                 let in_proj_qkv = ctx.bind_weight_matrix(
@@ -559,6 +836,25 @@ impl Qwen35MetalModel {
                 let q_norm = load_norm(&format!("{p}.self_attn.q_norm.weight"))?;
                 let k_norm = load_norm(&format!("{p}.self_attn.k_norm.weight"))?;
 
+                let indexer = if is_qwen4 && config.indexer_head_dim > 0 {
+                    let ip = format!("{p}.self_attn.indexer");
+                    let index_qk_proj = ctx.bind_weight_matrix(
+                        &store.load_weight_matrix(&format!("{ip}.index_qk_proj"), h, default_bits, default_group)?,
+                        &mut shard_cache,
+                    )?;
+                    let q_layernorm = load_norm(&format!("{ip}.q_layernorm.weight"))?;
+                    let k_layernorm = load_norm(&format!("{ip}.k_layernorm.weight"))?;
+                    active_weight_bytes += index_qk_proj.byte_len();
+                    total_weight_bytes += index_qk_proj.byte_len();
+                    Some(QsaIndexerWeights {
+                        index_qk_proj,
+                        q_layernorm,
+                        k_layernorm,
+                    })
+                } else {
+                    None
+                };
+
                 let bytes = q_proj.byte_len() + k_proj.byte_len() + v_proj.byte_len() + o_proj.byte_len();
                 active_weight_bytes += bytes;
                 total_weight_bytes += bytes;
@@ -570,10 +866,18 @@ impl Qwen35MetalModel {
                     o_proj,
                     q_norm,
                     k_norm,
+                    indexer,
                 })
             };
 
-            let post_attention_layernorm = load_norm(&format!("{p}.post_attention_layernorm.weight"))?;
+            let (post_attention_layernorm, mlp_hc) = if is_qwen4 {
+                let (hcw, bytes) = load_hc(&format!("{p}.mlp_hyper_connection"), true, &mut shard_cache)?;
+                active_weight_bytes += bytes;
+                total_weight_bytes += bytes;
+                (None, Some(hcw))
+            } else {
+                (Some(load_norm(&format!("{p}.post_attention_layernorm.weight"))?), None)
+            };
 
             let mlp = if config.num_experts > 0 && store.contains(&format!("{p}.mlp.switch_mlp.gate_proj.weight")) {
                 let ne = config.num_experts;
@@ -668,13 +972,23 @@ impl Qwen35MetalModel {
 
             layers.push(Qwen35Layer {
                 input_layernorm,
+                attn_hc,
+                ple,
                 attn,
                 post_attention_layernorm,
+                mlp_hc,
                 mlp,
             });
         }
 
-        let final_norm = load_norm(&format!("{lm_prefix}.norm.weight"))?;
+        let (final_norm, hc_mixer) = if is_qwen4 {
+            let (hcw, bytes) = load_hc(&format!("{lm_prefix}.hyper_connection_mixer"), false, &mut shard_cache)?;
+            active_weight_bytes += bytes;
+            total_weight_bytes += bytes;
+            (None, Some(hcw))
+        } else {
+            (Some(load_norm(&format!("{lm_prefix}.norm.weight"))?), None)
+        };
         let lm_head = if store.contains(&format!("{lm_head_prefix}.weight")) {
             let wm = store.load_weight_matrix(lm_head_prefix, h, default_bits, default_group)?;
             let m_wm = ctx.bind_weight_matrix(&wm, &mut shard_cache)?;
@@ -687,7 +1001,8 @@ impl Qwen35MetalModel {
         };
 
         let vision_tower = if let Some(vcfg) = &config.vision_config {
-            if store.contains("vision_tower.patch_embed.proj.weight")
+            if store.contains("model.vision_tower.patch_embed.proj.weight")
+                || store.contains("vision_tower.patch_embed.proj.weight")
                 || store.contains("visual.patch_embed.proj.weight")
                 || store.contains("model.visual.patch_embed.proj.weight")
             {
@@ -714,6 +1029,8 @@ impl Qwen35MetalModel {
             embed_tokens,
             layers,
             final_norm,
+            hc_mixer,
+            has_ple,
             lm_head,
             vision_tower,
             inv_freq,
@@ -776,7 +1093,13 @@ impl Qwen35MetalModel {
             grids.push(img.grid_thw);
         }
 
-        let tail = if enable_thinking {
+        let tail = if self.config.is_qwen4() {
+            if enable_thinking {
+                format!("{user_text}<|im_end|>\n<|im_start|>assistant\n<think>")
+            } else {
+                format!("{user_text}<|im_end|>\n<|im_start|>assistant\n<think></think>")
+            }
+        } else if enable_thinking {
             format!("{user_text}<|im_end|>\n<|im_start|>assistant\n<think>\n")
         } else {
             format!("{user_text}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
@@ -817,6 +1140,35 @@ impl Qwen35MetalModel {
         if seq_len >= 8 && self.config.num_experts > 0 {
             let needed = seq_len * self.config.num_experts_per_tok.max(1) * self.config.hidden_size;
             self.scratch.ensure_moe_down_slots(&self.ctx, needed)?;
+        }
+        let is_qwen4 = self.config.is_qwen4();
+        let kv_len_after = start_pos + seq_len;
+        let use_qsa_sparse = is_qwen4
+            && self.config.indexer_head_dim > 0
+            && self.config.indexer_budget > 0
+            && kv_len_after > self.config.indexer_budget;
+        if use_qsa_sparse {
+            let r = self.config.indexer_compress_ratio.max(1);
+            let n_blocks = (kv_len_after / r).max(1);
+            let block_topk = (self.config.indexer_budget / r).min(n_blocks);
+            if let Some(q4s) = self.scratch.q4.as_mut() {
+                q4s.ensure_qsa_select(&self.ctx, seq_len * n_blocks, seq_len * (block_topk + 1))?;
+            }
+        }
+        // CPU/mmap N-gram PLE lookup (~5 us/tok) before GPU command buffer encoding
+        if self.has_ple {
+            let q4s = self.scratch.q4.as_mut().expect("q4 scratch missing");
+            for (l_idx, layer) in self.layers.iter().enumerate() {
+                if let Some(ple) = &layer.ple {
+                    let lin_slot = state.linear_state[l_idx].as_mut().expect("PLE requires linear layer state");
+                    let emb_buf = &mut q4s.ple_embs[ple.ple_index];
+                    ple.ngram.lookup_f16(
+                        tokens,
+                        &mut lin_slot.ple_prev_tokens,
+                        emb_buf.as_u16_slice_mut(),
+                    )?;
+                }
+            }
         }
         let dq_scratch = if seq_len >= 16 {
             self.scratch.dequant_scratch.as_ref()
@@ -889,21 +1241,63 @@ impl Qwen35MetalModel {
             }
         }
 
-        // 2. 40 Hybrid Transformer Layers
-        // `pending_residual` tracks whether `scratch.proj_out` still needs to be added into `scratch.hidden`.
-        // During decode (`seq_len == 1`), MoE down fuses `hidden += out` in-place, and DeltaNet Quad /
-        // FullAttn QKV / Final LM-Head fuse RMSNorm directly into SRAM (-41 full GPU barriers/token!).
+        let hc = self.config.hc_count.max(1);
+        let hc_lowrank = self.config.hc_lowrank;
+        let attn_output_gate = self.config.attn_output_gate || is_qwen4;
+        let use_sigmoid_delta_gate = self.config.qwen4_uses_sigmoid_gate();
+        if is_qwen4 {
+            let q4s = self.scratch.q4.as_ref().expect("q4 scratch");
+            batch.encode_q4_tile_streams(&self.scratch.hidden, &q4s.hyper, seq_len, hc, h);
+            batch.barrier();
+        }
+
+        // 2. Hybrid Transformer Layers
         let mut pending_residual = false;
         for (l_idx, layer) in self.layers.iter().enumerate() {
-            // 2a. Pre-Attention RMSNorm + Attention branch: Gated DeltaNet OR Gated Full Attention
+            // 2.0 Optional Qwen 4 Layer-1 N-gram PLE block
+            if let Some(ple) = &layer.ple {
+                let q4s = self.scratch.q4.as_ref().expect("q4 scratch");
+                let lin_slot = state.linear_state[l_idx].as_ref().unwrap();
+                let pcs = lin_slot.ple_conv_state.as_ref().expect("ple_conv_state");
+                let ple_emb = &q4s.ple_embs[ple.ple_index];
+                batch.encode_linear_with_scratch(ple_emb, seq_len, &ple.key_proj, None, &q4s.ple_key, dq_scratch);
+                batch.encode_linear_with_scratch(ple_emb, seq_len, &ple.value_proj, None, &q4s.ple_val, dq_scratch);
+                batch.encode_q4_group_rms_norm(&q4s.hyper, &ple.norm_query, &q4s.hc_normed, seq_len, hc, h, eps);
+                batch.barrier();
+                batch.encode_q4_group_rms_norm(&q4s.ple_key, &ple.norm_key, &q4s.ple_key_norm, seq_len, hc, h, eps);
+                batch.barrier();
+                batch.encode_q4_ple_gate(&q4s.ple_key_norm, &q4s.hc_normed, &q4s.ple_val, &q4s.ple_gated, seq_len, hc, h);
+                batch.barrier();
+                batch.encode_q4_group_rms_norm(&q4s.ple_gated, &ple.norm_conv, &q4s.ple_key, seq_len, hc, h, eps);
+                batch.barrier();
+                batch.encode_q4_ple_dilated_conv_silu_add(
+                    &q4s.ple_gated,
+                    &q4s.ple_key,
+                    pcs,
+                    &ple.conv_weight,
+                    &q4s.hyper,
+                    seq_len,
+                    hc * h,
+                    ple.k,
+                    ple.dilation,
+                );
+                batch.barrier();
+            }
+
+            // 2a. Pre-Attention Norm / Hyper-Connection + Attention branch
+            if let Some(hcw) = &layer.attn_hc {
+                let q4s = self.scratch.q4.as_ref().expect("q4 scratch");
+                encode_q4_hc_mix(&batch, &q4s.hyper, 0, hcw, q4s, &self.scratch.normed, seq_len, hc, h, hc_lowrank, eps, dq_scratch);
+            }
             match &layer.attn {
                 AttnBranch::Linear(lin) => {
                     let lin_slot = state.linear_state[l_idx].as_ref().unwrap();
-                    if seq_len == 1
+                    if !is_qwen4
+                        && seq_len == 1
                         && !pending_residual
                         && batch.try_encode_qmv_quad_rms(
                             &self.scratch.hidden,
-                            &layer.input_layernorm,
+                            layer.input_layernorm.as_ref().unwrap(),
                             eps,
                             &lin.in_proj_qkv,
                             &lin.in_proj_z,
@@ -917,28 +1311,31 @@ impl Qwen35MetalModel {
                     {
                         // Fused RMSNorm + 4-way DeltaNet QMV in ONE dispatch!
                     } else {
-                        if !pending_residual {
-                            batch.encode_rms_norm(
-                                &self.scratch.hidden,
-                                0,
-                                &layer.input_layernorm,
-                                &self.scratch.normed,
-                                seq_len,
-                                h,
-                                eps,
-                            );
-                        } else {
-                            batch.encode_rms_norm_residual(
-                                &self.scratch.hidden,
-                                &self.scratch.proj_out,
-                                &layer.input_layernorm,
-                                &self.scratch.normed,
-                                seq_len,
-                                h,
-                                eps,
-                            );
+                        if !is_qwen4 {
+                            let in_norm = layer.input_layernorm.as_ref().unwrap();
+                            if !pending_residual {
+                                batch.encode_rms_norm(
+                                    &self.scratch.hidden,
+                                    0,
+                                    in_norm,
+                                    &self.scratch.normed,
+                                    seq_len,
+                                    h,
+                                    eps,
+                                );
+                            } else {
+                                batch.encode_rms_norm_residual(
+                                    &self.scratch.hidden,
+                                    &self.scratch.proj_out,
+                                    in_norm,
+                                    &self.scratch.normed,
+                                    seq_len,
+                                    h,
+                                    eps,
+                                );
+                            }
+                            batch.barrier();
                         }
-                        batch.barrier();
 
                         if !(seq_len == 1
                             && batch.try_encode_qmv_quad(
@@ -1003,23 +1400,43 @@ impl Qwen35MetalModel {
                     batch.barrier();
 
                     if seq_len == 1 && dk == 128 && dv == 128 {
-                        batch.encode_gated_delta_decode_fused(
-                            &self.scratch.lin_q,
-                            &self.scratch.lin_k,
-                            &self.scratch.lin_v,
-                            &self.scratch.lin_z,
-                            &self.scratch.lin_a,
-                            &self.scratch.lin_b,
-                            &lin.a_log,
-                            &lin.dt_bias,
-                            &lin.norm_weight,
-                            &lin_slot.ssm_state,
-                            &self.scratch.lin_normed,
-                            hk,
-                            hv,
-                            dk,
-                            eps,
-                        );
+                        if use_sigmoid_delta_gate {
+                            batch.encode_gated_delta_decode_fused_sigmoid(
+                                &self.scratch.lin_q,
+                                &self.scratch.lin_k,
+                                &self.scratch.lin_v,
+                                &self.scratch.lin_z,
+                                &self.scratch.lin_a,
+                                &self.scratch.lin_b,
+                                &lin.a_log,
+                                &lin.dt_bias,
+                                &lin.norm_weight,
+                                &lin_slot.ssm_state,
+                                &self.scratch.lin_normed,
+                                hk,
+                                hv,
+                                dk,
+                                eps,
+                            );
+                        } else {
+                            batch.encode_gated_delta_decode_fused(
+                                &self.scratch.lin_q,
+                                &self.scratch.lin_k,
+                                &self.scratch.lin_v,
+                                &self.scratch.lin_z,
+                                &self.scratch.lin_a,
+                                &self.scratch.lin_b,
+                                &lin.a_log,
+                                &lin.dt_bias,
+                                &lin.norm_weight,
+                                &lin_slot.ssm_state,
+                                &self.scratch.lin_normed,
+                                hk,
+                                hv,
+                                dk,
+                                eps,
+                            );
+                        }
                         batch.barrier();
                     } else {
                         batch.encode_l2_norm_qk_deltanet(
@@ -1049,16 +1466,29 @@ impl Qwen35MetalModel {
                         );
                         batch.barrier();
 
-                        batch.encode_rms_norm_gated_silu(
-                            &self.scratch.lin_y,
-                            &self.scratch.lin_z,
-                            &lin.norm_weight,
-                            &self.scratch.lin_normed,
-                            seq_len,
-                            hv,
-                            dv,
-                            eps,
-                        );
+                        if use_sigmoid_delta_gate {
+                            batch.encode_rms_norm_gated_sigmoid(
+                                &self.scratch.lin_y,
+                                &self.scratch.lin_z,
+                                &lin.norm_weight,
+                                &self.scratch.lin_normed,
+                                seq_len,
+                                hv,
+                                dv,
+                                eps,
+                            );
+                        } else {
+                            batch.encode_rms_norm_gated_silu(
+                                &self.scratch.lin_y,
+                                &self.scratch.lin_z,
+                                &lin.norm_weight,
+                                &self.scratch.lin_normed,
+                                seq_len,
+                                hv,
+                                dv,
+                                eps,
+                            );
+                        }
                         batch.barrier();
                     }
 
@@ -1074,16 +1504,17 @@ impl Qwen35MetalModel {
                 }
                 AttnBranch::Full(fa) => {
                     let kv_slot = state.full_kv[l_idx].as_ref().unwrap();
-                    let q_target = if self.config.attn_output_gate {
+                    let q_target = if attn_output_gate {
                         &self.scratch.q_and_gate
                     } else {
                         &self.scratch.q_full
                     };
-                    if seq_len == 1
+                    if !is_qwen4
+                        && seq_len == 1
                         && !pending_residual
                         && batch.try_encode_qmv_qkv_rms(
                             &self.scratch.hidden,
-                            &layer.input_layernorm,
+                            layer.input_layernorm.as_ref().unwrap(),
                             eps,
                             &fa.q_proj,
                             None,
@@ -1098,28 +1529,31 @@ impl Qwen35MetalModel {
                     {
                         // Fused RMSNorm + FullAttn QKV in ONE dispatch!
                     } else {
-                        if !pending_residual {
-                            batch.encode_rms_norm(
-                                &self.scratch.hidden,
-                                0,
-                                &layer.input_layernorm,
-                                &self.scratch.normed,
-                                seq_len,
-                                h,
-                                eps,
-                            );
-                        } else {
-                            batch.encode_rms_norm_residual(
-                                &self.scratch.hidden,
-                                &self.scratch.proj_out,
-                                &layer.input_layernorm,
-                                &self.scratch.normed,
-                                seq_len,
-                                h,
-                                eps,
-                            );
+                        if !is_qwen4 {
+                            let in_norm = layer.input_layernorm.as_ref().unwrap();
+                            if !pending_residual {
+                                batch.encode_rms_norm(
+                                    &self.scratch.hidden,
+                                    0,
+                                    in_norm,
+                                    &self.scratch.normed,
+                                    seq_len,
+                                    h,
+                                    eps,
+                                );
+                            } else {
+                                batch.encode_rms_norm_residual(
+                                    &self.scratch.hidden,
+                                    &self.scratch.proj_out,
+                                    in_norm,
+                                    &self.scratch.normed,
+                                    seq_len,
+                                    h,
+                                    eps,
+                                );
+                            }
+                            batch.barrier();
                         }
-                        batch.barrier();
 
                         if !(seq_len == 1
                             && batch.try_encode_qmv_qkv(
@@ -1161,6 +1595,18 @@ impl Qwen35MetalModel {
                             );
                         }
                     }
+                    // Qwen 4 QSA Indexer projection (can overlap with QKV!)
+                    if let Some(indexer) = &fa.indexer {
+                        let q4s = self.scratch.q4.as_ref().expect("q4 scratch");
+                        batch.encode_linear_with_scratch(
+                            &self.scratch.normed,
+                            seq_len,
+                            &indexer.index_qk_proj,
+                            None,
+                            &q4s.qsa_qk,
+                            dq_scratch,
+                        );
+                    }
                     batch.barrier();
 
                     let pos_buf = if pos_buf_is_dec {
@@ -1169,9 +1615,7 @@ impl Qwen35MetalModel {
                         &self.scratch.position_ids
                     };
 
-                    if self.config.attn_output_gate && head_dim <= 256 {
-                        // Fused Split(Q,Gate)+RMSNorm(Q)+M-RoPE(Q) and RMSNorm(K)+M-RoPE(K)+KVWrite
-                        // in parallel before ONE single barrier (eliminates 3 dispatches + 2 barriers per full layer!)
+                    if attn_output_gate && head_dim <= 256 {
                         batch.encode_q_split_norm_mrope(
                             &self.scratch.q_and_gate,
                             &fa.q_norm,
@@ -1207,7 +1651,7 @@ impl Qwen35MetalModel {
                         );
                         batch.barrier();
                     } else {
-                        if self.config.attn_output_gate {
+                        if attn_output_gate {
                             batch.encode_split_q_and_gate(
                                 &self.scratch.q_and_gate,
                                 &self.scratch.q_full,
@@ -1265,39 +1709,105 @@ impl Qwen35MetalModel {
                         batch.barrier();
                     }
 
-                    // Causal GQA Attention (head_dim=256 supported in both FlashAttn-2 & Split-KV!)
-                    if seq_len == 1 && start_pos + 1 > 64 {
-                        batch.encode_sdpa_decode_splitkv(
-                            &self.scratch.q_full,
-                            &kv_slot.k,
-                            &kv_slot.v,
-                            &self.scratch.sdpa_m,
-                            &self.scratch.sdpa_l,
-                            &self.scratch.sdpa_o,
-                            &self.scratch.attn_out,
-                            n_heads,
-                            n_kv,
-                            head_dim,
-                            start_pos,
-                            max_seq_len,
-                        );
-                    } else {
-                        batch.encode_sdpa_causal(
-                            &self.scratch.q_full,
-                            &kv_slot.k,
-                            &kv_slot.v,
-                            &self.scratch.attn_out,
-                            n_heads,
-                            n_kv,
-                            head_dim,
-                            start_pos,
+                    // Update QSA Indexer cache (always warm in case context exceeds indexer_budget)
+                    let mut ran_sparse_sdpa = false;
+                    if let (Some(indexer), Some(idx_raw_k), Some(idx_block_k)) =
+                        (&fa.indexer, &kv_slot.idx_raw_k, &kv_slot.idx_block_k)
+                    {
+                        let q4s = self.scratch.q4.as_ref().expect("q4 scratch");
+                        let r = self.config.indexer_compress_ratio.max(1);
+                        batch.encode_q4_qsa_update_cache(
+                            &q4s.qsa_qk,
+                            &indexer.q_layernorm,
+                            &indexer.k_layernorm,
+                            &self.inv_freq,
+                            idx_raw_k,
+                            idx_block_k,
+                            &q4s.qsa_q_f32,
                             seq_len,
+                            start_pos,
+                            self.config.indexer_n_heads,
+                            self.config.indexer_head_dim,
+                            rotary_dim,
+                            r,
                             max_seq_len,
+                            eps,
                         );
+                        batch.barrier();
+
+                        if use_qsa_sparse {
+                            let n_blocks = kv_len_after / r;
+                            let block_topk = (self.config.indexer_budget / r).min(n_blocks);
+                            let scores_buf = q4s.qsa_scores.as_ref().expect("qsa_scores");
+                            let sel_buf = q4s.qsa_sel_blocks.as_ref().expect("qsa_sel_blocks");
+                            batch.encode_q4_qsa_select_topk(
+                                &q4s.qsa_q_f32,
+                                idx_block_k,
+                                scores_buf,
+                                sel_buf,
+                                seq_len,
+                                start_pos,
+                                self.config.indexer_n_heads,
+                                self.config.indexer_head_dim,
+                                r,
+                                n_blocks,
+                                block_topk,
+                            );
+                            batch.barrier();
+                            batch.encode_q4_sdpa_sparse_indexed(
+                                &self.scratch.q_full,
+                                &kv_slot.k,
+                                &kv_slot.v,
+                                sel_buf,
+                                &self.scratch.attn_out,
+                                n_heads,
+                                n_kv,
+                                head_dim,
+                                start_pos,
+                                seq_len,
+                                max_seq_len,
+                                block_topk + 1,
+                                r,
+                            );
+                            ran_sparse_sdpa = true;
+                        }
+                    }
+
+                    // Causal GQA Attention (when below QSA budget or non-Qwen4)
+                    if !ran_sparse_sdpa {
+                        if seq_len == 1 && start_pos + 1 > 64 {
+                            batch.encode_sdpa_decode_splitkv(
+                                &self.scratch.q_full,
+                                &kv_slot.k,
+                                &kv_slot.v,
+                                &self.scratch.sdpa_m,
+                                &self.scratch.sdpa_l,
+                                &self.scratch.sdpa_o,
+                                &self.scratch.attn_out,
+                                n_heads,
+                                n_kv,
+                                head_dim,
+                                start_pos,
+                                max_seq_len,
+                            );
+                        } else {
+                            batch.encode_sdpa_causal(
+                                &self.scratch.q_full,
+                                &kv_slot.k,
+                                &kv_slot.v,
+                                &self.scratch.attn_out,
+                                n_heads,
+                                n_kv,
+                                head_dim,
+                                start_pos,
+                                seq_len,
+                                max_seq_len,
+                            );
+                        }
                     }
                     batch.barrier();
 
-                    if self.config.attn_output_gate {
+                    if attn_output_gate {
                         batch.encode_mul_sigmoid_inplace(
                             &self.scratch.attn_out,
                             &self.scratch.attn_gate,
@@ -1318,17 +1828,25 @@ impl Qwen35MetalModel {
                 }
             }
 
-            // 2b. Fused Residual Add + Post-Attention RMSNorm
-            batch.encode_rms_norm_residual(
-                &self.scratch.hidden,
-                &self.scratch.proj_out,
-                &layer.post_attention_layernorm,
-                &self.scratch.normed,
-                seq_len,
-                h,
-                eps,
-            );
-            batch.barrier();
+            // 2b. Residual Inject / Post-Attention Norm + MLP Hyper-Connection
+            if is_qwen4 {
+                let q4s = self.scratch.q4.as_ref().expect("q4 scratch");
+                batch.encode_q4_hc_inject_add(&q4s.hyper, &self.scratch.proj_out, &q4s.hc_inject, seq_len, hc, h);
+                batch.barrier();
+                let mlp_hcw = layer.mlp_hc.as_ref().expect("mlp_hc");
+                encode_q4_hc_mix(&batch, &q4s.hyper, 0, mlp_hcw, q4s, &self.scratch.normed, seq_len, hc, h, hc_lowrank, eps, dq_scratch);
+            } else {
+                batch.encode_rms_norm_residual(
+                    &self.scratch.hidden,
+                    &self.scratch.proj_out,
+                    layer.post_attention_layernorm.as_ref().unwrap(),
+                    &self.scratch.normed,
+                    seq_len,
+                    h,
+                    eps,
+                );
+                batch.barrier();
+            }
 
             // 2c. MLP Branch: 256-Expert Sparse MoE + Shared Expert OR Dense SwiGLU
             match &layer.mlp {
@@ -1467,7 +1985,8 @@ impl Qwen35MetalModel {
 
                         // Fused MoE down projection + weighted top-k sum + sigmoid-gated shared expert add
                         // (+ in-place residual add into `hidden` on decode so next layer fuses RMSNorm!)
-                        if seq_len == 1
+                        if !is_qwen4
+                            && seq_len == 1
                             && batch.try_encode_moe_q4_down_weighted_add_shared_res(
                                 &self.scratch.moe_hidden,
                                 &self.scratch.topk_ids,
@@ -1544,16 +2063,55 @@ impl Qwen35MetalModel {
                     batch.barrier();
                 }
             }
+
+            if is_qwen4 {
+                let q4s = self.scratch.q4.as_ref().expect("q4 scratch");
+                batch.encode_q4_hc_inject_add(&q4s.hyper, &self.scratch.proj_out, &q4s.hc_inject, seq_len, hc, h);
+                batch.barrier();
+                pending_residual = false;
+            }
         }
 
-        // 3 & 4. Final RMSNorm + LM Head: fused persistent RMSNorm + LM-Head + Argmax on decode!
+        // 3 & 4. Final Norm / Qwen4 Hyper-Connection Mixer + LM Head
         let head = self.lm_head.as_ref().unwrap_or(&self.embed_tokens);
-        if seq_len == 1
+        if is_qwen4 {
+            let q4s = self.scratch.q4.as_ref().expect("q4 scratch");
+            let mixer = self.hc_mixer.as_ref().expect("hc_mixer");
+            let last_byte_off = (seq_len - 1) * hc * h * 2;
+            encode_q4_hc_mix(&batch, &q4s.hyper, last_byte_off, mixer, q4s, &self.scratch.normed, 1, hc, h, hc_lowrank, eps, None);
+
+            if run_gpu_argmax
+                && batch.try_encode_qmv_lm_head_argmax(
+                    &self.scratch.normed,
+                    head,
+                    &self.scratch.argmax_vals,
+                    &self.scratch.argmax_idxs,
+                    &self.scratch.argmax_out,
+                    gpu_out_slot * 4,
+                )
+            {
+                // Fused LM-Head + Argmax wrote winning token directly!
+            } else {
+                batch.encode_linear_f32out(&self.scratch.normed, 1, head, None, &self.scratch.logits);
+                if run_gpu_argmax {
+                    batch.barrier();
+                    batch.encode_argmax_at_offset(
+                        &self.scratch.logits,
+                        &self.scratch.argmax_vals,
+                        &self.scratch.argmax_idxs,
+                        &self.scratch.argmax_out,
+                        gpu_out_slot * 4,
+                        1,
+                        self.config.vocab_size,
+                    );
+                }
+            }
+        } else if seq_len == 1
             && !pending_residual
             && run_gpu_argmax
             && batch.try_encode_qmv_lm_head_argmax_rms(
                 &self.scratch.hidden,
-                &self.final_norm,
+                self.final_norm.as_ref().unwrap(),
                 eps,
                 head,
                 &self.scratch.argmax_vals,
@@ -1564,12 +2122,13 @@ impl Qwen35MetalModel {
         {
             // Fused Final RMSNorm + LM-Head + Argmax wrote winning token directly!
         } else {
+            let fnorm = self.final_norm.as_ref().unwrap();
             if seq_len == 1 {
                 if pending_residual {
                     batch.encode_rms_norm_residual(
                         &self.scratch.hidden,
                         &self.scratch.proj_out,
-                        &self.final_norm,
+                        fnorm,
                         &self.scratch.normed,
                         1,
                         h,
@@ -1579,7 +2138,7 @@ impl Qwen35MetalModel {
                     batch.encode_rms_norm(
                         &self.scratch.hidden,
                         0,
-                        &self.final_norm,
+                        fnorm,
                         &self.scratch.normed,
                         1,
                         h,
@@ -1595,7 +2154,7 @@ impl Qwen35MetalModel {
                 batch.encode_rms_norm(
                     &self.scratch.hidden,
                     last_offset,
-                    &self.final_norm,
+                    fnorm,
                     &self.scratch.normed,
                     1,
                     h,
@@ -2031,7 +2590,7 @@ impl Qwen35MetalModel {
 
         let mut generated = 0usize;
         let t_decode = Instant::now();
-        if greedy {
+        if greedy && !self.has_ple {
             let next_tok = next_tok_opt.unwrap();
             // Zero-bubble double-buffered async GPU pipelined decode!
             // `next_tok` is already resident in `scratch.argmax_out[0]` on GPU.
@@ -2116,13 +2675,17 @@ impl Qwen35MetalModel {
 
                 let pos = state.seq_len as i32 + state.rope_delta;
                 let dec_pos = [pos, pos, pos];
-                let _ = self.forward_step(&[next_tok], &dec_pos, None, state, false)?;
+                let raw_next = self.forward_step(&[next_tok], &dec_pos, None, state, greedy)?;
                 state_tokens.push(next_tok);
-                let logits = &self.scratch.logits.as_f32_slice()[..self.config.vocab_size];
-                next_tok_opt = if let Some(picker) = logit_picker.as_deref_mut() {
-                    picker(logits)
+                next_tok_opt = if greedy {
+                    Some(raw_next)
                 } else {
-                    Some(sample_token(logits, temperature, top_p, &mut rng))
+                    let logits = &self.scratch.logits.as_f32_slice()[..self.config.vocab_size];
+                    if let Some(picker) = logit_picker.as_deref_mut() {
+                        picker(logits)
+                    } else {
+                        Some(sample_token(logits, temperature, top_p, &mut rng))
+                    }
                 };
             }
         }
@@ -2168,6 +2731,61 @@ impl Qwen35MetalModel {
             state_tokens,
         ))
     }
+}
+
+fn encode_q4_hc_mix(
+    batch: &mllm_core::metal::MetalBatch<'_>,
+    hyper: &MetalBuffer,
+    hyper_byte_offset: usize,
+    hcw: &HyperConnWeights,
+    q4s: &Qwen4Scratch,
+    out_mixed: &MetalBuffer,
+    seq_len: usize,
+    hc: usize,
+    h: usize,
+    lowrank: usize,
+    eps: f32,
+    dq_scratch: Option<&MetalBuffer>,
+) {
+    batch.encode_q4_group_rms_norm_at_offset(
+        hyper,
+        hyper_byte_offset,
+        &hcw.hc_norm,
+        &q4s.hc_normed,
+        seq_len,
+        hc,
+        h,
+        eps,
+    );
+    batch.barrier();
+    batch.encode_linear_with_scratch(&q4s.hc_normed, seq_len, &hcw.down, None, &q4s.hc_down, dq_scratch);
+    batch.barrier();
+    batch.encode_q4_hc_silu_div_and_inject(
+        &q4s.hc_down,
+        &q4s.hc_mid,
+        &q4s.hc_inject,
+        seq_len,
+        lowrank,
+        hc,
+        hcw.use_combine,
+    );
+    batch.barrier();
+    if !(seq_len == 1
+        && batch.try_encode_q4_hc_up_sigmoid_mix_q6(
+            &q4s.hc_mid,
+            &q4s.hc_normed,
+            &hcw.up,
+            out_mixed,
+            hc,
+            h,
+            lowrank,
+        ))
+    {
+        batch.encode_linear_with_scratch(&q4s.hc_mid, seq_len, &hcw.up, None, &q4s.hc_up, dq_scratch);
+        batch.barrier();
+        batch.encode_q4_hc_sigmoid_mix_mean(&q4s.hc_up, &q4s.hc_normed, out_mixed, seq_len, hc, h);
+    }
+    batch.barrier();
 }
 
 fn build_text_mrope_positions(start_pos: usize, len: usize) -> Vec<i32> {

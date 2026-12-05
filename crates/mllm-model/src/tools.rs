@@ -437,10 +437,17 @@ pub fn format_qwen_chat(
                 sys_body.push('\n');
             }
         }
-        sys_body.push_str(
-            "</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n\
-             <tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
-        );
+        if model_type.starts_with("qwen4") {
+            sys_body.push_str(
+                "</tools>\n\nIf you choose to call a function, use exactly this format:\n\
+                 <tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>",
+            );
+        } else {
+            sys_body.push_str(
+                "</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n\
+                 <tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
+            );
+        }
     }
 
     let sys_prefix = if !sys_body.is_empty() {
@@ -453,9 +460,15 @@ pub fn format_qwen_chat(
 
     for msg in &messages[start_idx..] {
         if msg.role == "tool" {
-            s.push_str("<|im_start|>user\n<tool_response>\n");
-            s.push_str(&msg.content);
-            s.push_str("\n</tool_response><|im_end|>\n");
+            if model_type.starts_with("qwen4") {
+                s.push_str("<|im_start|>tool\n");
+                s.push_str(&msg.content);
+                s.push_str("\n<|im_end|>\n");
+            } else {
+                s.push_str("<|im_start|>user\n<tool_response>\n");
+                s.push_str(&msg.content);
+                s.push_str("\n</tool_response><|im_end|>\n");
+            }
         } else {
             s.push_str("<|im_start|>");
             s.push_str(&msg.role);
@@ -482,7 +495,9 @@ pub fn format_qwen_chat(
     }
 
     s.push_str("<|im_start|>assistant\n");
-    if model_type.starts_with("qwen3") && !enable_thinking {
+    if model_type.starts_with("qwen4") && !enable_thinking {
+        s.push_str("<think></think>");
+    } else if model_type.starts_with("qwen3") && !enable_thinking {
         s.push_str("<think>\n\n</think>\n\n");
     }
     (s, sys_prefix)
@@ -809,31 +824,17 @@ fn parse_qwen_output(raw: &str, call_id_seed: u64) -> ParsedCompletion {
         }
 
         if let Some(after_tc) = rest.strip_prefix("<tool_call>") {
-            if let Some(end) = after_tc.find("</tool_call>") {
-                let body = after_tc[..end].trim();
-                if let Ok(val) = serde_json::from_str::<Value>(body)
-                    && let Some(name) = val.get("name").and_then(|v| v.as_str())
-                {
-                    let args = match val.get("arguments") {
-                        Some(Value::String(s)) => s.clone(),
-                        Some(other) => other.to_string(),
-                        None => "{}".to_string(),
-                    };
-                    tool_calls.push(ToolCall {
-                        id: format!("call_{call_id_seed}_{call_idx}"),
-                        call_type: "function".to_string(),
-                        function: FunctionCall {
-                            name: name.to_string(),
-                            arguments: args,
-                        },
-                    });
-                    call_idx += 1;
-                }
-                rest = &after_tc[end + "</tool_call>".len()..];
-                continue;
+            let (body, next_rest) = if let Some(end) = after_tc.find("</tool_call>") {
+                (after_tc[..end].trim(), &after_tc[end + "</tool_call>".len()..])
             } else {
-                break;
+                (after_tc.trim(), "")
+            };
+            if let Some(tc) = parse_qwen_single_tool_call(body, call_id_seed, call_idx) {
+                tool_calls.push(tc);
+                call_idx += 1;
             }
+            rest = next_rest;
+            continue;
         }
 
         let next_th = rest.find("<think>").unwrap_or(rest.len());
@@ -865,6 +866,38 @@ fn parse_qwen_output(raw: &str, call_id_seed: u64) -> ParsedCompletion {
         reasoning_content,
         tool_calls,
     }
+}
+
+fn parse_qwen_xml_tool_call(body: &str, seed: u64, idx: u64) -> Option<ToolCall> {
+    let fn_start = body.find("<function=")?;
+    let after_eq = &body[fn_start + "<function=".len()..];
+    let gt = after_eq.find('>')?;
+    let name = after_eq[..gt].trim().to_string();
+    let mut rest = &after_eq[gt + 1..];
+    if let Some(fn_end) = rest.find("</function>") {
+        rest = &rest[..fn_end];
+    }
+    let mut map = serde_json::Map::new();
+    while let Some(p_start) = rest.find("<parameter=") {
+        let after_p = &rest[p_start + "<parameter=".len()..];
+        let p_gt = after_p.find('>')?;
+        let key = after_p[..p_gt].trim().to_string();
+        let after_val = &after_p[p_gt + 1..];
+        let p_end = after_val.find("</parameter>")?;
+        let raw_val = after_val[..p_end].trim();
+        let val = serde_json::from_str::<Value>(raw_val)
+            .unwrap_or_else(|_| Value::String(raw_val.to_string()));
+        map.insert(key, val);
+        rest = &after_val[p_end + "</parameter>".len()..];
+    }
+    Some(ToolCall {
+        id: format!("call_{seed}_{idx}"),
+        call_type: "function".to_string(),
+        function: FunctionCall {
+            name,
+            arguments: Value::Object(map).to_string(),
+        },
+    })
 }
 
 /// Incremental streaming output event for SSE `/v1/chat/completions` (`stream: true`).
@@ -1056,21 +1089,24 @@ fn longest_suffix_prefix_len(s: &str, tags: &[&str]) -> usize {
 }
 
 fn parse_qwen_single_tool_call(body: &str, seed: u64, idx: u64) -> Option<ToolCall> {
-    let val = serde_json::from_str::<Value>(body).ok()?;
-    let name = val.get("name").and_then(|v| v.as_str())?;
-    let args = match val.get("arguments") {
-        Some(Value::String(s)) => s.clone(),
-        Some(other) => other.to_string(),
-        None => "{}".to_string(),
-    };
-    Some(ToolCall {
-        id: format!("call_{seed}_{idx}"),
-        call_type: "function".to_string(),
-        function: FunctionCall {
-            name: name.to_string(),
-            arguments: args,
-        },
-    })
+    if let Ok(val) = serde_json::from_str::<Value>(body)
+        && let Some(name) = val.get("name").and_then(|v| v.as_str())
+    {
+        let args = match val.get("arguments") {
+            Some(Value::String(s)) => s.clone(),
+            Some(other) => other.to_string(),
+            None => "{}".to_string(),
+        };
+        return Some(ToolCall {
+            id: format!("call_{seed}_{idx}"),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: name.to_string(),
+                arguments: args,
+            },
+        });
+    }
+    parse_qwen_xml_tool_call(body, seed, idx)
 }
 
 /// Checks if `accumulated` ends with or contains any stop sequence; if so returns the
