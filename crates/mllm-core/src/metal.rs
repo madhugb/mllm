@@ -10,10 +10,10 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBarrierScope, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
-    MTLComputeCommandEncoder, MTLComputePipelineDescriptor, MTLComputePipelineState,
-    MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLEvent, MTLLibrary,
-    MTLPipelineOption, MTLResourceOptions, MTLSize,
+    MTLBarrierScope, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder,
+    MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineDescriptor,
+    MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLEvent,
+    MTLLibrary, MTLPipelineOption, MTLResourceOptions, MTLSize,
 };
 
 use crate::dtype::DType;
@@ -235,6 +235,17 @@ impl MetalBuffer {
         let base = self.raw.contents().as_ptr() as *mut u8;
         unsafe {
             std::ptr::write_bytes(base.add(self.offset), 0, self.len);
+        }
+    }
+
+    #[inline]
+    pub fn copy_from_offset(&mut self, src: &MetalBuffer, src_byte_offset: usize, byte_len: usize) {
+        assert!(byte_len <= self.len);
+        assert!(src_byte_offset + byte_len <= src.len);
+        let src_ptr = unsafe { (src.raw.contents().as_ptr() as *const u8).add(src.offset + src_byte_offset) };
+        let dst_ptr = unsafe { (self.raw.contents().as_ptr() as *mut u8).add(self.offset) };
+        unsafe {
+            std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, byte_len);
         }
     }
 
@@ -1632,6 +1643,42 @@ impl MetalContext {
             encoder,
             is_serial: false,
         })
+    }
+
+    /// Copies a list of `(src, src_offset, dst, dst_offset, byte_len)` slices on GPU
+    /// using a single `MTLBlitCommandEncoder` (250+ GB/s on Apple Silicon vs ~50 GB/s CPU memcpy!).
+    pub fn blit_copy_many(
+        &self,
+        copies: &[(&MetalBuffer, usize, &MetalBuffer, usize, usize)],
+    ) -> Result<()> {
+        if copies.is_empty() {
+            return Ok(());
+        }
+        let cmd_buf = self
+            .queue
+            .commandBufferWithUnretainedReferences()
+            .ok_or_else(|| CoreError::Metal("failed to create MTLCommandBuffer for blit".into()))?;
+        let blit = cmd_buf
+            .blitCommandEncoder()
+            .ok_or_else(|| CoreError::Metal("failed to create MTLBlitCommandEncoder".into()))?;
+        for &(src, src_off, dst, dst_off, len) in copies {
+            if len == 0 {
+                continue;
+            }
+            unsafe {
+                blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                    &src.raw,
+                    src.offset + src_off,
+                    &dst.raw,
+                    dst.offset + dst_off,
+                    len,
+                );
+            }
+        }
+        blit.endEncoding();
+        cmd_buf.commit();
+        cmd_buf.waitUntilCompleted();
+        Ok(())
     }
 
     /// Starts a serial compute command buffer (`MTLDispatchType::Serial`) for sequential decode passes.
@@ -3518,14 +3565,14 @@ impl<'a> MetalBatch<'a> {
                 }
 
                 #[cfg(mllm_metal4)]
-                if *bits == 6
+                if (*bits == 6 || *bits == 8)
                     && seq_len >= 16
                     && in_features.is_multiple_of(64)
                     && *scale_is_bf16 == *bias_is_bf16
                     && let Some(scratch) = dequant_scratch
                     && scratch.len >= 16 * 1024 * 1024
                 {
-                    // 6-bit Metal 4 Prefill: L2-chunked dequant_q6_to_f16 -> gemm_f16_m4 Neural Accelerator!
+                    // 6-bit / 8-bit Metal 4 Prefill: L2-chunked dequant_q{6,8}_to_f16 -> gemm_f16_m4 Neural Accelerator!
                     // Supports arbitrary out_features (e.g. Qwen4 260-row HC down, 32-row DeltaNet a/b, 1-row gate).
                     #[repr(C)]
                     #[derive(Clone, Copy)]
@@ -3537,10 +3584,11 @@ impl<'a> MetalBatch<'a> {
                     let max_rows = (scratch.len / row_bytes) & !127usize;
                     let chunk_n = (*out_features).min(max_rows.max(64)).max(1);
                     let n_strips = out_features.div_ceil(chunk_n);
-                    let dq_pipe = if *scale_is_bf16 != 0 {
-                        self.ctx.lazy_pso("dequant_q6_to_f16_bf16")
-                    } else {
-                        self.ctx.lazy_pso("dequant_q6_to_f16")
+                    let dq_pipe = match (*bits, *scale_is_bf16 != 0) {
+                        (6, true) => self.ctx.lazy_pso("dequant_q6_to_f16_bf16"),
+                        (6, false) => self.ctx.lazy_pso("dequant_q6_to_f16"),
+                        (_, true) => self.ctx.lazy_pso("dequant_q8_to_f16_bf16"),
+                        (_, false) => self.ctx.lazy_pso("dequant_q8_to_f16"),
                     };
                     let chunks_per_row = *in_features / 16;
 
@@ -3909,63 +3957,152 @@ impl<'a> MetalBatch<'a> {
                         );
                     }
                 } else if *bits == 6 {
-                    let pipe = match (*scale_is_bf16 != 0, out_f32) {
-                        (false, false) => self.ctx.lazy_pso("qmv_mlx_q6"),
-                        (true, false) => self.ctx.lazy_pso("qmv_mlx_q6_bf16"),
-                        (false, true) => self.ctx.lazy_pso("qmv_mlx_q6_f32out"),
-                        (true, true) => self.ctx.lazy_pso("qmv_mlx_q6_bf16_f32out"),
-                    };
-                    self.encoder.setComputePipelineState(&pipe);
-                    self.set_buf(x, 0);
-                    self.set_buf(weight, 1);
-                    self.set_buf(scales, 2);
-                    self.set_buf(biases, 3);
-                    self.set_buf(bias_buf, 4);
-                    self.set_buf(out, 5);
-                    self.set_bytes(&params, 6);
-
-                    let simds_per_tg = 4usize;
-                    let rows_per_tg = simds_per_tg * 2;
-                    self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
-                        MTLSize {
-                            width: out_features.div_ceil(rows_per_tg),
-                            height: seq_len,
-                            depth: 1,
-                        },
-                        MTLSize {
-                            width: simds_per_tg * 32,
-                            height: 1,
-                            depth: 1,
-                        },
-                    );
-                } else {
-                    let pipe = if out_f32 {
-                        self.ctx.lazy_pso("qmv_mlx_q8_f32out")
+                    if (2..=8).contains(&seq_len)
+                        && in_features.is_multiple_of(16)
+                        && *scale_is_bf16 == *bias_is_bf16
+                    {
+                        let use_s2_2r = seq_len == 2 && *out_features >= 128;
+                        let pipe = if use_s2_2r {
+                            match (*scale_is_bf16 != 0, out_f32) {
+                                (false, false) => self.ctx.lazy_pso("qmm_mlx_q6_s2_2r"),
+                                (true, false) => self.ctx.lazy_pso("qmm_mlx_q6_s2_2r_bf16"),
+                                (false, true) => self.ctx.lazy_pso("qmm_mlx_q6_s2_2r_f32out"),
+                                (true, true) => self.ctx.lazy_pso("qmm_mlx_q6_s2_2r_bf16_f32out"),
+                            }
+                        } else {
+                            match (seq_len, *scale_is_bf16 != 0, out_f32) {
+                                (2, false, false) => self.ctx.lazy_pso("qmm_mlx_q6_s2"),
+                                (2, true, false) => self.ctx.lazy_pso("qmm_mlx_q6_s2_bf16"),
+                                (2, false, true) => self.ctx.lazy_pso("qmm_mlx_q6_s2_f32out"),
+                                (2, true, true) => self.ctx.lazy_pso("qmm_mlx_q6_s2_bf16_f32out"),
+                                (3, false, false) => self.ctx.lazy_pso("qmm_mlx_q6_s3"),
+                                (3, true, false) => self.ctx.lazy_pso("qmm_mlx_q6_s3_bf16"),
+                                (3, false, true) => self.ctx.lazy_pso("qmm_mlx_q6_s3_f32out"),
+                                (3, true, true) => self.ctx.lazy_pso("qmm_mlx_q6_s3_bf16_f32out"),
+                                (4, false, false) => self.ctx.lazy_pso("qmm_mlx_q6_s4"),
+                                (4, true, false) => self.ctx.lazy_pso("qmm_mlx_q6_s4_bf16"),
+                                (4, false, true) => self.ctx.lazy_pso("qmm_mlx_q6_s4_f32out"),
+                                (4, true, true) => self.ctx.lazy_pso("qmm_mlx_q6_s4_bf16_f32out"),
+                                (_, false, false) => self.ctx.lazy_pso("qmm_mlx_q6_small"),
+                                (_, true, false) => self.ctx.lazy_pso("qmm_mlx_q6_small_bf16"),
+                                (_, false, true) => self.ctx.lazy_pso("qmm_mlx_q6_small_f32out"),
+                                (_, true, true) => self.ctx.lazy_pso("qmm_mlx_q6_small_bf16_f32out"),
+                            }
+                        };
+                        self.encoder.setComputePipelineState(&pipe);
+                        self.set_buf(x, 0);
+                        self.set_buf(weight, 1);
+                        self.set_buf(scales, 2);
+                        self.set_buf(biases, 3);
+                        self.set_buf(bias_buf, 4);
+                        self.set_buf(out, 5);
+                        self.set_bytes(&params, 6);
+                        let simds_per_tg = 4usize;
+                        let rows_per_tg = if use_s2_2r { simds_per_tg * 2 } else { simds_per_tg };
+                        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                            MTLSize {
+                                width: out_features.div_ceil(rows_per_tg),
+                                height: 1,
+                                depth: 1,
+                            },
+                            MTLSize {
+                                width: simds_per_tg * 32,
+                                height: 1,
+                                depth: 1,
+                            },
+                        );
                     } else {
-                        self.ctx.lazy_pso("qmv_mlx_q8")
-                    };
-                    self.encoder.setComputePipelineState(&pipe);
-                    self.set_buf(x, 0);
-                    self.set_buf(weight, 1);
-                    self.set_buf(scales, 2);
-                    self.set_buf(biases, 3);
-                    self.set_buf(bias_buf, 4);
-                    self.set_buf(out, 5);
-                    self.set_bytes(&params, 6);
+                        let pipe = match (*scale_is_bf16 != 0, out_f32) {
+                            (false, false) => self.ctx.lazy_pso("qmv_mlx_q6"),
+                            (true, false) => self.ctx.lazy_pso("qmv_mlx_q6_bf16"),
+                            (false, true) => self.ctx.lazy_pso("qmv_mlx_q6_f32out"),
+                            (true, true) => self.ctx.lazy_pso("qmv_mlx_q6_bf16_f32out"),
+                        };
+                        self.encoder.setComputePipelineState(&pipe);
+                        self.set_buf(x, 0);
+                        self.set_buf(weight, 1);
+                        self.set_buf(scales, 2);
+                        self.set_buf(biases, 3);
+                        self.set_buf(bias_buf, 4);
+                        self.set_buf(out, 5);
+                        self.set_bytes(&params, 6);
 
-                    let simds_per_tg = 4usize;
-                    self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
-                        MTLSize {
-                            width: out_features.div_ceil(simds_per_tg),
-                            height: seq_len,
-                            depth: 1,
-                        },
-                        MTLSize {
-                            width: simds_per_tg * 32,
-                            height: 1,
-                            depth: 1,
-                        },
-                    );
+                        let simds_per_tg = 4usize;
+                        let rows_per_tg = simds_per_tg * 2;
+                        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                            MTLSize {
+                                width: out_features.div_ceil(rows_per_tg),
+                                height: seq_len,
+                                depth: 1,
+                            },
+                            MTLSize {
+                                width: simds_per_tg * 32,
+                                height: 1,
+                                depth: 1,
+                            },
+                        );
+                    }
+                } else {
+                    if (2..=8).contains(&seq_len)
+                        && in_features.is_multiple_of(16)
+                        && *scale_is_bf16 == *bias_is_bf16
+                    {
+                        let pipe = match (*scale_is_bf16 != 0, out_f32) {
+                            (false, false) => self.ctx.lazy_pso("qmm_mlx_q8_small"),
+                            (true, false) => self.ctx.lazy_pso("qmm_mlx_q8_small_bf16"),
+                            (false, true) => self.ctx.lazy_pso("qmm_mlx_q8_small_f32out"),
+                            (true, true) => self.ctx.lazy_pso("qmm_mlx_q8_small_bf16_f32out"),
+                        };
+                        self.encoder.setComputePipelineState(&pipe);
+                        self.set_buf(x, 0);
+                        self.set_buf(weight, 1);
+                        self.set_buf(scales, 2);
+                        self.set_buf(biases, 3);
+                        self.set_buf(bias_buf, 4);
+                        self.set_buf(out, 5);
+                        self.set_bytes(&params, 6);
+                        let simds_per_tg = 4usize;
+                        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                            MTLSize {
+                                width: out_features.div_ceil(simds_per_tg),
+                                height: 1,
+                                depth: 1,
+                            },
+                            MTLSize {
+                                width: simds_per_tg * 32,
+                                height: 1,
+                                depth: 1,
+                            },
+                        );
+                    } else {
+                        let pipe = if out_f32 {
+                            self.ctx.lazy_pso("qmv_mlx_q8_f32out")
+                        } else {
+                            self.ctx.lazy_pso("qmv_mlx_q8")
+                        };
+                        self.encoder.setComputePipelineState(&pipe);
+                        self.set_buf(x, 0);
+                        self.set_buf(weight, 1);
+                        self.set_buf(scales, 2);
+                        self.set_buf(biases, 3);
+                        self.set_buf(bias_buf, 4);
+                        self.set_buf(out, 5);
+                        self.set_bytes(&params, 6);
+
+                        let simds_per_tg = 4usize;
+                        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                            MTLSize {
+                                width: out_features.div_ceil(simds_per_tg),
+                                height: seq_len,
+                                depth: 1,
+                            },
+                            MTLSize {
+                                width: simds_per_tg * 32,
+                                height: 1,
+                                depth: 1,
+                            },
+                        );
+                    }
                 }
             }
             MetalWeightMatrix::Dense {
@@ -4051,6 +4188,21 @@ impl<'a> MetalBatch<'a> {
                         );
                         self.barrier();
                     }
+                    return;
+                }
+                if out_f32 && *dtype_tag == 2 && (2..=4).contains(&seq_len) && in_features.is_multiple_of(4) {
+                    let pipe = self.ctx.lazy_pso("linear_dense_bf16_small_f32out");
+                    self.encoder.setComputePipelineState(&pipe);
+                    self.set_buf(x, 0);
+                    self.set_buf(weight, 1);
+                    self.set_buf(bias_buf, 2);
+                    self.set_buf(out, 3);
+                    self.set_bytes(&params, 4);
+                    let simds_per_tg = 4usize;
+                    self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                        MTLSize { width: out_features.div_ceil(simds_per_tg), height: 1, depth: 1 },
+                        MTLSize { width: simds_per_tg * 32, height: 1, depth: 1 },
+                    );
                     return;
                 }
                 let pipe = if out_f32 {
@@ -4389,6 +4541,89 @@ impl<'a> MetalBatch<'a> {
     /// Persistent Fused LM-Head Q4 QMV + Argmax (writes winning token ID directly into `out_tokens` at `out_byte_offset`).
     /// Eliminates writing & reading 1 MB of FP32 logits during greedy decode!
     #[allow(clippy::too_many_arguments)]
+    /// Multi-token (`seq_len = 2..=4`) fused Q6 LM-Head + GPU Argmax for greedy speculative verify!
+    /// Reads the 413 MB LM head ONCE across all `seq_len` verify tokens and writes `seq_len` u32 tokens.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_encode_qmm_lm_head_argmax_small(
+        &self,
+        x: &MetalBuffer,
+        seq_len: usize,
+        lm_head: &MetalWeightMatrix,
+        partial_vals: &MetalBuffer,
+        partial_idxs: &MetalBuffer,
+        out_tokens: &MetalBuffer,
+    ) -> bool {
+        if !(2..=4).contains(&seq_len) {
+            return false;
+        }
+        let MetalWeightMatrix::Quantized {
+            weight,
+            scales,
+            biases,
+            bits: 6,
+            group_size,
+            out_features,
+            in_features,
+            scale_is_bf16,
+            bias_is_bf16,
+            ..
+        } = lm_head
+        else {
+            return false;
+        };
+        if !in_features.is_multiple_of(16) || *scale_is_bf16 != *bias_is_bf16 {
+            return false;
+        }
+        let num_tgs = 256usize;
+        if partial_vals.len < seq_len * num_tgs * 4
+            || partial_idxs.len < seq_len * num_tgs * 4
+            || out_tokens.len < seq_len * 4
+        {
+            return false;
+        }
+        let params = LinearQuantParams {
+            seq_len: seq_len as u32,
+            out_features: *out_features as u32,
+            in_features: *in_features as u32,
+            group_size: *group_size as u32,
+            bits: 6,
+            scale_is_bf16: *scale_is_bf16,
+            bias_is_bf16: *bias_is_bf16,
+            has_linear_bias: 0,
+        };
+        let pipe = if *scale_is_bf16 != 0 {
+            self.ctx.lazy_pso("qmm_mlx_q6_small_argmax_bf16")
+        } else {
+            self.ctx.lazy_pso("qmm_mlx_q6_small_argmax")
+        };
+        self.encoder.setComputePipelineState(&pipe);
+        self.set_buf(x, 0);
+        self.set_buf(weight, 1);
+        self.set_buf(scales, 2);
+        self.set_buf(biases, 3);
+        self.set_buf(partial_vals, 4);
+        self.set_buf(partial_idxs, 5);
+        self.set_bytes(&params, 6);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize { width: num_tgs, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+        self.barrier();
+
+        let num_partials = num_tgs as u32;
+        let p2 = self.ctx.lazy_pso("argmax_stage2_multi");
+        self.encoder.setComputePipelineState(&p2);
+        self.set_buf(partial_vals, 0);
+        self.set_buf(partial_idxs, 1);
+        self.set_buf(out_tokens, 2);
+        self.set_bytes(&num_partials, 3);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize { width: seq_len, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+        true
+    }
+
     pub fn try_encode_qmv_lm_head_argmax(
         &self,
         x: &MetalBuffer,
@@ -4969,6 +5204,206 @@ impl<'a> MetalBatch<'a> {
     /// Tries to encode fused `out = silu(x @ W_gate^T) * (x @ W_up^T)` for `seq_len == 1`
     /// when both weights are 4-bit MLX quantized with matching group_size & scale dtype.
     /// Returns `true` if fused kernel was encoded, `false` if caller should fall back to separate ops.
+    /// Fused small-batch (`seq_len = 2..=4`) Q6 SwiGLU (`silu(x @ W_gate) * (x @ W_up)`).
+    pub fn try_encode_qmm_swiglu_small(
+        &self,
+        x: &MetalBuffer,
+        seq_len: usize,
+        w_gate: &MetalWeightMatrix,
+        w_up: &MetalWeightMatrix,
+        out: &MetalBuffer,
+    ) -> bool {
+        if !(2..=4).contains(&seq_len) {
+            return false;
+        }
+        let (
+            MetalWeightMatrix::Quantized {
+                weight: wg, scales: sg, biases: bg, bits: 6, group_size: gs_g,
+                out_features: out_g, in_features: in_g, scale_is_bf16: bf_g, bias_is_bf16: bfb_g, ..
+            },
+            MetalWeightMatrix::Quantized {
+                weight: wu, scales: su, biases: bu, bits: 6, group_size: gs_u,
+                out_features: out_u, in_features: in_u, scale_is_bf16: bf_u, bias_is_bf16: bfb_u, ..
+            },
+        ) = (w_gate, w_up)
+        else {
+            return false;
+        };
+        if out_g != out_u || in_g != in_u || gs_g != gs_u || bf_g != bf_u || bf_g != bfb_g || bf_u != bfb_u || !in_g.is_multiple_of(16) {
+            return false;
+        }
+        let params = LinearQuantParams {
+            seq_len: seq_len as u32,
+            out_features: *out_g as u32,
+            in_features: *in_g as u32,
+            group_size: *gs_g as u32,
+            bits: 6,
+            scale_is_bf16: *bf_g,
+            bias_is_bf16: *bf_g,
+            has_linear_bias: 0,
+        };
+        let pipe = if *bf_g != 0 {
+            self.ctx.lazy_pso("qmm_mlx_q6_swiglu_small_bf16")
+        } else {
+            self.ctx.lazy_pso("qmm_mlx_q6_swiglu_small")
+        };
+        self.encoder.setComputePipelineState(&pipe);
+        self.set_buf(x, 0);
+        self.set_buf(wg, 1);
+        self.set_buf(sg, 2);
+        self.set_buf(bg, 3);
+        self.set_buf(wu, 4);
+        self.set_buf(su, 5);
+        self.set_buf(bu, 6);
+        self.set_buf(out, 7);
+        self.set_bytes(&params, 8);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize { width: out_g.div_ceil(4), height: 1, depth: 1 },
+            MTLSize { width: 128, height: 1, depth: 1 },
+        );
+        true
+    }
+
+    /// Expert-coalesced small-batch (`seq_len = 2..=8`) 6-bit MoE routed experts + shared expert add!
+    /// Deduplicates `(tok, k)` routed pairs into unique active experts so every unique expert's
+    /// 2.56 MB weights are read ONCE from DRAM across all tokens that selected it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_encode_moe_q6_small_coalesced(
+        &self,
+        x: &MetalBuffer,
+        topk_ids: &MetalBuffer,
+        topk_weights: &MetalBuffer,
+        coalesce_buf: &MetalBuffer,
+        gate_w: &MetalStackedMoeWeights,
+        up_w: &MetalStackedMoeWeights,
+        down_w: &MetalStackedMoeWeights,
+        moe_hidden: &MetalBuffer,
+        down_slots: &MetalBuffer,
+        shared_out: &MetalBuffer,
+        shared_gate: &MetalBuffer,
+        out: &MetalBuffer,
+        seq_len: usize,
+        top_k: usize,
+    ) -> bool {
+        if !(2..=8).contains(&seq_len)
+            || seq_len * top_k > 64
+            || gate_w.bits != 6
+            || up_w.bits != 6
+            || down_w.bits != 6
+            || !gate_w.in_features.is_multiple_of(16)
+            || !down_w.in_features.is_multiple_of(16)
+            || coalesce_buf.len < 641 * 4
+        {
+            return false;
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct MoeLinearParams {
+            seq_len: u32,
+            top_k: u32,
+            out_features: u32,
+            in_features: u32,
+            group_size: u32,
+        }
+        let gu_params = MoeLinearParams {
+            seq_len: seq_len as u32,
+            top_k: top_k as u32,
+            out_features: gate_w.out_features as u32,
+            in_features: gate_w.in_features as u32,
+            group_size: gate_w.group_size as u32,
+        };
+        let dn_params = MoeLinearParams {
+            seq_len: seq_len as u32,
+            top_k: top_k as u32,
+            out_features: down_w.out_features as u32,
+            in_features: down_w.in_features as u32,
+            group_size: down_w.group_size as u32,
+        };
+        let max_uniq = seq_len * top_k;
+
+        // 1. Coalesce active (tok, k) pairs into unique active experts (< 1 us)
+        let p_coal = self.ctx.lazy_pso("moe_small_coalesce");
+        self.encoder.setComputePipelineState(&p_coal);
+        self.set_buf(topk_ids, 0);
+        self.set_buf(coalesce_buf, 1);
+        self.set_bytes(&gu_params, 2);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize { width: 1, height: 1, depth: 1 },
+            MTLSize { width: 1, height: 1, depth: 1 },
+        );
+        self.barrier();
+
+        // 2. Expert-coalesced Gate+Up+SwiGLU
+        let p_gu = if gate_w.scale_is_bf16 {
+            self.ctx.lazy_pso("moe_q6_small_gate_up_swiglu_bf16")
+        } else {
+            self.ctx.lazy_pso("moe_q6_small_gate_up_swiglu")
+        };
+        self.encoder.setComputePipelineState(&p_gu);
+        self.set_buf(x, 0);
+        self.set_buf(coalesce_buf, 1);
+        self.set_buf(&gate_w.weight, 2);
+        self.set_buf(&gate_w.scales, 3);
+        self.set_buf(&gate_w.biases, 4);
+        self.set_buf(&up_w.weight, 5);
+        self.set_buf(&up_w.scales, 6);
+        self.set_buf(&up_w.biases, 7);
+        self.set_buf(moe_hidden, 8);
+        self.set_bytes(&gu_params, 9);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize { width: gate_w.out_features.div_ceil(4), height: max_uniq, depth: 1 },
+            MTLSize { width: 128, height: 1, depth: 1 },
+        );
+        self.barrier();
+
+        // 3. Expert-coalesced Down -> down_slots
+        let p_dn = if down_w.scale_is_bf16 {
+            self.ctx.lazy_pso("moe_q6_small_down_bf16")
+        } else {
+            self.ctx.lazy_pso("moe_q6_small_down")
+        };
+        self.encoder.setComputePipelineState(&p_dn);
+        self.set_buf(moe_hidden, 0);
+        self.set_buf(coalesce_buf, 1);
+        self.set_buf(&down_w.weight, 2);
+        self.set_buf(&down_w.scales, 3);
+        self.set_buf(&down_w.biases, 4);
+        self.set_buf(down_slots, 5);
+        self.set_bytes(&dn_params, 6);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize { width: down_w.out_features.div_ceil(4), height: max_uniq, depth: 1 },
+            MTLSize { width: 128, height: 1, depth: 1 },
+        );
+        self.barrier();
+
+        // 4. Weighted slot reduce + shared expert add -> out
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct MoeReduceSharedParams {
+            seq_len: u32,
+            top_k: u32,
+            dim: u32,
+        }
+        let rparams = MoeReduceSharedParams {
+            seq_len: seq_len as u32,
+            top_k: top_k as u32,
+            dim: down_w.out_features as u32,
+        };
+        let p_red = self.ctx.lazy_pso("moe_reduce_add_shared");
+        self.encoder.setComputePipelineState(&p_red);
+        self.set_buf(down_slots, 0);
+        self.set_buf(topk_weights, 1);
+        self.set_buf(shared_out, 2);
+        self.set_buf(shared_gate, 3);
+        self.set_buf(out, 4);
+        self.set_bytes(&rparams, 5);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize { width: down_w.out_features.div_ceil(256), height: seq_len, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+        true
+    }
+
     pub fn try_encode_qmv_swiglu(
         &self,
         x: &MetalBuffer,
@@ -5600,6 +6035,109 @@ impl<'a> MetalBatch<'a> {
                 height: 1,
                 depth: 1,
             },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_causal_conv1d_silu_split_snap(
+        &self,
+        qkv_in: &MetalBuffer,
+        conv_state: &MetalBuffer,
+        conv_weight: &MetalBuffer,
+        q_out: &MetalBuffer,
+        k_out: &MetalBuffer,
+        v_out: &MetalBuffer,
+        snap_out: &MetalBuffer,
+        seq_len: usize,
+        conv_dim: usize,
+        key_dim: usize,
+        value_dim: usize,
+        kernel_size: usize,
+    ) {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Conv1dSplitParams {
+            seq_len: u32,
+            conv_dim: u32,
+            key_dim: u32,
+            value_dim: u32,
+            kernel_size: u32,
+        }
+        let params = Conv1dSplitParams {
+            seq_len: seq_len as u32,
+            conv_dim: conv_dim as u32,
+            key_dim: key_dim as u32,
+            value_dim: value_dim as u32,
+            kernel_size: kernel_size as u32,
+        };
+        let pipe = self.ctx.lazy_pso("causal_conv1d_silu_split_snap");
+        self.encoder.setComputePipelineState(&pipe);
+        self.set_buf(qkv_in, 0);
+        self.set_buf(conv_state, 1);
+        self.set_buf(conv_weight, 2);
+        self.set_buf(q_out, 3);
+        self.set_buf(k_out, 4);
+        self.set_buf(v_out, 5);
+        self.set_buf(snap_out, 6);
+        self.set_bytes(&params, 7);
+        let tg = 256usize;
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize { width: conv_dim.div_ceil(tg), height: 1, depth: 1 },
+            MTLSize { width: tg, height: 1, depth: 1 },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_gated_delta_recurrence_snap(
+        &self,
+        q: &MetalBuffer,
+        k: &MetalBuffer,
+        v: &MetalBuffer,
+        a_in: &MetalBuffer,
+        b_in: &MetalBuffer,
+        a_log: &MetalBuffer,
+        dt_bias: &MetalBuffer,
+        state_io: &MetalBuffer,
+        y_out: &MetalBuffer,
+        snap_out: &MetalBuffer,
+        seq_len: usize,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        head_k_dim: usize,
+        head_v_dim: usize,
+    ) {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct DeltaNetParams {
+            seq_len: u32,
+            num_k_heads: u32,
+            num_v_heads: u32,
+            head_k_dim: u32,
+            head_v_dim: u32,
+        }
+        let params = DeltaNetParams {
+            seq_len: seq_len as u32,
+            num_k_heads: num_k_heads as u32,
+            num_v_heads: num_v_heads as u32,
+            head_k_dim: head_k_dim as u32,
+            head_v_dim: head_v_dim as u32,
+        };
+        let pipe = self.ctx.lazy_pso("gated_delta_recurrence_packed_snap");
+        self.encoder.setComputePipelineState(&pipe);
+        self.set_buf(q, 0);
+        self.set_buf(k, 1);
+        self.set_buf(v, 2);
+        self.set_buf(a_in, 3);
+        self.set_buf(b_in, 4);
+        self.set_buf(a_log, 5);
+        self.set_buf(dt_bias, 6);
+        self.set_buf(state_io, 7);
+        self.set_buf(y_out, 8);
+        self.set_buf(snap_out, 9);
+        self.set_bytes(&params, 10);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize { width: 1, height: head_v_dim.div_ceil(32), depth: num_v_heads },
+            MTLSize { width: 32, height: 4, depth: 1 },
         );
     }
 
@@ -6967,6 +7505,67 @@ impl<'a> MetalBatch<'a> {
         true
     }
 
+    /// Small-batch (`seq_len = 2..=4`) fused Qwen4 `hcw.up` (Q6, `lowrank == 256`) + `sigmoid_mix_mean`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_encode_q4_hc_up_sigmoid_mix_q6_small(
+        &self,
+        w_mid: &MetalBuffer,
+        normed: &MetalBuffer,
+        up_w: &MetalWeightMatrix,
+        mixed: &MetalBuffer,
+        seq_len: usize,
+        hc: usize,
+        d: usize,
+        lowrank: usize,
+    ) -> bool {
+        if !(2..=4).contains(&seq_len) || lowrank != 256 {
+            return false;
+        }
+        let MetalWeightMatrix::Quantized {
+            weight, scales, biases, bits: 6, group_size, out_features, in_features, scale_is_bf16, ..
+        } = up_w
+        else {
+            return false;
+        };
+        if *out_features != hc * d || *in_features != lowrank {
+            return false;
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Q4HcUpMixSmallParams {
+            seq_len: u32,
+            d: u32,
+            hc: u32,
+            lowrank: u32,
+            group_size: u32,
+        }
+        let params = Q4HcUpMixSmallParams {
+            seq_len: seq_len as u32,
+            d: d as u32,
+            hc: hc as u32,
+            lowrank: lowrank as u32,
+            group_size: *group_size as u32,
+        };
+        let pipe = if *scale_is_bf16 != 0 {
+            self.ctx.lazy_pso("q4_hc_up_sigmoid_mix_q6_small_bf16")
+        } else {
+            self.ctx.lazy_pso("q4_hc_up_sigmoid_mix_q6_small")
+        };
+        self.encoder.setComputePipelineState(&pipe);
+        self.set_buf(w_mid, 0);
+        self.set_buf(normed, 1);
+        self.set_buf(weight, 2);
+        self.set_buf(scales, 3);
+        self.set_buf(biases, 4);
+        self.set_buf(mixed, 5);
+        self.set_bytes(&params, 6);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize { width: d.div_ceil(8), height: 1, depth: 1 },
+            MTLSize { width: 128, height: 1, depth: 1 },
+        );
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn encode_q4_hc_inject_add(
         &self,
@@ -7115,6 +7714,71 @@ impl<'a> MetalBatch<'a> {
         true
     }
 
+    /// Small-batch (`seq_len = 2..=4`) Split-K fused Qwen4 `hcw.down` (Q6) + `silu(v/hc)` / `2*sigmoid(v/hc)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_encode_q4_hc_down_silu_div_q6_small(
+        &self,
+        x: &MetalBuffer,
+        down_w: &MetalWeightMatrix,
+        w_mid: &MetalBuffer,
+        inject: &MetalBuffer,
+        seq_len: usize,
+        lowrank: usize,
+        hc: usize,
+        has_combine: bool,
+    ) -> bool {
+        if !(2..=4).contains(&seq_len) {
+            return false;
+        }
+        let MetalWeightMatrix::Quantized {
+            weight, scales, biases, bits: 6, group_size, out_features, in_features, scale_is_bf16, ..
+        } = down_w
+        else {
+            return false;
+        };
+        if !in_features.is_multiple_of(16) || *out_features < lowrank {
+            return false;
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Q4HcDownSmallParams {
+            seq_len: u32,
+            out_features: u32,
+            in_features: u32,
+            group_size: u32,
+            lowrank: u32,
+            hc: u32,
+            has_combine: u32,
+        }
+        let params = Q4HcDownSmallParams {
+            seq_len: seq_len as u32,
+            out_features: *out_features as u32,
+            in_features: *in_features as u32,
+            group_size: *group_size as u32,
+            lowrank: lowrank as u32,
+            hc: hc as u32,
+            has_combine: u32::from(has_combine),
+        };
+        let pipe = if *scale_is_bf16 != 0 {
+            self.ctx.lazy_pso("q4_hc_down_silu_div_q6_small_bf16")
+        } else {
+            self.ctx.lazy_pso("q4_hc_down_silu_div_q6_small")
+        };
+        self.encoder.setComputePipelineState(&pipe);
+        self.set_buf(x, 0);
+        self.set_buf(weight, 1);
+        self.set_buf(scales, 2);
+        self.set_buf(biases, 3);
+        self.set_buf(w_mid, 4);
+        self.set_buf(inject, 5);
+        self.set_bytes(&params, 6);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize { width: *out_features, height: 1, depth: 1 },
+            MTLSize { width: 128, height: 1, depth: 1 },
+        );
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn encode_q4_ple_gate(
         &self,
@@ -7190,6 +7854,85 @@ impl<'a> MetalBatch<'a> {
         self.set_bytes(&params, 5);
         self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
             MTLSize { width: hc_dim.div_ceil(256), height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_q4_ple_dilated_conv_silu_add_snap(
+        &self,
+        gated: &MetalBuffer,
+        norm_g: &MetalBuffer,
+        conv_state: &MetalBuffer,
+        conv_w: &MetalBuffer,
+        hyper: &MetalBuffer,
+        snap_out: &MetalBuffer,
+        seq_len: usize,
+        hc_dim: usize,
+        k: usize,
+        dilation: usize,
+    ) {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Q4PleConvParams {
+            seq_len: u32,
+            hc_dim: u32,
+            k: u32,
+            dilation: u32,
+        }
+        let params = Q4PleConvParams {
+            seq_len: seq_len as u32,
+            hc_dim: hc_dim as u32,
+            k: k as u32,
+            dilation: dilation as u32,
+        };
+        let pipe = self.ctx.lazy_pso("q4_ple_dilated_conv_silu_add_snap");
+        self.encoder.setComputePipelineState(&pipe);
+        self.set_buf(gated, 0);
+        self.set_buf(norm_g, 1);
+        self.set_buf(conv_state, 2);
+        self.set_buf(conv_w, 3);
+        self.set_buf(hyper, 4);
+        self.set_buf(snap_out, 5);
+        self.set_bytes(&params, 6);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize { width: hc_dim.div_ceil(256), height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_q4_mtp_combine_eh(
+        &self,
+        e_proj: &MetalBuffer,
+        h_proj: &MetalBuffer,
+        out_hyper: &MetalBuffer,
+        seq_len: usize,
+        hc: usize,
+        d: usize,
+    ) {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Q4StreamParams {
+            seq_len: u32,
+            hc: u32,
+            d: u32,
+            eps: f32,
+        }
+        let params = Q4StreamParams {
+            seq_len: seq_len as u32,
+            hc: hc as u32,
+            d: d as u32,
+            eps: 0.0,
+        };
+        let pipe = self.ctx.lazy_pso("q4_mtp_combine_eh");
+        self.encoder.setComputePipelineState(&pipe);
+        self.set_buf(e_proj, 0);
+        self.set_buf(h_proj, 1);
+        self.set_buf(out_hyper, 2);
+        self.set_bytes(&params, 3);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize { width: (hc * d).div_ceil(256), height: seq_len, depth: 1 },
             MTLSize { width: 256, height: 1, depth: 1 },
         );
     }
@@ -7480,11 +8223,39 @@ impl<'a> MetalBatch<'a> {
         num_sel_blocks: usize,
         compress_ratio: usize,
     ) {
+        self.encode_q4_sdpa_sparse_decode_splitkv_at_offset(
+            q, 0, k_cache, v_cache, sel_blocks, 0, partial_m, partial_l, partial_o, out, 0,
+            n_heads, n_kv_heads, head_dim, start_pos, max_seq_len, num_sel_blocks, compress_ratio,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_q4_sdpa_sparse_decode_splitkv_at_offset(
+        &self,
+        q: &MetalBuffer,
+        q_byte_offset: usize,
+        k_cache: &MetalBuffer,
+        v_cache: &MetalBuffer,
+        sel_blocks: &MetalBuffer,
+        sel_byte_offset: usize,
+        partial_m: &MetalBuffer,
+        partial_l: &MetalBuffer,
+        partial_o: &MetalBuffer,
+        out: &MetalBuffer,
+        out_byte_offset: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        start_pos: usize,
+        max_seq_len: usize,
+        num_sel_blocks: usize,
+        compress_ratio: usize,
+    ) {
         let gqa = n_heads / n_kv_heads;
         if gqa > 8 || head_dim > 256 || !head_dim.is_multiple_of(4) {
-            self.encode_q4_sdpa_sparse_indexed(
-                q, k_cache, v_cache, sel_blocks, out, n_heads, n_kv_heads, head_dim,
-                start_pos, 1, max_seq_len, num_sel_blocks, compress_ratio,
+            self.encode_q4_sdpa_sparse_indexed_at_offset(
+                q, q_byte_offset, k_cache, v_cache, sel_blocks, out, out_byte_offset,
+                n_heads, n_kv_heads, head_dim, start_pos, 1, max_seq_len, num_sel_blocks, compress_ratio,
             );
             return;
         }
@@ -7515,10 +8286,10 @@ impl<'a> MetalBatch<'a> {
         };
         let pipe = self.ctx.lazy_pso("q4_sdpa_sparse_gqa_splitkv");
         self.encoder.setComputePipelineState(&pipe);
-        self.set_buf(q, 0);
+        self.set_buf_with_extra_offset(q, q_byte_offset, 0);
         self.set_buf(k_cache, 1);
         self.set_buf(v_cache, 2);
-        self.set_buf(sel_blocks, 3);
+        self.set_buf_with_extra_offset(sel_blocks, sel_byte_offset, 3);
         self.set_buf(partial_m, 4);
         self.set_buf(partial_l, 5);
         self.set_buf(partial_o, 6);
@@ -7544,7 +8315,7 @@ impl<'a> MetalBatch<'a> {
         self.set_buf(partial_m, 0);
         self.set_buf(partial_l, 1);
         self.set_buf(partial_o, 2);
-        self.set_buf(out, 3);
+        self.set_buf_with_extra_offset(out, out_byte_offset, 3);
         self.set_bytes(&reduce_params, 4);
         self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
             MTLSize { width: n_heads, height: 1, depth: 1 },
@@ -11028,6 +11799,653 @@ mod tests {
             b.commit_and_wait();
             let ms_sdpa = t1.elapsed().as_secs_f64() * 1e3 / 5.0;
             println!("PF sparse_sdpa_gqa (5K)   : {ms_sdpa:7.2} ms | x10 = {:6.1} ms", ms_sdpa * 10.0);
+        }
+    }
+
+    fn make_q8_weight(out_f: usize, in_f: usize, group_size: usize, bf16_sb: bool) -> WeightMatrix {
+        let mut raw_w = Vec::with_capacity(out_f * in_f);
+        let mut scales = Vec::with_capacity(out_f * (in_f / group_size));
+        let mut biases = Vec::with_capacity(out_f * (in_f / group_size));
+        for r in 0..out_f {
+            for g in 0..(in_f / group_size) {
+                scales.push(0.004 + 0.002 * (((r * 11 + g * 7) % 13) as f32 / 13.0));
+                biases.push(-0.5 + 0.1 * (((r * 5 + g * 3) % 9) as f32 / 9.0));
+            }
+            for c in 0..in_f {
+                raw_w.push(((r * 37 + c * 19 + 5) & 0xFF) as u8);
+            }
+        }
+        let w_t = Tensor::from_bytes(raw_w, vec![out_f, in_f / 4], DType::U32).unwrap();
+        let (s_t, b_t) = if bf16_sb {
+            let sb: Vec<u8> = scales.iter().flat_map(|&v| half::bf16::from_f32(v).to_le_bytes()).collect();
+            let bb: Vec<u8> = biases.iter().flat_map(|&v| half::bf16::from_f32(v).to_le_bytes()).collect();
+            (
+                Tensor::from_bytes(sb, vec![out_f, in_f / group_size], DType::BF16).unwrap(),
+                Tensor::from_bytes(bb, vec![out_f, in_f / group_size], DType::BF16).unwrap(),
+            )
+        } else {
+            let sb: Vec<u8> = scales.iter().flat_map(|&v| f16::from_f32(v).to_le_bytes()).collect();
+            let bb: Vec<u8> = biases.iter().flat_map(|&v| f16::from_f32(v).to_le_bytes()).collect();
+            (
+                Tensor::from_bytes(sb, vec![out_f, in_f / group_size], DType::F16).unwrap(),
+                Tensor::from_bytes(bb, vec![out_f, in_f / group_size], DType::F16).unwrap(),
+            )
+        };
+        WeightMatrix::Quantized(QuantizedTensor::new(w_t, s_t, b_t, 8, group_size).unwrap())
+    }
+
+    #[test]
+    fn test_qwen4_mtp_and_verify_kernels() {
+        let ctx = MetalContext::new().unwrap();
+        let mut cache = HashMap::new();
+
+        // 1. Small-batch Q6 and Q8 verification GEMM (`seq_len = 2, 4`, F16 & BF16 scales, F16 & F32 out)
+        for seq in [2usize, 4usize] {
+        for (bits, use_bf16) in [(6u32, false), (6, true), (8, false), (8, true)] {
+            let out_f = 132usize;
+            let in_f = 256usize;
+            let wm = if bits == 6 {
+                make_q6_weight(out_f, in_f, 64, use_bf16)
+            } else {
+                make_q8_weight(out_f, in_f, 64, use_bf16)
+            };
+            let m_wm = ctx.bind_weight_matrix(&wm, &mut cache).unwrap();
+            let x: Vec<f32> = (0..seq * in_f)
+                .map(|i| f16::from_f32(((i as f32) * 0.029).sin() * 0.45).to_f32())
+                .collect();
+            let mut ref_out = vec![0.0f32; seq * out_f];
+            crate::cpu_ops::linear(&x, seq, &wm, None, &mut ref_out).unwrap();
+
+            let mx = ctx.from_f16_of_f32_slice(&x).unwrap();
+            let mo16 = ctx.alloc_f16(seq * out_f).unwrap();
+            let mo32 = ctx.alloc_f32(seq * out_f).unwrap();
+            let b = ctx.begin_batch().unwrap();
+            b.encode_linear(&mx, seq, &m_wm, None, &mo16);
+            b.encode_linear_f32out(&mx, seq, &m_wm, None, &mo32);
+            b.commit_and_wait();
+
+            let err16 = ref_out
+                .iter()
+                .zip(mo16.to_f32_vec_from_f16().iter())
+                .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
+                .fold(0.0f32, f32::max);
+            let err32 = ref_out
+                .iter()
+                .zip(mo32.as_f32_slice().iter())
+                .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
+                .fold(0.0f32, f32::max);
+            assert!(
+                err16 < 3e-3 && err32 < 2e-3,
+                "qmm_mlx_q{bits}_small mismatch (seq={seq}, bf16={use_bf16}): err16={err16}, err32={err32}"
+            );
+        }
+        }
+        // 1b. Small-batch Dense BF16 -> F32 (`linear_dense_bf16_small_f32out`)
+        {
+            let seq = 3usize;
+            let out_f = 256usize;
+            let in_f = 256usize;
+            let w_bf16: Vec<half::bf16> = (0..out_f * in_f)
+                .map(|i| half::bf16::from_f32(((i as f32) * 0.013).sin() * 0.3))
+                .collect();
+            let raw: Vec<u8> = w_bf16.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let wm = WeightMatrix::Dense(Tensor::from_bytes(raw, vec![out_f, in_f], DType::BF16).unwrap());
+            let m_wm = ctx.bind_weight_matrix(&wm, &mut cache).unwrap();
+            let x: Vec<f32> = (0..seq * in_f).map(|i| f16::from_f32(((i as f32) * 0.021).cos() * 0.4).to_f32()).collect();
+            let mut ref_out = vec![0.0f32; seq * out_f];
+            crate::cpu_ops::linear(&x, seq, &wm, None, &mut ref_out).unwrap();
+            let mx = ctx.from_f16_of_f32_slice(&x).unwrap();
+            let mo = ctx.alloc_f32(seq * out_f).unwrap();
+            let b = ctx.begin_batch().unwrap();
+            b.encode_linear_f32out(&mx, seq, &m_wm, None, &mo);
+            b.commit_and_wait();
+            let err = ref_out.iter().zip(mo.as_f32_slice().iter()).map(|(a, b)| (a - b).abs() / a.abs().max(1.0)).fold(0.0f32, f32::max);
+            assert!(err < 2e-3, "linear_dense_bf16_small_f32out mismatch: {err}");
+        }
+
+        // 2. Metal 4 Q8 prefill (`dequant_q8_to_f16` + M4 tensorop GEMM, `seq_len = 73`, BF16 scales)
+        {
+            let seq = 73usize;
+            let out_f = 192usize;
+            let in_f = 256usize;
+            let wm = make_q8_weight(out_f, in_f, 64, true);
+            let m_wm = ctx.bind_weight_matrix(&wm, &mut cache).unwrap();
+            let x: Vec<f32> = (0..seq * in_f)
+                .map(|i| f16::from_f32(((i as f32) * 0.017).cos() * 0.4).to_f32())
+                .collect();
+            let mut ref_out = vec![0.0f32; seq * out_f];
+            crate::cpu_ops::linear(&x, seq, &wm, None, &mut ref_out).unwrap();
+
+            let mx = ctx.from_f16_of_f32_slice(&x).unwrap();
+            let mo = ctx.alloc_f16(seq * out_f).unwrap();
+            let dq = ctx.alloc_f16(8 * 1024 * 1024).unwrap();
+            let b = ctx.begin_batch().unwrap();
+            b.encode_linear_with_scratch(&mx, seq, &m_wm, None, &mo, Some(&dq));
+            b.commit_and_wait();
+            let err = ref_out
+                .iter()
+                .zip(mo.to_f32_vec_from_f16().iter())
+                .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
+                .fold(0.0f32, f32::max);
+            assert!(err < 4e-3, "dequant_q8_to_f16 prefill GEMM mismatch: {err}");
+        }
+
+        // 3. Per-token snapshot verify kernels (conv1d + gated delta recurrence + PLE conv1d)
+        // Verify that snapshot[t] from a 4-token batched call matches running (t+1) single-token steps!
+        {
+            let seq = 4usize;
+            let qk_dim = 256usize;
+            let v_dim = 512usize;
+            let conv_dim = 2 * qk_dim + v_dim;
+            let k_conv = 4usize;
+
+            let qkv_in: Vec<f32> = (0..seq * conv_dim)
+                .map(|i| f16::from_f32(((i as f32) * 0.031).sin() * 0.5).to_f32())
+                .collect();
+            let cw: Vec<f32> = (0..conv_dim * k_conv)
+                .map(|i| 0.25 * ((i as f32) * 0.07).cos())
+                .collect();
+            let init_cs: Vec<f32> = (0..conv_dim * (k_conv - 1))
+                .map(|i| 0.1 * ((i as f32) * 0.05).sin())
+                .collect();
+
+            let m_qkv = ctx.from_f16_of_f32_slice(&qkv_in).unwrap();
+            let m_cw = ctx.from_f32_slice(&cw).unwrap();
+            let m_cs_batch = ctx.from_f16_of_f32_slice(&init_cs).unwrap();
+            let m_cs_snaps = ctx.alloc_f16(seq * conv_dim * (k_conv - 1)).unwrap();
+            let mq = ctx.alloc_f16(seq * qk_dim).unwrap();
+            let mk = ctx.alloc_f16(seq * qk_dim).unwrap();
+            let mv = ctx.alloc_f16(seq * v_dim).unwrap();
+            let b = ctx.begin_batch().unwrap();
+            b.encode_causal_conv1d_silu_split_snap(
+                &m_qkv, &m_cs_batch, &m_cw, &mq, &mk, &mv, &m_cs_snaps,
+                seq, conv_dim, qk_dim, v_dim, k_conv,
+            );
+            b.commit_and_wait();
+
+            let m_cs_step = ctx.from_f16_of_f32_slice(&init_cs).unwrap();
+            let mq1 = ctx.alloc_f16(qk_dim).unwrap();
+            let mk1 = ctx.alloc_f16(qk_dim).unwrap();
+            let mv1 = ctx.alloc_f16(v_dim).unwrap();
+            let cs_stride = conv_dim * (k_conv - 1);
+            let cs_snaps_vec = m_cs_snaps.to_f32_vec_from_f16();
+            let cs_final_vec = m_cs_batch.to_f32_vec_from_f16();
+            for t in 0..seq {
+                let m_in1 = ctx.from_f16_of_f32_slice(&qkv_in[t * conv_dim..(t + 1) * conv_dim]).unwrap();
+                let b = ctx.begin_batch().unwrap();
+                b.encode_causal_conv1d_silu_split(&m_in1, &m_cs_step, &m_cw, &mq1, &mk1, &mv1, 1, conv_dim, qk_dim, v_dim, k_conv);
+                b.commit_and_wait();
+                let snap_t = if t + 1 < seq {
+                    &cs_snaps_vec[t * cs_stride..(t + 1) * cs_stride]
+                } else {
+                    &cs_final_vec[..]
+                };
+                let step_t = m_cs_step.to_f32_vec_from_f16();
+                let err = snap_t.iter().zip(step_t.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(err < 1e-3, "causal_conv1d_silu_split_snap mismatch at t={t}: {err}");
+            }
+
+            // Gated DeltaNet packed recurrence snapshot parity (head_k=128, head_v=128)
+            let num_k_heads = 2usize;
+            let num_v_heads = 4usize;
+            let head_k = 128usize;
+            let head_v = 128usize;
+            let ssm_elems = num_v_heads * head_k * head_v;
+            let a_in: Vec<f32> = (0..seq * num_v_heads).map(|i| -0.5 + 0.1 * ((i as f32) * 0.2).sin()).collect();
+            let b_in: Vec<f32> = (0..seq * num_v_heads).map(|i| 0.3 * ((i as f32) * 0.3).cos()).collect();
+            let a_log: Vec<f32> = (0..num_v_heads).map(|i| -1.0 - 0.2 * i as f32).collect();
+            let dt_b: Vec<f32> = (0..num_v_heads).map(|i| 0.1 * i as f32).collect();
+            let init_ssm: Vec<f32> = (0..ssm_elems).map(|i| 0.05 * ((i as f32) * 0.013).sin()).collect();
+
+            let ma = ctx.from_f16_of_f32_slice(&a_in).unwrap();
+            let mb = ctx.from_f16_of_f32_slice(&b_in).unwrap();
+            let mal = ctx.from_f32_slice(&a_log).unwrap();
+            let mdt = ctx.from_f32_slice(&dt_b).unwrap();
+            let m_ssm_batch = ctx.from_f32_slice(&init_ssm).unwrap();
+            let m_ssm_snaps = ctx.alloc_f32(seq * ssm_elems).unwrap();
+            let my_batch = ctx.alloc_f16(seq * num_v_heads * head_v).unwrap();
+
+            let b = ctx.begin_batch().unwrap();
+            b.encode_gated_delta_recurrence_snap(
+                &mq, &mk, &mv, &ma, &mb, &mal, &mdt, &m_ssm_batch, &my_batch, &m_ssm_snaps,
+                seq, num_k_heads, num_v_heads, head_k, head_v,
+            );
+            b.commit_and_wait();
+
+            let m_ssm_step = ctx.from_f32_slice(&init_ssm).unwrap();
+            let my1 = ctx.alloc_f16(num_v_heads * head_v).unwrap();
+            let q_vec = mq.to_f32_vec_from_f16();
+            let k_vec = mk.to_f32_vec_from_f16();
+            let v_vec = mv.to_f32_vec_from_f16();
+            for t in 0..seq {
+                let mq_t = ctx.from_f16_of_f32_slice(&q_vec[t * qk_dim..(t + 1) * qk_dim]).unwrap();
+                let mk_t = ctx.from_f16_of_f32_slice(&k_vec[t * qk_dim..(t + 1) * qk_dim]).unwrap();
+                let mv_t = ctx.from_f16_of_f32_slice(&v_vec[t * v_dim..(t + 1) * v_dim]).unwrap();
+                let ma_t = ctx.from_f16_of_f32_slice(&a_in[t * num_v_heads..(t + 1) * num_v_heads]).unwrap();
+                let mb_t = ctx.from_f16_of_f32_slice(&b_in[t * num_v_heads..(t + 1) * num_v_heads]).unwrap();
+                let b = ctx.begin_batch().unwrap();
+                b.encode_gated_delta_recurrence(
+                    &mq_t, &mk_t, &mv_t, &ma_t, &mb_t, &mal, &mdt, &m_ssm_step, &my1,
+                    1, num_k_heads, num_v_heads, head_k, head_v,
+                );
+                b.commit_and_wait();
+                let snap_t = if t + 1 < seq {
+                    &m_ssm_snaps.as_f32_slice()[t * ssm_elems..(t + 1) * ssm_elems]
+                } else {
+                    m_ssm_batch.as_f32_slice()
+                };
+                let err_s = snap_t.iter().zip(m_ssm_step.as_f32_slice().iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                let yb_t = &my_batch.to_f32_vec_from_f16()[t * v_dim..(t + 1) * v_dim];
+                let err_y = yb_t.iter().zip(my1.to_f32_vec_from_f16().iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(err_s < 1e-4 && err_y < 2e-3, "gated_delta_recurrence_snap mismatch at t={t}: s={err_s}, y={err_y}");
+            }
+
+            // PLE dilated conv1d snapshot parity
+            let d_ple = 128usize;
+            let k_ple = 3usize;
+            let dil = 2usize;
+            let hist = (k_ple - 1) * dil;
+            let ple_in: Vec<f32> = (0..seq * d_ple).map(|i| f16::from_f32(((i as f32) * 0.041).sin() * 0.4).to_f32()).collect();
+            let ple_ng: Vec<f32> = (0..seq * d_ple).map(|i| f16::from_f32(((i as f32) * 0.027).cos() * 0.35).to_f32()).collect();
+            let ple_w: Vec<f32> = (0..d_ple * k_ple).map(|i| 0.3 * ((i as f32) * 0.09).cos()).collect();
+            let ple_st: Vec<f32> = (0..d_ple * hist).map(|i| 0.1 * ((i as f32) * 0.03).sin()).collect();
+            let base_out: Vec<f32> = (0..seq * d_ple).map(|i| f16::from_f32(((i as f32) * 0.02).cos() * 0.2).to_f32()).collect();
+
+            let m_pin = ctx.from_f16_of_f32_slice(&ple_in).unwrap();
+            let m_png = ctx.from_f16_of_f32_slice(&ple_ng).unwrap();
+            let m_pw = ctx.from_f32_slice(&ple_w).unwrap();
+            let m_pst_b = ctx.from_f16_of_f32_slice(&ple_st).unwrap();
+            let m_pst_snaps = ctx.alloc_f16(seq * d_ple * hist).unwrap();
+            let m_pout_b = ctx.from_f16_of_f32_slice(&base_out).unwrap();
+            let b = ctx.begin_batch().unwrap();
+            b.encode_q4_ple_dilated_conv_silu_add_snap(&m_pin, &m_png, &m_pst_b, &m_pw, &m_pout_b, &m_pst_snaps, seq, d_ple, k_ple, dil);
+            b.commit_and_wait();
+
+            let m_pst_s = ctx.from_f16_of_f32_slice(&ple_st).unwrap();
+            let ple_snaps_vec = m_pst_snaps.to_f32_vec_from_f16();
+            let ple_final_vec = m_pst_b.to_f32_vec_from_f16();
+            for t in 0..seq {
+                let m_in1 = ctx.from_f16_of_f32_slice(&ple_in[t * d_ple..(t + 1) * d_ple]).unwrap();
+                let m_ng1 = ctx.from_f16_of_f32_slice(&ple_ng[t * d_ple..(t + 1) * d_ple]).unwrap();
+                let m_out1 = ctx.from_f16_of_f32_slice(&base_out[t * d_ple..(t + 1) * d_ple]).unwrap();
+                let b = ctx.begin_batch().unwrap();
+                b.encode_q4_ple_dilated_conv_silu_add(&m_in1, &m_ng1, &m_pst_s, &m_pw, &m_out1, 1, d_ple, k_ple, dil);
+                b.commit_and_wait();
+                let snap_t = if t + 1 < seq {
+                    &ple_snaps_vec[t * d_ple * hist..(t + 1) * d_ple * hist]
+                } else {
+                    &ple_final_vec[..]
+                };
+                let step_t = m_pst_s.to_f32_vec_from_f16();
+                let err_st = snap_t.iter().zip(step_t.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                let out_b = &m_pout_b.to_f32_vec_from_f16()[t * d_ple..(t + 1) * d_ple];
+                let err_o = out_b.iter().zip(m_out1.to_f32_vec_from_f16().iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(err_st < 1e-3 && err_o < 2e-3, "q4_ple_dilated_conv_snap mismatch at t={t}: st={err_st}, out={err_o}");
+            }
+        }
+
+        // 4. q4_mtp_combine_eh parity
+        {
+            let seq = 3usize;
+            let hc = 4usize;
+            let h = 128usize;
+            let e: Vec<f32> = (0..seq * h).map(|i| f16::from_f32(((i as f32) * 0.03).sin()).to_f32()).collect();
+            let hp: Vec<f32> = (0..seq * hc * h).map(|i| f16::from_f32(((i as f32) * 0.05).cos()).to_f32()).collect();
+            let me = ctx.from_f16_of_f32_slice(&e).unwrap();
+            let mhp = ctx.from_f16_of_f32_slice(&hp).unwrap();
+            let mout = ctx.alloc_f16(seq * hc * h).unwrap();
+            let b = ctx.begin_batch().unwrap();
+            b.encode_q4_mtp_combine_eh(&me, &mhp, &mout, seq, hc, h);
+            b.commit_and_wait();
+            let got = mout.to_f32_vec_from_f16();
+            let mut max_err = 0.0f32;
+            for t in 0..seq {
+                for c in 0..hc {
+                    for j in 0..h {
+                        let exp = e[t * h + j] + hp[(t * hc + c) * h + j];
+                        let g = got[(t * hc + c) * h + j];
+                        max_err = max_err.max((exp - g).abs());
+                    }
+                }
+            }
+            assert!(max_err < 2e-3, "q4_mtp_combine_eh mismatch: {max_err}");
+        }
+
+        // 5. Fused small-batch (seq=2..=4) verify kernels: HC down, HC up, SwiGLU, LM-head argmax, Coalesced MoE Q6
+        for seq in 2..=4usize {
+            // 5a. q4_hc_down_silu_div_q6_small
+            let hc = 4usize;
+            let d = 256usize;
+            let lr = 256usize;
+            let wd = make_q6_weight(lr + hc, hc * d, 64, true);
+            let m_wd = ctx.bind_weight_matrix(&wd, &mut cache).unwrap();
+            let x: Vec<f32> = (0..seq * hc * d).map(|i| f16::from_f32(((i as f32) * 0.017).sin() * 0.4).to_f32()).collect();
+            let mx = ctx.from_f16_of_f32_slice(&x).unwrap();
+            let m_dn = ctx.alloc_f16(seq * (lr + hc)).unwrap();
+            let m_mid_ref = ctx.alloc_f16(seq * lr).unwrap();
+            let m_inj_ref = ctx.alloc_f32(seq * hc).unwrap();
+            let m_mid_f = ctx.alloc_f16(seq * lr).unwrap();
+            let m_inj_f = ctx.alloc_f32(seq * hc).unwrap();
+            let b = ctx.begin_batch().unwrap();
+            b.encode_linear(&mx, seq, &m_wd, None, &m_dn);
+            b.barrier();
+            b.encode_q4_hc_silu_div_and_inject(&m_dn, &m_mid_ref, &m_inj_ref, seq, lr, hc, true);
+            assert!(b.try_encode_q4_hc_down_silu_div_q6_small(&mx, &m_wd, &m_mid_f, &m_inj_f, seq, lr, hc, true));
+            b.commit_and_wait();
+            let em = m_mid_ref.to_f32_vec_from_f16().iter().zip(m_mid_f.to_f32_vec_from_f16().iter()).map(|(a, b)| (a - b).abs() / a.abs().max(1.0)).fold(0.0f32, f32::max);
+            let ei = m_inj_ref.as_f32_slice().iter().zip(m_inj_f.as_f32_slice().iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(em < 3e-3 && ei < 3e-3, "q4_hc_down_silu_div_q6_small mismatch (seq={seq}): mid={em} inj={ei}");
+
+            // 5b. q4_hc_up_sigmoid_mix_q6_small
+            let wu = make_q6_weight(hc * d, lr, 64, true);
+            let m_wu = ctx.bind_weight_matrix(&wu, &mut cache).unwrap();
+            let m_up_ref = ctx.alloc_f16(seq * hc * d).unwrap();
+            let m_mix_ref = ctx.alloc_f16(seq * d).unwrap();
+            let m_mix_f = ctx.alloc_f16(seq * d).unwrap();
+            let b = ctx.begin_batch().unwrap();
+            b.encode_linear(&m_mid_f, seq, &m_wu, None, &m_up_ref);
+            b.barrier();
+            b.encode_q4_hc_sigmoid_mix_mean(&m_up_ref, &mx, &m_mix_ref, seq, hc, d);
+            assert!(b.try_encode_q4_hc_up_sigmoid_mix_q6_small(&m_mid_f, &mx, &m_wu, &m_mix_f, seq, hc, d, lr));
+            b.commit_and_wait();
+            let eu = m_mix_ref.to_f32_vec_from_f16().iter().zip(m_mix_f.to_f32_vec_from_f16().iter()).map(|(a, b)| (a - b).abs() / a.abs().max(1.0)).fold(0.0f32, f32::max);
+            assert!(eu < 3e-3, "q4_hc_up_sigmoid_mix_q6_small mismatch (seq={seq}): {eu}");
+
+            // 5c. qmm_mlx_q6_swiglu_small
+            let wg = make_q6_weight(128, 256, 64, true);
+            let wup = make_q6_weight(128, 256, 64, true);
+            let m_wg = ctx.bind_weight_matrix(&wg, &mut cache).unwrap();
+            let m_wup = ctx.bind_weight_matrix(&wup, &mut cache).unwrap();
+            let mxs = ctx.from_f16_of_f32_slice(&x[..seq * 256]).unwrap();
+            let mg = ctx.alloc_f16(seq * 128).unwrap();
+            let mu = ctx.alloc_f16(seq * 128).unwrap();
+            let mf = ctx.alloc_f16(seq * 128).unwrap();
+            let b = ctx.begin_batch().unwrap();
+            b.encode_linear(&mxs, seq, &m_wg, None, &mg);
+            b.encode_linear(&mxs, seq, &m_wup, None, &mu);
+            b.barrier();
+            b.encode_swiglu_inplace(&mg, &mu, seq * 128);
+            assert!(b.try_encode_qmm_swiglu_small(&mxs, seq, &m_wg, &m_wup, &mf));
+            b.commit_and_wait();
+            let es = mg.to_f32_vec_from_f16().iter().zip(mf.to_f32_vec_from_f16().iter()).map(|(a, b)| (a - b).abs() / a.abs().max(1.0)).fold(0.0f32, f32::max);
+            assert!(es < 3e-3, "qmm_mlx_q6_swiglu_small mismatch (seq={seq}): {es}");
+
+            // 5d. qmm_mlx_q6_small_argmax
+            let wlm = make_q6_weight(1024, 256, 64, true);
+            let m_wlm = ctx.bind_weight_matrix(&wlm, &mut cache).unwrap();
+            let m_logits = ctx.alloc_f32(seq * 1024).unwrap();
+            let m_pv = ctx.alloc_f32(seq * 256).unwrap();
+            let m_pi = ctx.alloc_u32(seq * 256).unwrap();
+            let m_ao = ctx.alloc_u32(seq).unwrap();
+            let b = ctx.begin_batch().unwrap();
+            b.encode_linear_f32out(&mxs, seq, &m_wlm, None, &m_logits);
+            assert!(b.try_encode_qmm_lm_head_argmax_small(&mxs, seq, &m_wlm, &m_pv, &m_pi, &m_ao));
+            b.commit_and_wait();
+            let l_all = m_logits.as_f32_slice();
+            let ao = m_ao.as_u32_slice();
+            for t in 0..seq {
+                let row = &l_all[t * 1024..(t + 1) * 1024];
+                let exp_i = row.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+                assert_eq!(ao[t], exp_i, "qmm_mlx_q6_small_argmax mismatch (seq={seq}, t={t})");
+            }
+
+            // 5e. moe_q6_small_coalesced (with realistic shared + unique experts!)
+            let ne = 16usize;
+            let inter = 128usize;
+            let h = 256usize;
+            let top_k = 4usize;
+            let mut make_moe = |out_f: usize, in_f: usize| {
+                let mut raw_w = Vec::with_capacity(ne * out_f * (in_f * 6 / 8));
+                let mut sc = Vec::with_capacity(ne * out_f * (in_f / 64));
+                let mut bi = Vec::with_capacity(ne * out_f * (in_f / 64));
+                for e in 0..ne {
+                    for r in 0..out_f {
+                        for g in 0..(in_f / 64) {
+                            sc.push(half::bf16::from_f32(0.01 + 0.005 * (((e * 7 + r + g) % 5) as f32)));
+                            bi.push(half::bf16::from_f32(-0.3 + 0.05 * (((e + r * 3 + g) % 7) as f32)));
+                        }
+                        for c in 0..(in_f * 6 / 8) {
+                            raw_w.push(((e * 17 + r * 11 + c * 5) & 0xFF) as u8);
+                        }
+                    }
+                }
+                let wt = Tensor::from_bytes(raw_w, vec![ne, out_f, in_f * 6 / 32], DType::U32).unwrap();
+                let st = Tensor::from_bytes(sc.iter().flat_map(|v| v.to_le_bytes()).collect(), vec![ne, out_f, in_f / 64], DType::BF16).unwrap();
+                let bt = Tensor::from_bytes(bi.iter().flat_map(|v| v.to_le_bytes()).collect(), vec![ne, out_f, in_f / 64], DType::BF16).unwrap();
+                ctx.bind_stacked_q4_weights(&wt, &st, &bt, ne, out_f, in_f, 64, &mut cache).unwrap()
+            };
+            let sw_g = make_moe(inter, h);
+            let sw_u = make_moe(inter, h);
+            let sw_d = make_moe(h, inter);
+            let ids: Vec<u32> = (0..seq as u32).flat_map(|t| [1u32, 3u32, (t * 2 + 5) % 16, (t * 3 + 7) % 16]).collect();
+            let wts: Vec<f32> = (0..seq * top_k).map(|i| 0.1 + 0.05 * (i % 4) as f32).collect();
+            let sh_out: Vec<f32> = (0..seq * h).map(|i| f16::from_f32(((i as f32) * 0.02).cos() * 0.3).to_f32()).collect();
+            let sh_g: Vec<f32> = (0..seq).map(|t| 0.4 - 0.1 * t as f32).collect();
+
+            let mids = ctx.from_u32_slice(&ids).unwrap();
+            let mwts = ctx.from_f32_slice(&wts).unwrap();
+            let msh = ctx.from_f16_of_f32_slice(&sh_out).unwrap();
+            let msg = ctx.from_f32_slice(&sh_g).unwrap();
+            let mhid_ref = ctx.alloc_f16(seq * top_k * inter).unwrap();
+            let mout_ref = ctx.alloc_f16(seq * h).unwrap();
+            let mhid_c = ctx.alloc_f16(seq * top_k * inter).unwrap();
+            let mslots_c = ctx.alloc_f16(seq * top_k * h).unwrap();
+            let mcoal = ctx.alloc_u32(641).unwrap();
+            let mout_c = ctx.alloc_f16(seq * h).unwrap();
+
+            let b = ctx.begin_batch().unwrap();
+            b.encode_moe_q4_gate_up_swiglu(&mxs, &mids, &sw_g, &sw_u, &mhid_ref, seq, top_k);
+            b.barrier();
+            b.encode_moe_q4_down_weighted_add_shared(&mhid_ref, &mids, &mwts, &sw_d, &msh, &msg, &mout_ref, seq, top_k);
+            assert!(b.try_encode_moe_q6_small_coalesced(&mxs, &mids, &mwts, &mcoal, &sw_g, &sw_u, &sw_d, &mhid_c, &mslots_c, &msh, &msg, &mout_c, seq, top_k));
+            b.commit_and_wait();
+            let emoe = mout_ref.to_f32_vec_from_f16().iter().zip(mout_c.to_f32_vec_from_f16().iter()).map(|(a, b)| (a - b).abs() / a.abs().max(1.0)).fold(0.0f32, f32::max);
+            assert!(emoe < 4e-3, "moe_q6_small_coalesced mismatch (seq={seq}): {emoe}");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_mtp_verify_breakdown() {
+        use std::time::Instant;
+        let ctx = MetalContext::new().unwrap();
+        let mut cache = HashMap::new();
+        println!("\n=== MTP VERIFY BREAKDOWN (seq = 1, 2, 3, 4) ===");
+
+        // 1. Dense Q6 projections across seq=1..4
+        for (name, out_f, in_f, reps, f32out) in [
+            ("in_proj_qkv [8192,2048]", 8192usize, 2048usize, 30usize, false),
+            ("hc_down     [260,8192] ", 260, 8192, 80, false),
+            ("hc_up       [8192,256] ", 8192, 256, 80, false),
+            ("lm_head  [248320,2048] ", 248320, 2048, 1, true),
+        ] {
+            let wm = make_q6_weight(out_f, in_f, 64, true);
+            let m_wm = ctx.bind_weight_matrix(&wm, &mut cache).unwrap();
+            let mx = ctx.alloc_f16(4 * in_f).unwrap();
+            let mo16 = ctx.alloc_f16(4 * out_f).unwrap();
+            let mo32 = ctx.alloc_f32(4 * out_f).unwrap();
+            print!("{name}:");
+            for seq in 1..=4 {
+                let iters = if out_f > 100_000 { 10 } else { 40 };
+                let b = ctx.begin_batch().unwrap();
+                if f32out { b.encode_linear_f32out(&mx, seq, &m_wm, None, &mo32); } else { b.encode_linear(&mx, seq, &m_wm, None, &mo16); }
+                b.commit_and_wait();
+                let t0 = Instant::now();
+                let b = ctx.begin_batch().unwrap();
+                for _ in 0..iters {
+                    if f32out { b.encode_linear_f32out(&mx, seq, &m_wm, None, &mo32); } else { b.encode_linear(&mx, seq, &m_wm, None, &mo16); }
+                    b.barrier();
+                }
+                b.commit_and_wait();
+                let ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+                print!("  s{seq}={:5.2}ms(x{reps}={:5.2}ms)", ms, ms * reps as f64);
+            }
+            println!();
+        }
+
+        // 1b. NEW fused HC down / HC up / lm_head argmax at seq=2..4
+        {
+            let wd = make_q6_weight(260, 8192, 64, true);
+            let m_wd = ctx.bind_weight_matrix(&wd, &mut cache).unwrap();
+            let mx = ctx.alloc_f16(4 * 8192).unwrap();
+            let mmid = ctx.alloc_f16(4 * 256).unwrap();
+            let minj = ctx.alloc_f32(4 * 4).unwrap();
+            print!("NEW hc_down_small (x80):");
+            for seq in 2..=4 {
+                let b = ctx.begin_batch().unwrap();
+                assert!(b.try_encode_q4_hc_down_silu_div_q6_small(&mx, &m_wd, &mmid, &minj, seq, 256, 4, true));
+                b.commit_and_wait();
+                let t0 = Instant::now();
+                let b = ctx.begin_batch().unwrap();
+                for _ in 0..40 {
+                    b.try_encode_q4_hc_down_silu_div_q6_small(&mx, &m_wd, &mmid, &minj, seq, 256, 4, true);
+                    b.barrier();
+                }
+                b.commit_and_wait();
+                let ms = t0.elapsed().as_secs_f64() * 1e3 / 40.0;
+                print!("  s{seq}={:5.2}ms(x80={:5.2}ms)", ms, ms * 80.0);
+            }
+            println!();
+
+            let wu = make_q6_weight(8192, 256, 64, true);
+            let m_wu = ctx.bind_weight_matrix(&wu, &mut cache).unwrap();
+            let mmix = ctx.alloc_f16(4 * 2048).unwrap();
+            print!("NEW hc_up_small   (x80):");
+            for seq in 2..=4 {
+                let b = ctx.begin_batch().unwrap();
+                assert!(b.try_encode_q4_hc_up_sigmoid_mix_q6_small(&mmid, &mx, &m_wu, &mmix, seq, 4, 2048, 256));
+                b.commit_and_wait();
+                let t0 = Instant::now();
+                let b = ctx.begin_batch().unwrap();
+                for _ in 0..40 {
+                    b.try_encode_q4_hc_up_sigmoid_mix_q6_small(&mmid, &mx, &m_wu, &mmix, seq, 4, 2048, 256);
+                    b.barrier();
+                }
+                b.commit_and_wait();
+                let ms = t0.elapsed().as_secs_f64() * 1e3 / 40.0;
+                print!("  s{seq}={:5.2}ms(x80={:5.2}ms)", ms, ms * 80.0);
+            }
+            println!();
+
+            let wlm = make_q6_weight(248320, 2048, 64, true);
+            let m_wlm = ctx.bind_weight_matrix(&wlm, &mut cache).unwrap();
+            let mxl = ctx.alloc_f16(4 * 2048).unwrap();
+            let mpv = ctx.alloc_f32(4 * 256).unwrap();
+            let mpi = ctx.alloc_u32(4 * 256).unwrap();
+            let mao = ctx.alloc_u32(4).unwrap();
+            print!("NEW lm_head argmax (x1):");
+            for seq in 2..=4 {
+                let b = ctx.begin_batch().unwrap();
+                assert!(b.try_encode_qmm_lm_head_argmax_small(&mxl, seq, &m_wlm, &mpv, &mpi, &mao));
+                b.commit_and_wait();
+                let t0 = Instant::now();
+                let b = ctx.begin_batch().unwrap();
+                for _ in 0..10 {
+                    b.try_encode_qmm_lm_head_argmax_small(&mxl, seq, &m_wlm, &mpv, &mpi, &mao);
+                    b.barrier();
+                }
+                b.commit_and_wait();
+                let ms = t0.elapsed().as_secs_f64() * 1e3 / 10.0;
+                print!("  s{seq}={:5.2}ms", ms);
+            }
+            println!();
+        }
+
+        // 2. MoE Q6 routed experts (256 experts, top_k=8, inter=512, hidden=2048) x40
+        {
+            let ne = 256usize;
+            let inter = 512usize;
+            let h = 2048usize;
+            let mut make_moe_q6 = |out_f: usize, in_f: usize| {
+                let raw_w = vec![0x55u8; ne * out_f * (in_f * 6 / 8)];
+                let sb = vec![0x3Cu8; ne * out_f * (in_f / 64) * 2];
+                let wt = Tensor::from_bytes(raw_w, vec![ne, out_f, in_f * 6 / 32], DType::U32).unwrap();
+                let st = Tensor::from_bytes(sb.clone(), vec![ne, out_f, in_f / 64], DType::BF16).unwrap();
+                let bt = Tensor::from_bytes(sb, vec![ne, out_f, in_f / 64], DType::BF16).unwrap();
+                ctx.bind_stacked_q4_weights(&wt, &st, &bt, ne, out_f, in_f, 64, &mut cache).unwrap()
+            };
+            let sw_g = make_moe_q6(inter, h);
+            let sw_u = make_moe_q6(inter, h);
+            let sw_d = make_moe_q6(h, inter);
+            let mx = ctx.alloc_f16(4 * h).unwrap();
+            let mhid = ctx.alloc_f16(4 * 8 * inter).unwrap();
+            let msh = ctx.alloc_f16(4 * h).unwrap();
+            let msg = ctx.alloc_f32(4).unwrap();
+            let mout = ctx.alloc_f16(4 * h).unwrap();
+            // Realistic: ~50% overlap across consecutive tokens (e.g. 4 shared + 4 fresh per tok)
+            let ids_vec: Vec<u32> = (0..4u32).flat_map(|t| (0..8u32).map(move |k| if k < 4 { k * 7 } else { (t * 4 + k) * 9 % 256 })).collect();
+            let wts_vec = vec![0.125f32; 4 * 8];
+            let mids = ctx.from_u32_slice(&ids_vec).unwrap();
+            let mwts = ctx.from_f32_slice(&wts_vec).unwrap();
+            print!("MoE Q6 (g+u+d, x40)    :");
+            for seq in 1..=4 {
+                let b = ctx.begin_batch().unwrap();
+                b.encode_moe_q4_gate_up_swiglu(&mx, &mids, &sw_g, &sw_u, &mhid, seq, 8);
+                b.barrier();
+                b.encode_moe_q4_down_weighted_add_shared(&mhid, &mids, &mwts, &sw_d, &msh, &msg, &mout, seq, 8);
+                b.commit_and_wait();
+                let t0 = Instant::now();
+                let b = ctx.begin_batch().unwrap();
+                for _ in 0..20 {
+                    b.encode_moe_q4_gate_up_swiglu(&mx, &mids, &sw_g, &sw_u, &mhid, seq, 8);
+                    b.barrier();
+                    b.encode_moe_q4_down_weighted_add_shared(&mhid, &mids, &mwts, &sw_d, &msh, &msg, &mout, seq, 8);
+                    b.barrier();
+                }
+                b.commit_and_wait();
+                let ms = t0.elapsed().as_secs_f64() * 1e3 / 20.0;
+                print!("  s{seq}={:5.2}ms(x40={:5.2}ms)", ms, ms * 40.0);
+            }
+            println!();
+
+            let mcoal = ctx.alloc_u32(641).unwrap();
+            let mslots = ctx.alloc_f16(4 * 8 * h).unwrap();
+            print!("NEW MoE coalesced (x40):");
+            for seq in 2..=4 {
+                let b = ctx.begin_batch().unwrap();
+                assert!(b.try_encode_moe_q6_small_coalesced(&mx, &mids, &mwts, &mcoal, &sw_g, &sw_u, &sw_d, &mhid, &mslots, &msh, &msg, &mout, seq, 8));
+                b.commit_and_wait();
+                let t0 = Instant::now();
+                let b = ctx.begin_batch().unwrap();
+                for _ in 0..20 {
+                    b.try_encode_moe_q6_small_coalesced(&mx, &mids, &mwts, &mcoal, &sw_g, &sw_u, &sw_d, &mhid, &mslots, &msh, &msg, &mout, seq, 8);
+                    b.barrier();
+                }
+                b.commit_and_wait();
+                let ms = t0.elapsed().as_secs_f64() * 1e3 / 20.0;
+                print!("  s{seq}={:5.2}ms(x40={:5.2}ms)", ms, ms * 40.0);
+            }
+            println!();
+        }
+
+        // 3. DeltaNet packed_snap (Hv=32, Hk=16, Dk=128, Dv=128) x30
+        {
+            let mq = ctx.alloc_f16(4 * 16 * 128).unwrap();
+            let mk = ctx.alloc_f16(4 * 16 * 128).unwrap();
+            let mv = ctx.alloc_f16(4 * 32 * 128).unwrap();
+            let ma = ctx.alloc_f16(4 * 32).unwrap();
+            let mb = ctx.alloc_f16(4 * 32).unwrap();
+            let mal = ctx.alloc_f32(32).unwrap();
+            let mdt = ctx.alloc_f32(32).unwrap();
+            let mst = ctx.alloc_f32(32 * 128 * 128).unwrap();
+            let msn = ctx.alloc_f32(4 * 32 * 128 * 128).unwrap();
+            let my = ctx.alloc_f16(4 * 32 * 128).unwrap();
+            print!("DeltaNet snap (x30)    :");
+            for seq in 1..=4 {
+                let b = ctx.begin_batch().unwrap();
+                b.encode_gated_delta_recurrence_snap(&mq, &mk, &mv, &ma, &mb, &mal, &mdt, &mst, &my, &msn, seq, 16, 32, 128, 128);
+                b.commit_and_wait();
+                let t0 = Instant::now();
+                let b = ctx.begin_batch().unwrap();
+                for _ in 0..30 {
+                    b.encode_gated_delta_recurrence_snap(&mq, &mk, &mv, &ma, &mb, &mal, &mdt, &mst, &my, &msn, seq, 16, 32, 128, 128);
+                    b.barrier();
+                }
+                b.commit_and_wait();
+                let ms = t0.elapsed().as_secs_f64() * 1e3 / 30.0;
+                print!("  s{seq}={:5.2}ms(x30={:5.2}ms)", ms, ms * 30.0);
+            }
+            println!();
         }
     }
 }

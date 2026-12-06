@@ -341,12 +341,13 @@ fn load_server_model(
         let eos_ids = collect_eos_ids(&model.config, &tokenizer);
         let model_type = model.config.model_type.clone();
         let summary = format!(
-            "{} on {} ({:.1} MB active / {:.1} GB total weights, vision: {}, prefix_cache: {}) loaded in {:.1} ms",
+            "{} on {} ({:.1} MB active / {:.1} GB total weights, vision: {}, mtp: {}, prefix_cache: {}) loaded in {:.1} ms",
             model.config.model_type,
             model.device_name(),
             model.active_weight_bytes() as f64 / (1024.0 * 1024.0),
             model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
             model.has_vision(),
+            model.has_mtp(),
             cache_desc,
             t0.elapsed().as_secs_f64() * 1000.0
         );
@@ -766,13 +767,24 @@ fn execute_engine_job(
             } else {
                 "stop"
             };
+            let mtp_str = if let Some(rate) = info.speculative_acceptance_rate {
+                format!(
+                    " | mtp={}/{} ({:.0}%)",
+                    info.speculative_accepted,
+                    info.speculative_proposed,
+                    rate * 100.0
+                )
+            } else {
+                String::new()
+            };
             eprintln!(
-                "[mllm-serve] req: prompt={} tok (cached={} tok) in {:.1} ms | decode={} tok ({:.1} tok/s) | json={} think={}",
+                "[mllm-serve] req: prompt={} tok (cached={} tok) in {:.1} ms | decode={} tok ({:.1} tok/s){} | json={} think={}",
                 info.prompt_tokens,
                 info.cached_tokens,
                 info.prompt_ms,
                 info.completion_tokens,
                 info.decode_tok_per_sec,
+                mtp_str,
                 use_json_grammar,
                 effective_thinking,
             );

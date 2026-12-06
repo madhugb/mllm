@@ -44,6 +44,11 @@ impl SafetensorsStore {
             let mut unique: Vec<String> = idx.weight_map.into_values().collect();
             unique.sort();
             unique.dedup();
+            // Auto-load sidecar `mtp.safetensors` if present alongside a sharded model
+            let mtp_sidecar = model_dir.join("mtp.safetensors");
+            if mtp_sidecar.exists() && !unique.iter().any(|s| s == "mtp.safetensors") {
+                unique.push("mtp.safetensors".to_string());
+            }
             unique
         } else {
             let single = model_dir.join("model.safetensors");

@@ -4102,6 +4102,444 @@ kernel void qmv_mlx_q6_bf16_f32out(
     qmv_mlx_q6_impl<bfloat, float>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg);
 }
 
+/// Compile-time specialized small-batch 6-bit MLX QMM (`SEQ = 2, 3, 4`, 1 row/sg, 4 sg/TG).
+/// Separate entry points per `SEQ` guarantee minimum register pressure (zero bloat from unused branches!).
+template <typename SBType, typename OutType, uint SEQ>
+inline void qmm_mlx_q6_s_impl(
+    const device half* x,
+    const device uint* weight,
+    const device SBType* scales,
+    const device SBType* biases,
+    const device float* lin_bias,
+    device OutType* out,
+    constant LinearQuantParams& p,
+    uint tgid,
+    uint simd_lane,
+    uint simd_id,
+    uint simds_per_tg
+) {
+    uint row = tgid * simds_per_tg + simd_id;
+    if (row >= p.out_features) return;
+
+    uint chunks_per_row = p.in_features >> 4u;
+    uint words_per_row = chunks_per_row * 3u;
+    uint group_shift = ctz(p.group_size);
+    uint groups_per_row = p.in_features >> group_shift;
+
+    uint rw = row * words_per_row;
+    uint rsb = row * groups_per_row;
+    float lb = p.has_linear_bias ? lin_bias[row] : 0.0f;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint c = simd_lane; c < chunks_per_row; c += 32u) {
+        const device uint* wu = weight + rw + c * 3u;
+        uint u0 = wu[0], u1 = wu[1], u2 = wu[2];
+        uint s0 = u0 & 0xFFFFu, s1 = u0 >> 16u;
+        uint s2 = u1 & 0xFFFFu, s3 = u1 >> 16u;
+        uint s4 = u2 & 0xFFFFu, s5 = u2 >> 16u;
+        float4 w0 = float4(float(s0 & 0x3Fu), float((s0 >> 6u) & 0x3Fu), float(((s0 >> 12u) | (s1 << 4u)) & 0x3Fu), float((s1 >> 2u) & 0x3Fu));
+        float4 w1 = float4(float((s1 >> 8u) & 0x3Fu), float(((s1 >> 14u) | (s2 << 2u)) & 0x3Fu), float((s2 >> 4u) & 0x3Fu), float(s2 >> 10u));
+        float4 w2 = float4(float(s3 & 0x3Fu), float((s3 >> 6u) & 0x3Fu), float(((s3 >> 12u) | (s4 << 4u)) & 0x3Fu), float((s4 >> 2u) & 0x3Fu));
+        float4 w3 = float4(float((s4 >> 8u) & 0x3Fu), float(((s4 >> 14u) | (s5 << 2u)) & 0x3Fu), float((s5 >> 4u) & 0x3Fu), float(s5 >> 10u));
+        uint g = (c << 4u) >> group_shift;
+        float sc = float(scales[rsb + g]);
+        float bi = float(biases[rsb + g]);
+        uint x_col = c << 4u;
+
+        const device half4* xp = (const device half4*)(x + x_col);
+        float4 f0 = float4(xp[0]), f1 = float4(xp[1]), f2 = float4(xp[2]), f3 = float4(xp[3]);
+        float4 s4x = (f0 + f1) + (f2 + f3);
+        a0 = fma(sc, (dot(w0, f0) + dot(w1, f1)) + (dot(w2, f2) + dot(w3, f3)), fma(bi, (s4x.x + s4x.y) + (s4x.z + s4x.w), a0));
+
+        xp = (const device half4*)(x + p.in_features + x_col);
+        f0 = float4(xp[0]); f1 = float4(xp[1]); f2 = float4(xp[2]); f3 = float4(xp[3]);
+        s4x = (f0 + f1) + (f2 + f3);
+        a1 = fma(sc, (dot(w0, f0) + dot(w1, f1)) + (dot(w2, f2) + dot(w3, f3)), fma(bi, (s4x.x + s4x.y) + (s4x.z + s4x.w), a1));
+
+        if (SEQ >= 3u) {
+            xp = (const device half4*)(x + 2u * p.in_features + x_col);
+            f0 = float4(xp[0]); f1 = float4(xp[1]); f2 = float4(xp[2]); f3 = float4(xp[3]);
+            s4x = (f0 + f1) + (f2 + f3);
+            a2 = fma(sc, (dot(w0, f0) + dot(w1, f1)) + (dot(w2, f2) + dot(w3, f3)), fma(bi, (s4x.x + s4x.y) + (s4x.z + s4x.w), a2));
+        }
+        if (SEQ >= 4u) {
+            xp = (const device half4*)(x + 3u * p.in_features + x_col);
+            f0 = float4(xp[0]); f1 = float4(xp[1]); f2 = float4(xp[2]); f3 = float4(xp[3]);
+            s4x = (f0 + f1) + (f2 + f3);
+            a3 = fma(sc, (dot(w0, f0) + dot(w1, f1)) + (dot(w2, f2) + dot(w3, f3)), fma(bi, (s4x.x + s4x.y) + (s4x.z + s4x.w), a3));
+        }
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1);
+    if (SEQ >= 3u) a2 = simd_sum(a2);
+    if (SEQ >= 4u) a3 = simd_sum(a3);
+    if (simd_lane == 0u) {
+        out[row] = OutType(a0 + lb);
+        out[p.out_features + row] = OutType(a1 + lb);
+        if (SEQ >= 3u) out[2u * p.out_features + row] = OutType(a2 + lb);
+        if (SEQ >= 4u) out[3u * p.out_features + row] = OutType(a3 + lb);
+    }
+}
+
+#define DEFINE_QMM_Q6_S(S) \
+kernel void qmm_mlx_q6_s##S( \
+    const device half* x [[buffer(0)]], const device uint* weight [[buffer(1)]], \
+    const device half* scales [[buffer(2)]], const device half* biases [[buffer(3)]], \
+    const device float* lin_bias [[buffer(4)]], device half* out [[buffer(5)]], \
+    constant LinearQuantParams& p [[buffer(6)]], uint tgid [[threadgroup_position_in_grid]], \
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]], \
+    uint simds_per_tg [[simdgroups_per_threadgroup]] \
+) { qmm_mlx_q6_s_impl<half, half, S>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg); } \
+kernel void qmm_mlx_q6_s##S##_bf16( \
+    const device half* x [[buffer(0)]], const device uint* weight [[buffer(1)]], \
+    const device bfloat* scales [[buffer(2)]], const device bfloat* biases [[buffer(3)]], \
+    const device float* lin_bias [[buffer(4)]], device half* out [[buffer(5)]], \
+    constant LinearQuantParams& p [[buffer(6)]], uint tgid [[threadgroup_position_in_grid]], \
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]], \
+    uint simds_per_tg [[simdgroups_per_threadgroup]] \
+) { qmm_mlx_q6_s_impl<bfloat, half, S>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg); } \
+kernel void qmm_mlx_q6_s##S##_f32out( \
+    const device half* x [[buffer(0)]], const device uint* weight [[buffer(1)]], \
+    const device half* scales [[buffer(2)]], const device half* biases [[buffer(3)]], \
+    const device float* lin_bias [[buffer(4)]], device float* out [[buffer(5)]], \
+    constant LinearQuantParams& p [[buffer(6)]], uint tgid [[threadgroup_position_in_grid]], \
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]], \
+    uint simds_per_tg [[simdgroups_per_threadgroup]] \
+) { qmm_mlx_q6_s_impl<half, float, S>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg); } \
+kernel void qmm_mlx_q6_s##S##_bf16_f32out( \
+    const device half* x [[buffer(0)]], const device uint* weight [[buffer(1)]], \
+    const device bfloat* scales [[buffer(2)]], const device bfloat* biases [[buffer(3)]], \
+    const device float* lin_bias [[buffer(4)]], device float* out [[buffer(5)]], \
+    constant LinearQuantParams& p [[buffer(6)]], uint tgid [[threadgroup_position_in_grid]], \
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]], \
+    uint simds_per_tg [[simdgroups_per_threadgroup]] \
+) { qmm_mlx_q6_s_impl<bfloat, float, S>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg); }
+
+/// 2-rows/simdgroup specialized `seq == 2` 6-bit MLX QMM (`out_features >= 64`):
+/// Loads `x[0]` and `x[1]` ONCE per 2 weight rows (2x less activation traffic, half the TGs!).
+template <typename SBType, typename OutType>
+inline void qmm_mlx_q6_s2_2r_impl(
+    const device half* x,
+    const device uint* weight,
+    const device SBType* scales,
+    const device SBType* biases,
+    const device float* lin_bias,
+    device OutType* out,
+    constant LinearQuantParams& p,
+    uint tgid,
+    uint simd_lane,
+    uint simd_id,
+    uint simds_per_tg
+) {
+    uint row0 = (tgid * simds_per_tg + simd_id) * 2u;
+    if (row0 >= p.out_features) return;
+    bool has1 = (row0 + 1u) < p.out_features;
+
+    uint chunks_per_row = p.in_features >> 4u;
+    uint words_per_row = chunks_per_row * 3u;
+    uint group_shift = ctz(p.group_size);
+    uint groups_per_row = p.in_features >> group_shift;
+
+    uint rw0 = row0 * words_per_row;
+    uint rsb0 = row0 * groups_per_row;
+    float a00 = 0.0f, a01 = 0.0f, a10 = 0.0f, a11 = 0.0f;
+
+    for (uint c = simd_lane; c < chunks_per_row; c += 32u) {
+        uint x_col = c << 4u;
+        uint g = x_col >> group_shift;
+        uint w_off = c * 3u;
+
+        const device half4* xp0 = (const device half4*)(x + x_col);
+        half4 x00 = xp0[0], x01 = xp0[1], x02 = xp0[2], x03 = xp0[3];
+        float4 sf0 = (float4(x00) + float4(x01)) + (float4(x02) + float4(x03));
+        float xs0 = (sf0.x + sf0.y) + (sf0.z + sf0.w);
+
+        const device half4* xp1 = (const device half4*)(x + p.in_features + x_col);
+        half4 x10 = xp1[0], x11 = xp1[1], x12 = xp1[2], x13 = xp1[3];
+        float4 sf1 = (float4(x10) + float4(x11)) + (float4(x12) + float4(x13));
+        float xs1 = (sf1.x + sf1.y) + (sf1.z + sf1.w);
+
+        // Row 0: unpack 16 Q6 weights ONCE for both tokens
+        const device uint* wu = weight + rw0 + w_off;
+        uint u0 = wu[0], u1 = wu[1], u2 = wu[2];
+        uint s0 = u0 & 0xFFFFu, s1 = u0 >> 16u;
+        uint s2 = u1 & 0xFFFFu, s3 = u1 >> 16u;
+        uint s4 = u2 & 0xFFFFu, s5 = u2 >> 16u;
+        float4 w0 = float4(float(s0 & 0x3Fu), float((s0 >> 6u) & 0x3Fu), float(((s0 >> 12u) | (s1 << 4u)) & 0x3Fu), float((s1 >> 2u) & 0x3Fu));
+        float4 w1 = float4(float((s1 >> 8u) & 0x3Fu), float(((s1 >> 14u) | (s2 << 2u)) & 0x3Fu), float((s2 >> 4u) & 0x3Fu), float(s2 >> 10u));
+        float4 w2 = float4(float(s3 & 0x3Fu), float((s3 >> 6u) & 0x3Fu), float(((s3 >> 12u) | (s4 << 4u)) & 0x3Fu), float((s4 >> 2u) & 0x3Fu));
+        float4 w3 = float4(float((s4 >> 8u) & 0x3Fu), float(((s4 >> 14u) | (s5 << 2u)) & 0x3Fu), float((s5 >> 4u) & 0x3Fu), float(s5 >> 10u));
+        float sc0 = float(scales[rsb0 + g]);
+        float bi0 = float(biases[rsb0 + g]);
+        a00 = fma(sc0, (dot(w0, float4(x00)) + dot(w1, float4(x01))) + (dot(w2, float4(x02)) + dot(w3, float4(x03))), fma(bi0, xs0, a00));
+        a01 = fma(sc0, (dot(w0, float4(x10)) + dot(w1, float4(x11))) + (dot(w2, float4(x12)) + dot(w3, float4(x13))), fma(bi0, xs1, a01));
+
+        if (has1) {
+            wu = weight + rw0 + words_per_row + w_off;
+            u0 = wu[0]; u1 = wu[1]; u2 = wu[2];
+            s0 = u0 & 0xFFFFu; s1 = u0 >> 16u;
+            s2 = u1 & 0xFFFFu; s3 = u1 >> 16u;
+            s4 = u2 & 0xFFFFu; s5 = u2 >> 16u;
+            w0 = float4(float(s0 & 0x3Fu), float((s0 >> 6u) & 0x3Fu), float(((s0 >> 12u) | (s1 << 4u)) & 0x3Fu), float((s1 >> 2u) & 0x3Fu));
+            w1 = float4(float((s1 >> 8u) & 0x3Fu), float(((s1 >> 14u) | (s2 << 2u)) & 0x3Fu), float((s2 >> 4u) & 0x3Fu), float(s2 >> 10u));
+            w2 = float4(float(s3 & 0x3Fu), float((s3 >> 6u) & 0x3Fu), float(((s3 >> 12u) | (s4 << 4u)) & 0x3Fu), float((s4 >> 2u) & 0x3Fu));
+            w3 = float4(float((s4 >> 8u) & 0x3Fu), float(((s4 >> 14u) | (s5 << 2u)) & 0x3Fu), float((s5 >> 4u) & 0x3Fu), float(s5 >> 10u));
+            float sc1 = float(scales[rsb0 + groups_per_row + g]);
+            float bi1 = float(biases[rsb0 + groups_per_row + g]);
+            a10 = fma(sc1, (dot(w0, float4(x00)) + dot(w1, float4(x01))) + (dot(w2, float4(x02)) + dot(w3, float4(x03))), fma(bi1, xs0, a10));
+            a11 = fma(sc1, (dot(w0, float4(x10)) + dot(w1, float4(x11))) + (dot(w2, float4(x12)) + dot(w3, float4(x13))), fma(bi1, xs1, a11));
+        }
+    }
+
+    a00 = simd_sum(a00); a01 = simd_sum(a01);
+    a10 = simd_sum(a10); a11 = simd_sum(a11);
+    if (simd_lane == 0u) {
+        float lb0 = p.has_linear_bias ? lin_bias[row0] : 0.0f;
+        out[row0] = OutType(a00 + lb0);
+        out[p.out_features + row0] = OutType(a01 + lb0);
+        if (has1) {
+            float lb1 = p.has_linear_bias ? lin_bias[row0 + 1u] : 0.0f;
+            out[row0 + 1u] = OutType(a10 + lb1);
+            out[p.out_features + row0 + 1u] = OutType(a11 + lb1);
+        }
+    }
+}
+
+kernel void qmm_mlx_q6_s2_2r(
+    const device half* x [[buffer(0)]], const device uint* weight [[buffer(1)]],
+    const device half* scales [[buffer(2)]], const device half* biases [[buffer(3)]],
+    const device float* lin_bias [[buffer(4)]], device half* out [[buffer(5)]],
+    constant LinearQuantParams& p [[buffer(6)]], uint tgid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg [[simdgroups_per_threadgroup]]
+) { qmm_mlx_q6_s2_2r_impl<half, half>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg); }
+
+kernel void qmm_mlx_q6_s2_2r_bf16(
+    const device half* x [[buffer(0)]], const device uint* weight [[buffer(1)]],
+    const device bfloat* scales [[buffer(2)]], const device bfloat* biases [[buffer(3)]],
+    const device float* lin_bias [[buffer(4)]], device half* out [[buffer(5)]],
+    constant LinearQuantParams& p [[buffer(6)]], uint tgid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg [[simdgroups_per_threadgroup]]
+) { qmm_mlx_q6_s2_2r_impl<bfloat, half>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg); }
+
+kernel void qmm_mlx_q6_s2_2r_f32out(
+    const device half* x [[buffer(0)]], const device uint* weight [[buffer(1)]],
+    const device half* scales [[buffer(2)]], const device half* biases [[buffer(3)]],
+    const device float* lin_bias [[buffer(4)]], device float* out [[buffer(5)]],
+    constant LinearQuantParams& p [[buffer(6)]], uint tgid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg [[simdgroups_per_threadgroup]]
+) { qmm_mlx_q6_s2_2r_impl<half, float>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg); }
+
+kernel void qmm_mlx_q6_s2_2r_bf16_f32out(
+    const device half* x [[buffer(0)]], const device uint* weight [[buffer(1)]],
+    const device bfloat* scales [[buffer(2)]], const device bfloat* biases [[buffer(3)]],
+    const device float* lin_bias [[buffer(4)]], device float* out [[buffer(5)]],
+    constant LinearQuantParams& p [[buffer(6)]], uint tgid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg [[simdgroups_per_threadgroup]]
+) { qmm_mlx_q6_s2_2r_impl<bfloat, float>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg); }
+
+DEFINE_QMM_Q6_S(2)
+DEFINE_QMM_Q6_S(3)
+DEFINE_QMM_Q6_S(4)
+#undef DEFINE_QMM_Q6_S
+
+/// General small-batch 6-bit MLX QMM (`seq_len = 5..=8`, 1 row/simdgroup, 4 sg/TG).
+template <typename SBType, typename OutType>
+inline void qmm_mlx_q6_small_impl(
+    const device half* x,
+    const device uint* weight,
+    const device SBType* scales,
+    const device SBType* biases,
+    const device float* lin_bias,
+    device OutType* out,
+    constant LinearQuantParams& p,
+    uint tgid,
+    uint simd_lane,
+    uint simd_id,
+    uint simds_per_tg
+) {
+    uint row = tgid * simds_per_tg + simd_id;
+    if (row >= p.out_features) return;
+
+    uint chunks_per_row = p.in_features >> 4u;
+    uint words_per_row = chunks_per_row * 3u;
+    uint group_shift = ctz(p.group_size);
+    uint groups_per_row = p.in_features >> group_shift;
+    uint seq = min(p.seq_len, 8u);
+
+    uint rw = row * words_per_row;
+    uint rsb = row * groups_per_row;
+    float lb = p.has_linear_bias ? lin_bias[row] : 0.0f;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint c = simd_lane; c < chunks_per_row; c += 32u) {
+        const device uint* wu = weight + rw + c * 3u;
+        uint u0 = wu[0], u1 = wu[1], u2 = wu[2];
+        uint s0 = u0 & 0xFFFFu, s1 = u0 >> 16u;
+        uint s2 = u1 & 0xFFFFu, s3 = u1 >> 16u;
+        uint s4 = u2 & 0xFFFFu, s5 = u2 >> 16u;
+        float4 w0 = float4(float(s0 & 0x3Fu), float((s0 >> 6u) & 0x3Fu), float(((s0 >> 12u) | (s1 << 4u)) & 0x3Fu), float((s1 >> 2u) & 0x3Fu));
+        float4 w1 = float4(float((s1 >> 8u) & 0x3Fu), float(((s1 >> 14u) | (s2 << 2u)) & 0x3Fu), float((s2 >> 4u) & 0x3Fu), float(s2 >> 10u));
+        float4 w2 = float4(float(s3 & 0x3Fu), float((s3 >> 6u) & 0x3Fu), float(((s3 >> 12u) | (s4 << 4u)) & 0x3Fu), float((s4 >> 2u) & 0x3Fu));
+        float4 w3 = float4(float((s4 >> 8u) & 0x3Fu), float(((s4 >> 14u) | (s5 << 2u)) & 0x3Fu), float((s5 >> 4u) & 0x3Fu), float(s5 >> 10u));
+        uint g = (c << 4u) >> group_shift;
+        float sc = float(scales[rsb + g]);
+        float bi = float(biases[rsb + g]);
+        uint x_col = c << 4u;
+
+        for (uint t = 0u; t < seq; ++t) {
+            const device half4* xp = (const device half4*)(x + t * p.in_features + x_col);
+            float4 fx0 = float4(xp[0]), fx1 = float4(xp[1]), fx2 = float4(xp[2]), fx3 = float4(xp[3]);
+            float4 s4x = (fx0 + fx1) + (fx2 + fx3);
+            float x_sum = (s4x.x + s4x.y) + (s4x.z + s4x.w);
+            float d = (dot(w0, fx0) + dot(w1, fx1))
+                    + (dot(w2, fx2) + dot(w3, fx3));
+            acc[t] = fma(sc, d, fma(bi, x_sum, acc[t]));
+        }
+    }
+
+    for (uint t = 0u; t < seq; ++t) {
+        float v = simd_sum(acc[t]);
+        if (simd_lane == 0u) {
+            out[t * p.out_features + row] = OutType(v + lb);
+        }
+    }
+}
+
+kernel void qmm_mlx_q6_small(
+    const device half* x [[buffer(0)]], const device uint* weight [[buffer(1)]],
+    const device half* scales [[buffer(2)]], const device half* biases [[buffer(3)]],
+    const device float* lin_bias [[buffer(4)]], device half* out [[buffer(5)]],
+    constant LinearQuantParams& p [[buffer(6)]], uint tgid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg [[simdgroups_per_threadgroup]]
+) { qmm_mlx_q6_small_impl<half, half>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg); }
+
+kernel void qmm_mlx_q6_small_bf16(
+    const device half* x [[buffer(0)]], const device uint* weight [[buffer(1)]],
+    const device bfloat* scales [[buffer(2)]], const device bfloat* biases [[buffer(3)]],
+    const device float* lin_bias [[buffer(4)]], device half* out [[buffer(5)]],
+    constant LinearQuantParams& p [[buffer(6)]], uint tgid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg [[simdgroups_per_threadgroup]]
+) { qmm_mlx_q6_small_impl<bfloat, half>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg); }
+
+kernel void qmm_mlx_q6_small_f32out(
+    const device half* x [[buffer(0)]], const device uint* weight [[buffer(1)]],
+    const device half* scales [[buffer(2)]], const device half* biases [[buffer(3)]],
+    const device float* lin_bias [[buffer(4)]], device float* out [[buffer(5)]],
+    constant LinearQuantParams& p [[buffer(6)]], uint tgid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg [[simdgroups_per_threadgroup]]
+) { qmm_mlx_q6_small_impl<half, float>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg); }
+
+kernel void qmm_mlx_q6_small_bf16_f32out(
+    const device half* x [[buffer(0)]], const device uint* weight [[buffer(1)]],
+    const device bfloat* scales [[buffer(2)]], const device bfloat* biases [[buffer(3)]],
+    const device float* lin_bias [[buffer(4)]], device float* out [[buffer(5)]],
+    constant LinearQuantParams& p [[buffer(6)]], uint tgid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg [[simdgroups_per_threadgroup]]
+) { qmm_mlx_q6_small_impl<bfloat, float>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg); }
+
+/// Small-batch 8-bit MLX QMM (`seq_len = 2..=8`, 1 row/sg, 4 sg/TG).
+template <typename SBType, typename OutType>
+inline void qmm_mlx_q8_small_impl(
+    const device half* x,
+    const device uint* weight,
+    const device SBType* scales,
+    const device SBType* biases,
+    const device float* lin_bias,
+    device OutType* out,
+    constant LinearQuantParams& p,
+    uint tgid,
+    uint simd_lane,
+    uint simd_id,
+    uint simds_per_tg
+) {
+    uint row = tgid * simds_per_tg + simd_id;
+    if (row >= p.out_features) return;
+
+    uint chunks_per_row = p.in_features >> 4u;
+    uint words_per_row = chunks_per_row * 4u;
+    uint group_shift = ctz(p.group_size);
+    uint groups_per_row = p.in_features >> group_shift;
+    uint seq = min(p.seq_len, 8u);
+
+    uint rw = row * words_per_row;
+    uint rsb = row * groups_per_row;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (uint c = simd_lane; c < chunks_per_row; c += 32u) {
+        const device uint* wu = weight + rw + c * 4u;
+        uint u0 = wu[0], u1 = wu[1], u2 = wu[2], u3 = wu[3];
+        float4 w0 = float4(float(u0 & 0xFFu), float((u0 >> 8u) & 0xFFu), float((u0 >> 16u) & 0xFFu), float(u0 >> 24u));
+        float4 w1 = float4(float(u1 & 0xFFu), float((u1 >> 8u) & 0xFFu), float((u1 >> 16u) & 0xFFu), float(u1 >> 24u));
+        float4 w2 = float4(float(u2 & 0xFFu), float((u2 >> 8u) & 0xFFu), float((u2 >> 16u) & 0xFFu), float(u2 >> 24u));
+        float4 w3 = float4(float(u3 & 0xFFu), float((u3 >> 8u) & 0xFFu), float((u3 >> 16u) & 0xFFu), float(u3 >> 24u));
+        uint g = (c << 4u) >> group_shift;
+        float sc = float(scales[rsb + g]);
+        float bi = float(biases[rsb + g]);
+        uint x_col = c << 4u;
+
+        for (uint t = 0u; t < seq; ++t) {
+            const device half4* xp = (const device half4*)(x + t * p.in_features + x_col);
+            float4 fx0 = float4(xp[0]), fx1 = float4(xp[1]), fx2 = float4(xp[2]), fx3 = float4(xp[3]);
+            float4 s4x = (fx0 + fx1) + (fx2 + fx3);
+            float x_sum = (s4x.x + s4x.y) + (s4x.z + s4x.w);
+            float d = (dot(w0, fx0) + dot(w1, fx1))
+                    + (dot(w2, fx2) + dot(w3, fx3));
+            acc[t] = fma(sc, d, fma(bi, x_sum, acc[t]));
+        }
+    }
+
+    float lb = p.has_linear_bias ? lin_bias[row] : 0.0f;
+    for (uint t = 0u; t < seq; ++t) {
+        float v = simd_sum(acc[t]);
+        if (simd_lane == 0u) {
+            out[t * p.out_features + row] = OutType(v + lb);
+        }
+    }
+}
+
+kernel void qmm_mlx_q8_small(
+    const device half* x [[buffer(0)]], const device uint* weight [[buffer(1)]],
+    const device half* scales [[buffer(2)]], const device half* biases [[buffer(3)]],
+    const device float* lin_bias [[buffer(4)]], device half* out [[buffer(5)]],
+    constant LinearQuantParams& p [[buffer(6)]], uint tgid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg [[simdgroups_per_threadgroup]]
+) { qmm_mlx_q8_small_impl<half, half>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg); }
+
+kernel void qmm_mlx_q8_small_bf16(
+    const device half* x [[buffer(0)]], const device uint* weight [[buffer(1)]],
+    const device bfloat* scales [[buffer(2)]], const device bfloat* biases [[buffer(3)]],
+    const device float* lin_bias [[buffer(4)]], device half* out [[buffer(5)]],
+    constant LinearQuantParams& p [[buffer(6)]], uint tgid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg [[simdgroups_per_threadgroup]]
+) { qmm_mlx_q8_small_impl<bfloat, half>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg); }
+
+kernel void qmm_mlx_q8_small_f32out(
+    const device half* x [[buffer(0)]], const device uint* weight [[buffer(1)]],
+    const device half* scales [[buffer(2)]], const device half* biases [[buffer(3)]],
+    const device float* lin_bias [[buffer(4)]], device float* out [[buffer(5)]],
+    constant LinearQuantParams& p [[buffer(6)]], uint tgid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg [[simdgroups_per_threadgroup]]
+) { qmm_mlx_q8_small_impl<half, float>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg); }
+
+kernel void qmm_mlx_q8_small_bf16_f32out(
+    const device half* x [[buffer(0)]], const device uint* weight [[buffer(1)]],
+    const device bfloat* scales [[buffer(2)]], const device bfloat* biases [[buffer(3)]],
+    const device float* lin_bias [[buffer(4)]], device float* out [[buffer(5)]],
+    constant LinearQuantParams& p [[buffer(6)]], uint tgid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg [[simdgroups_per_threadgroup]]
+) { qmm_mlx_q8_small_impl<bfloat, float>(x, weight, scales, biases, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg); }
+
 /// Fused 6-bit LM-Head + Argmax stage 1 (256 TGs x 4 sg = 1024 active simdgroups).
 template <typename SBType>
 inline void qmv_mlx_q6_argmax_impl(
@@ -4217,7 +4655,273 @@ kernel void qmv_mlx_q6_argmax_bf16(
     qmv_mlx_q6_argmax_impl<bfloat>(x, weight, scales, biases, partial_vals, partial_idxs, p, sg_v, sg_i, tgid, num_tgs, tid, simd_lane, simd_id, simds_per_tg);
 }
 
-/// 8-bit MLX affine QMV fallback (F16 and F32 output).
+/// Fused small-batch (`seq = 2..=4`) Q6 SwiGLU: `out[t, row] = silu(x[t] @ W_gate[row]) * (x[t] @ W_up[row])`.
+template <typename SBType>
+inline void qmm_mlx_q6_swiglu_small_impl(
+    const device half* x,
+    const device uint* w_gate,
+    const device SBType* s_gate,
+    const device SBType* b_gate,
+    const device uint* w_up,
+    const device SBType* s_up,
+    const device SBType* b_up,
+    device half* out,
+    constant LinearQuantParams& p,
+    uint tgid,
+    uint simd_lane,
+    uint simd_id,
+    uint simds_per_tg
+) {
+    uint row = tgid * simds_per_tg + simd_id;
+    if (row >= p.out_features) return;
+    uint chunks_per_row = p.in_features >> 4u;
+    uint words_per_row = chunks_per_row * 3u;
+    uint group_shift = ctz(p.group_size);
+    uint groups_per_row = p.in_features >> group_shift;
+    uint rw = row * words_per_row;
+    uint rsb = row * groups_per_row;
+    uint seq = p.seq_len;
+
+    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+    float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+    for (uint c = simd_lane; c < chunks_per_row; c += 32u) {
+        uint g = (c << 4u) >> group_shift;
+        uint w_off = c * 3u;
+        float sg = float(s_gate[rsb + g]), bg = float(b_gate[rsb + g]);
+        float su = float(s_up[rsb + g]),   bu = float(b_up[rsb + g]);
+        const device uint* wg = w_gate + rw + w_off;
+        const device uint* wu = w_up + rw + w_off;
+        uint x_col = c << 4u;
+
+        const device half4* xp = (const device half4*)(x + x_col);
+        half4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+        float4 sf = (float4(x0) + float4(x1)) + (float4(x2) + float4(x3));
+        float xs = (sf.x + sf.y) + (sf.z + sf.w);
+        g0 = fma(sg, dot16_q6_u3(wg, x0, x1, x2, x3), fma(bg, xs, g0));
+        u0 = fma(su, dot16_q6_u3(wu, x0, x1, x2, x3), fma(bu, xs, u0));
+
+        xp = (const device half4*)(x + p.in_features + x_col);
+        x0 = xp[0]; x1 = xp[1]; x2 = xp[2]; x3 = xp[3];
+        sf = (float4(x0) + float4(x1)) + (float4(x2) + float4(x3));
+        xs = (sf.x + sf.y) + (sf.z + sf.w);
+        g1 = fma(sg, dot16_q6_u3(wg, x0, x1, x2, x3), fma(bg, xs, g1));
+        u1 = fma(su, dot16_q6_u3(wu, x0, x1, x2, x3), fma(bu, xs, u1));
+
+        if (seq >= 3u) {
+            xp = (const device half4*)(x + 2u * p.in_features + x_col);
+            x0 = xp[0]; x1 = xp[1]; x2 = xp[2]; x3 = xp[3];
+            sf = (float4(x0) + float4(x1)) + (float4(x2) + float4(x3));
+            xs = (sf.x + sf.y) + (sf.z + sf.w);
+            g2 = fma(sg, dot16_q6_u3(wg, x0, x1, x2, x3), fma(bg, xs, g2));
+            u2 = fma(su, dot16_q6_u3(wu, x0, x1, x2, x3), fma(bu, xs, u2));
+        }
+        if (seq >= 4u) {
+            xp = (const device half4*)(x + 3u * p.in_features + x_col);
+            x0 = xp[0]; x1 = xp[1]; x2 = xp[2]; x3 = xp[3];
+            sf = (float4(x0) + float4(x1)) + (float4(x2) + float4(x3));
+            xs = (sf.x + sf.y) + (sf.z + sf.w);
+            g3 = fma(sg, dot16_q6_u3(wg, x0, x1, x2, x3), fma(bg, xs, g3));
+            u3 = fma(su, dot16_q6_u3(wu, x0, x1, x2, x3), fma(bu, xs, u3));
+        }
+    }
+    g0 = simd_sum(g0); u0 = simd_sum(u0);
+    g1 = simd_sum(g1); u1 = simd_sum(u1);
+    if (seq >= 3u) { g2 = simd_sum(g2); u2 = simd_sum(u2); }
+    if (seq >= 4u) { g3 = simd_sum(g3); u3 = simd_sum(u3); }
+    if (simd_lane == 0u) {
+        out[row] = half((g0 / (1.0f + fast::exp(-g0))) * u0);
+        out[p.out_features + row] = half((g1 / (1.0f + fast::exp(-g1))) * u1);
+        if (seq >= 3u) out[2u * p.out_features + row] = half((g2 / (1.0f + fast::exp(-g2))) * u2);
+        if (seq >= 4u) out[3u * p.out_features + row] = half((g3 / (1.0f + fast::exp(-g3))) * u3);
+    }
+}
+
+kernel void qmm_mlx_q6_swiglu_small(
+    const device half* x [[buffer(0)]], const device uint* w_gate [[buffer(1)]],
+    const device half* s_gate [[buffer(2)]], const device half* b_gate [[buffer(3)]],
+    const device uint* w_up [[buffer(4)]], const device half* s_up [[buffer(5)]],
+    const device half* b_up [[buffer(6)]], device half* out [[buffer(7)]],
+    constant LinearQuantParams& p [[buffer(8)]], uint tgid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg [[simdgroups_per_threadgroup]]
+) { qmm_mlx_q6_swiglu_small_impl<half>(x, w_gate, s_gate, b_gate, w_up, s_up, b_up, out, p, tgid, simd_lane, simd_id, simds_per_tg); }
+
+kernel void qmm_mlx_q6_swiglu_small_bf16(
+    const device half* x [[buffer(0)]], const device uint* w_gate [[buffer(1)]],
+    const device bfloat* s_gate [[buffer(2)]], const device bfloat* b_gate [[buffer(3)]],
+    const device uint* w_up [[buffer(4)]], const device bfloat* s_up [[buffer(5)]],
+    const device bfloat* b_up [[buffer(6)]], device half* out [[buffer(7)]],
+    constant LinearQuantParams& p [[buffer(8)]], uint tgid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg [[simdgroups_per_threadgroup]]
+) { qmm_mlx_q6_swiglu_small_impl<bfloat>(x, w_gate, s_gate, b_gate, w_up, s_up, b_up, out, p, tgid, simd_lane, simd_id, simds_per_tg); }
+
+/// Fused multi-token (`seq = 2..=4`) Q6 LM-Head + GPU Argmax Stage 1:
+/// reads the 413 MB LM head ONCE across all `seq` verify tokens, zero logit buffer write!
+template <typename SBType>
+inline void qmm_mlx_q6_small_argmax_impl(
+    const device half* x,
+    const device uint* weight,
+    const device SBType* scales,
+    const device SBType* biases,
+    device float* partial_vals,
+    device uint* partial_idxs,
+    constant LinearQuantParams& p,
+    threadgroup float* sg_v,
+    threadgroup uint* sg_i,
+    uint tgid,
+    uint num_tgs,
+    uint tid,
+    uint simd_lane,
+    uint simd_id,
+    uint simds_per_tg
+) {
+    uint chunks_per_row = p.in_features >> 4u;
+    uint words_per_row = chunks_per_row * 3u;
+    uint group_shift = ctz(p.group_size);
+    uint groups_per_row = p.in_features >> group_shift;
+    uint seq = min(p.seq_len, 4u);
+
+    float bv0 = -INFINITY, bv1 = -INFINITY, bv2 = -INFINITY, bv3 = -INFINITY;
+    uint  bi0 = 0u,        bi1 = 0u,        bi2 = 0u,        bi3 = 0u;
+    uint stride = num_tgs * simds_per_tg;
+    uint start = tgid * simds_per_tg + simd_id;
+
+    for (uint row = start; row < p.out_features; row += stride) {
+        uint rw = row * words_per_row;
+        uint rsb = row * groups_per_row;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+        for (uint c = simd_lane; c < chunks_per_row; c += 32u) {
+            const device uint* wu = weight + rw + c * 3u;
+            uint u0 = wu[0], u1 = wu[1], u2 = wu[2];
+            uint s0 = u0 & 0xFFFFu, s1 = u0 >> 16u;
+            uint s2 = u1 & 0xFFFFu, s3 = u1 >> 16u;
+            uint s4 = u2 & 0xFFFFu, s5 = u2 >> 16u;
+            float4 w0 = float4(float(s0 & 0x3Fu), float((s0 >> 6u) & 0x3Fu), float(((s0 >> 12u) | (s1 << 4u)) & 0x3Fu), float((s1 >> 2u) & 0x3Fu));
+            float4 w1 = float4(float((s1 >> 8u) & 0x3Fu), float(((s1 >> 14u) | (s2 << 2u)) & 0x3Fu), float((s2 >> 4u) & 0x3Fu), float(s2 >> 10u));
+            float4 w2 = float4(float(s3 & 0x3Fu), float((s3 >> 6u) & 0x3Fu), float(((s3 >> 12u) | (s4 << 4u)) & 0x3Fu), float((s4 >> 2u) & 0x3Fu));
+            float4 w3 = float4(float((s4 >> 8u) & 0x3Fu), float(((s4 >> 14u) | (s5 << 2u)) & 0x3Fu), float((s5 >> 4u) & 0x3Fu), float(s5 >> 10u));
+            uint g = (c << 4u) >> group_shift;
+            float sc = float(scales[rsb + g]);
+            float bi = float(biases[rsb + g]);
+            uint x_col = c << 4u;
+
+            const device half4* xp = (const device half4*)(x + x_col);
+            float4 f0 = float4(xp[0]), f1 = float4(xp[1]), f2 = float4(xp[2]), f3 = float4(xp[3]);
+            float4 s4x = (f0 + f1) + (f2 + f3);
+            a0 = fma(sc, (dot(w0, f0) + dot(w1, f1)) + (dot(w2, f2) + dot(w3, f3)), fma(bi, (s4x.x + s4x.y) + (s4x.z + s4x.w), a0));
+
+            xp = (const device half4*)(x + p.in_features + x_col);
+            f0 = float4(xp[0]); f1 = float4(xp[1]); f2 = float4(xp[2]); f3 = float4(xp[3]);
+            s4x = (f0 + f1) + (f2 + f3);
+            a1 = fma(sc, (dot(w0, f0) + dot(w1, f1)) + (dot(w2, f2) + dot(w3, f3)), fma(bi, (s4x.x + s4x.y) + (s4x.z + s4x.w), a1));
+
+            if (seq >= 3u) {
+                xp = (const device half4*)(x + 2u * p.in_features + x_col);
+                f0 = float4(xp[0]); f1 = float4(xp[1]); f2 = float4(xp[2]); f3 = float4(xp[3]);
+                s4x = (f0 + f1) + (f2 + f3);
+                a2 = fma(sc, (dot(w0, f0) + dot(w1, f1)) + (dot(w2, f2) + dot(w3, f3)), fma(bi, (s4x.x + s4x.y) + (s4x.z + s4x.w), a2));
+            }
+            if (seq >= 4u) {
+                xp = (const device half4*)(x + 3u * p.in_features + x_col);
+                f0 = float4(xp[0]); f1 = float4(xp[1]); f2 = float4(xp[2]); f3 = float4(xp[3]);
+                s4x = (f0 + f1) + (f2 + f3);
+                a3 = fma(sc, (dot(w0, f0) + dot(w1, f1)) + (dot(w2, f2) + dot(w3, f3)), fma(bi, (s4x.x + s4x.y) + (s4x.z + s4x.w), a3));
+            }
+        }
+        a0 = simd_sum(a0); a1 = simd_sum(a1);
+        if (seq >= 3u) a2 = simd_sum(a2);
+        if (seq >= 4u) a3 = simd_sum(a3);
+        if (simd_lane == 0u) {
+            if (a0 > bv0) { bv0 = a0; bi0 = row; }
+            if (a1 > bv1) { bv1 = a1; bi1 = row; }
+            if (seq >= 3u && a2 > bv2) { bv2 = a2; bi2 = row; }
+            if (seq >= 4u && a3 > bv3) { bv3 = a3; bi3 = row; }
+        }
+    }
+
+    if (simd_lane == 0u) {
+        sg_v[0u * 8u + simd_id] = bv0; sg_i[0u * 8u + simd_id] = bi0;
+        sg_v[1u * 8u + simd_id] = bv1; sg_i[1u * 8u + simd_id] = bi1;
+        if (seq >= 3u) { sg_v[2u * 8u + simd_id] = bv2; sg_i[2u * 8u + simd_id] = bi2; }
+        if (seq >= 4u) { sg_v[3u * 8u + simd_id] = bv3; sg_i[3u * 8u + simd_id] = bi3; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < seq) {
+        uint base = tid * 8u;
+        float tv = sg_v[base];
+        uint ti = sg_i[base];
+        for (uint s = 1u; s < simds_per_tg; ++s) {
+            if (sg_v[base + s] > tv) { tv = sg_v[base + s]; ti = sg_i[base + s]; }
+        }
+        partial_vals[tid * num_tgs + tgid] = tv;
+        partial_idxs[tid * num_tgs + tgid] = ti;
+    }
+}
+
+kernel void qmm_mlx_q6_small_argmax(
+    const device half* x [[buffer(0)]], const device uint* weight [[buffer(1)]],
+    const device half* scales [[buffer(2)]], const device half* biases [[buffer(3)]],
+    device float* partial_vals [[buffer(4)]], device uint* partial_idxs [[buffer(5)]],
+    constant LinearQuantParams& p [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]], uint num_tgs [[threadgroups_per_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]], uint simds_per_tg [[simdgroups_per_threadgroup]]
+) {
+    threadgroup float sg_v[32];
+    threadgroup uint sg_i[32];
+    qmm_mlx_q6_small_argmax_impl<half>(x, weight, scales, biases, partial_vals, partial_idxs, p, sg_v, sg_i, tgid, num_tgs, tid, simd_lane, simd_id, simds_per_tg);
+}
+
+kernel void qmm_mlx_q6_small_argmax_bf16(
+    const device half* x [[buffer(0)]], const device uint* weight [[buffer(1)]],
+    const device bfloat* scales [[buffer(2)]], const device bfloat* biases [[buffer(3)]],
+    device float* partial_vals [[buffer(4)]], device uint* partial_idxs [[buffer(5)]],
+    constant LinearQuantParams& p [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]], uint num_tgs [[threadgroups_per_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]], uint simds_per_tg [[simdgroups_per_threadgroup]]
+) {
+    threadgroup float sg_v[32];
+    threadgroup uint sg_i[32];
+    qmm_mlx_q6_small_argmax_impl<bfloat>(x, weight, scales, biases, partial_vals, partial_idxs, p, sg_v, sg_i, tgid, num_tgs, tid, simd_lane, simd_id, simds_per_tg);
+}
+
+/// Multi-token Stage-2 reduction for `qmm_mlx_q6_small_argmax` (`Grid: (seq, 1, 1), TG: (256, 1, 1)`).
+kernel void argmax_stage2_multi(
+    const device float* partial_vals [[buffer(0)]],
+    const device uint* partial_idxs  [[buffer(1)]],
+    device uint* out_tokens          [[buffer(2)]],
+    constant uint& num_partials      [[buffer(3)]],
+    uint tok                         [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint tg_size                     [[threads_per_threadgroup]]
+) {
+    threadgroup float sv[256];
+    threadgroup uint  si[256];
+    uint base = tok * num_partials;
+    float bv = -INFINITY;
+    uint bi = 0u;
+    for (uint i = tid; i < num_partials; i += tg_size) {
+        float v = partial_vals[base + i];
+        if (v > bv) { bv = v; bi = partial_idxs[base + i]; }
+    }
+    sv[tid] = bv;
+    si[tid] = bi;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = tg_size >> 1u; stride > 0u; stride >>= 1u) {
+        if (tid < stride && sv[tid + stride] > sv[tid]) {
+            sv[tid] = sv[tid + stride];
+            si[tid] = si[tid + stride];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) out_tokens[tok] = si[0];
+}
+
+/// 8-bit MLX affine QMV (vectorized 16 weights/iter, F16 and F32 output).
 template <typename OutType>
 inline void qmv_mlx_q8_impl(
     const device half* x,
@@ -4244,21 +4948,44 @@ inline void qmv_mlx_q8_impl(
     uint r_w = row * words_per_row;
     uint r_sb = row * groups_per_row;
 
-    for (uint w_col = simd_lane; w_col < words_per_row; w_col += 32u) {
-        uint xb = w_col * 4u;
-        float4 xv = float4(*((const device half4*)(x_row + xb)));
-        float x_sum = (xv.x + xv.y) + (xv.z + xv.w);
-        uint g = xb / p.group_size;
+    if ((p.in_features & 15u) == 0u) {
+        uint chunks_per_row = p.in_features >> 4u;
+        uint group_shift = ctz(p.group_size);
+        for (uint c = simd_lane; c < chunks_per_row; c += 32u) {
+            uint xb = c << 4u;
+            const device half4* xp = (const device half4*)(x_row + xb);
+            float4 fx0 = float4(xp[0]), fx1 = float4(xp[1]), fx2 = float4(xp[2]), fx3 = float4(xp[3]);
+            float4 s4 = (fx0 + fx1) + (fx2 + fx3);
+            float x_sum = (s4.x + s4.y) + (s4.z + s4.w);
+            uint g = xb >> group_shift;
+            const device uint* wu = weight + r_w + (c << 2u);
+            uint u0 = wu[0], u1 = wu[1], u2 = wu[2], u3 = wu[3];
+            float4 w0 = float4(float(u0 & 0xFFu), float((u0 >> 8u) & 0xFFu), float((u0 >> 16u) & 0xFFu), float(u0 >> 24u));
+            float4 w1 = float4(float(u1 & 0xFFu), float((u1 >> 8u) & 0xFFu), float((u1 >> 16u) & 0xFFu), float(u1 >> 24u));
+            float4 w2 = float4(float(u2 & 0xFFu), float((u2 >> 8u) & 0xFFu), float((u2 >> 16u) & 0xFFu), float(u2 >> 24u));
+            float4 w3 = float4(float(u3 & 0xFFu), float((u3 >> 8u) & 0xFFu), float((u3 >> 16u) & 0xFFu), float(u3 >> 24u));
+            float s = decode_f16_or_bf16(scales, r_sb + g, p.scale_is_bf16);
+            float b = decode_f16_or_bf16(biases, r_sb + g, p.bias_is_bf16);
+            float qd = (dot(w0, fx0) + dot(w1, fx1)) + (dot(w2, fx2) + dot(w3, fx3));
+            acc = fma(s, qd, fma(b, x_sum, acc));
+        }
+    } else {
+        for (uint w_col = simd_lane; w_col < words_per_row; w_col += 32u) {
+            uint xb = w_col * 4u;
+            float4 xv = float4(*((const device half4*)(x_row + xb)));
+            float x_sum = (xv.x + xv.y) + (xv.z + xv.w);
+            uint g = xb / p.group_size;
 
-        uint w = weight[r_w + w_col];
-        float s = decode_f16_or_bf16(scales, r_sb + g, p.scale_is_bf16);
-        float b = decode_f16_or_bf16(biases, r_sb + g, p.bias_is_bf16);
+            uint w = weight[r_w + w_col];
+            float s = decode_f16_or_bf16(scales, r_sb + g, p.scale_is_bf16);
+            float b = decode_f16_or_bf16(biases, r_sb + g, p.bias_is_bf16);
 
-        float qd = float(w & 0xFFu) * xv.x;
-        qd = fma(float((w >> 8u)  & 0xFFu), xv.y, qd);
-        qd = fma(float((w >> 16u) & 0xFFu), xv.z, qd);
-        qd = fma(float((w >> 24u) & 0xFFu), xv.w, qd);
-        acc = fma(s, qd, fma(b, x_sum, acc));
+            float qd = float(w & 0xFFu) * xv.x;
+            qd = fma(float((w >> 8u)  & 0xFFu), xv.y, qd);
+            qd = fma(float((w >> 16u) & 0xFFu), xv.z, qd);
+            qd = fma(float((w >> 24u) & 0xFFu), xv.w, qd);
+            acc = fma(s, qd, fma(b, x_sum, acc));
+        }
     }
 
     acc = simd_sum(acc);
@@ -4795,6 +5522,54 @@ kernel void dequant_q6_to_f16_bf16(
 ) {
     dequant_q6_to_f16_impl<bfloat>(weight, scales, biases, dst, p, c, gid);
 }
+
+/// Dequantize a strip of 8-bit MLX affine weights to FP16 for Metal 4 `gemm_f16_m4`.
+template <typename SBType>
+inline void dequant_q8_to_f16_impl(
+    const device uint* weight,
+    const device SBType* scales,
+    const device SBType* biases,
+    device half* dst,
+    constant LinearQuantParams& p,
+    constant DequantChunkParams& c,
+    uint2 gid
+) {
+    uint chunks_per_row = p.in_features >> 4u;
+    uint c_col = gid.x;
+    uint local_row = gid.y;
+    if (c_col >= chunks_per_row || local_row >= c.n_len) return;
+
+    uint row = c.n_offset + local_row;
+    uint k_base = c_col << 4u;
+    uint group_shift = ctz(p.group_size);
+    uint groups_per_row = p.in_features >> group_shift;
+    uint g = k_base >> group_shift;
+
+    const device uint* wu = weight + (row * chunks_per_row + c_col) * 4u;
+    uint u0 = wu[0], u1 = wu[1], u2 = wu[2], u3 = wu[3];
+
+    half s = sb_to_half(scales[row * groups_per_row + g]);
+    half b = sb_to_half(biases[row * groups_per_row + g]);
+    device half4* out4 = (device half4*)(dst + local_row * p.in_features + k_base);
+    out4[0] = fma(half4(half(u0 & 0xFFu), half((u0 >> 8u) & 0xFFu), half((u0 >> 16u) & 0xFFu), half(u0 >> 24u)), s, b);
+    out4[1] = fma(half4(half(u1 & 0xFFu), half((u1 >> 8u) & 0xFFu), half((u1 >> 16u) & 0xFFu), half(u1 >> 24u)), s, b);
+    out4[2] = fma(half4(half(u2 & 0xFFu), half((u2 >> 8u) & 0xFFu), half((u2 >> 16u) & 0xFFu), half(u2 >> 24u)), s, b);
+    out4[3] = fma(half4(half(u3 & 0xFFu), half((u3 >> 8u) & 0xFFu), half((u3 >> 16u) & 0xFFu), half(u3 >> 24u)), s, b);
+}
+
+kernel void dequant_q8_to_f16(
+    const device uint* weight [[buffer(0)]], const device half* scales [[buffer(1)]],
+    const device half* biases [[buffer(2)]], device half* dst [[buffer(3)]],
+    constant LinearQuantParams& p [[buffer(4)]], constant DequantChunkParams& c [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]
+) { dequant_q8_to_f16_impl<half>(weight, scales, biases, dst, p, c, gid); }
+
+kernel void dequant_q8_to_f16_bf16(
+    const device uint* weight [[buffer(0)]], const device bfloat* scales [[buffer(1)]],
+    const device bfloat* biases [[buffer(2)]], device half* dst [[buffer(3)]],
+    constant LinearQuantParams& p [[buffer(4)]], constant DequantChunkParams& c [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]
+) { dequant_q8_to_f16_impl<bfloat>(weight, scales, biases, dst, p, c, gid); }
 
 /// Cast a strip `[c.n_offset .. c.n_offset + c.n_len)` of Dense F32/F16/BF16 weights to F16
 /// in `dst [c.n_len, in_features]` for Metal 4 `gemm_f16_m4` Neural Accelerator prefill!
@@ -5455,6 +6230,44 @@ kernel void linear_dense_f32out(
     uint simds_per_tg                [[simdgroups_per_threadgroup]]
 ) {
     linear_dense_impl<float>(x, weight_raw, lin_bias, out, p, tgid, simd_lane, simd_id, simds_per_tg);
+}
+
+/// Small-batch (`seq = 2..=4`) Dense BF16 -> F32 GEMM (e.g. MoE `router_gate [256, 2048]` x40 layers):
+/// reads BF16 weight matrix ONCE across all `seq` verify tokens!
+kernel void linear_dense_bf16_small_f32out(
+    const device half* x             [[buffer(0)]],
+    const device bfloat* weight      [[buffer(1)]],
+    const device float* lin_bias     [[buffer(2)]],
+    device float* out                [[buffer(3)]],
+    constant LinearDenseParams& p    [[buffer(4)]],
+    uint tgid                        [[threadgroup_position_in_grid]],
+    uint simd_lane                   [[thread_index_in_simdgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg                [[simdgroups_per_threadgroup]]
+) {
+    uint row = tgid * simds_per_tg + simd_id;
+    if (row >= p.out_features) return;
+    uint seq = p.seq_len;
+    uint k4 = p.in_features >> 2u;
+    const device bfloat4* w4 = (const device bfloat4*)(weight + row * p.in_features);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint i = simd_lane; i < k4; i += 32u) {
+        float4 wv = float4(w4[i]);
+        a0 += dot(wv, float4(((const device half4*)(x))[i]));
+        a1 += dot(wv, float4(((const device half4*)(x + p.in_features))[i]));
+        if (seq >= 3u) a2 += dot(wv, float4(((const device half4*)(x + 2u * p.in_features))[i]));
+        if (seq >= 4u) a3 += dot(wv, float4(((const device half4*)(x + 3u * p.in_features))[i]));
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1);
+    if (seq >= 3u) a2 = simd_sum(a2);
+    if (seq >= 4u) a3 = simd_sum(a3);
+    if (simd_lane == 0u) {
+        float lb = p.has_linear_bias ? lin_bias[row] : 0.0f;
+        out[row] = a0 + lb;
+        out[p.out_features + row] = a1 + lb;
+        if (seq >= 3u) out[2u * p.out_features + row] = a2 + lb;
+        if (seq >= 4u) out[3u * p.out_features + row] = a3 + lb;
+    }
 }
 
 // ============================================================================
@@ -7181,6 +7994,62 @@ kernel void causal_conv1d_silu_split(
     conv_state[2u * p.conv_dim + ch] = half(s2);
 }
 
+/// Snapshot-recording variant of `causal_conv1d_silu_split` for zero-replay speculative verification:
+/// saves `conv_state` after each token `t` into `snap_out [seq_len, 3, conv_dim]`.
+kernel void causal_conv1d_silu_split_snap(
+    const device half* qkv_in        [[buffer(0)]],
+    device half* conv_state          [[buffer(1)]],
+    const device float* conv_weight  [[buffer(2)]],
+    device half* q_out               [[buffer(3)]],
+    device half* k_out               [[buffer(4)]],
+    device half* v_out               [[buffer(5)]],
+    device half* snap_out            [[buffer(6)]],
+    constant Conv1dSplitParams& p    [[buffer(7)]],
+    uint ch                          [[thread_position_in_grid]]
+) {
+    if (ch >= p.conv_dim) return;
+
+    float s0 = float(conv_state[0u * p.conv_dim + ch]);
+    float s1 = float(conv_state[1u * p.conv_dim + ch]);
+    float s2 = float(conv_state[2u * p.conv_dim + ch]);
+
+    uint wb = ch * 4u;
+    float w0 = conv_weight[wb + 0u];
+    float w1 = conv_weight[wb + 1u];
+    float w2 = conv_weight[wb + 2u];
+    float w3 = conv_weight[wb + 3u];
+    uint state_stride = 3u * p.conv_dim;
+
+    for (uint t = 0u; t < p.seq_len; ++t) {
+        float x_cur = float(qkv_in[t * p.conv_dim + ch]);
+        float val = fma(s0, w0, fma(s1, w1, fma(s2, w2, x_cur * w3)));
+        val = val / (1.0f + fast::exp(-val));
+        half hval = half(val);
+
+        if (ch < p.key_dim) {
+            q_out[t * p.key_dim + ch] = hval;
+        } else if (ch < p.key_dim * 2u) {
+            k_out[t * p.key_dim + (ch - p.key_dim)] = hval;
+        } else {
+            v_out[t * p.value_dim + (ch - p.key_dim * 2u)] = hval;
+        }
+
+        s0 = s1;
+        s1 = s2;
+        s2 = x_cur;
+        if (t + 1u < p.seq_len) {
+            device half* sn = snap_out + t * state_stride;
+            sn[0u * p.conv_dim + ch] = half(s0);
+            sn[1u * p.conv_dim + ch] = half(s1);
+            sn[2u * p.conv_dim + ch] = half(s2);
+        }
+    }
+
+    conv_state[0u * p.conv_dim + ch] = half(s0);
+    conv_state[1u * p.conv_dim + ch] = half(s1);
+    conv_state[2u * p.conv_dim + ch] = half(s2);
+}
+
 struct L2NormQkParams {
     uint seq_len;
     uint num_k_heads;
@@ -7501,6 +8370,111 @@ kernel void gated_delta_recurrence_packed(
     for (uint i = 0u; i < 8u; ++i) {
         s_row4[i] = st[i];
     }
+}
+
+/// Snapshot-recording variant of `gated_delta_recurrence_packed` for zero-replay speculative verification:
+/// writes `st` after each `t < seq_len - 1` into `snap_out [seq_len - 1, Hv, Dv, 128]`.
+kernel void gated_delta_recurrence_packed_snap(
+    const device half* q             [[buffer(0)]],
+    const device half* k             [[buffer(1)]],
+    const device half* v             [[buffer(2)]],
+    const device half* a_in          [[buffer(3)]],
+    const device half* b_in          [[buffer(4)]],
+    const device float* a_log        [[buffer(5)]],
+    const device float* dt_bias      [[buffer(6)]],
+    device float* state_io           [[buffer(7)]],
+    device half* y_out               [[buffer(8)]],
+    device float* snap_out           [[buffer(9)]],
+    constant DeltaNetParams& p       [[buffer(10)]],
+    uint3 tgid                       [[threadgroup_position_in_grid]],
+    uint3 tid_v                      [[thread_position_in_threadgroup]]
+) {
+    constexpr uint ROWS_PER_SG = 8u;
+    constexpr uint VALS_PER_LANE = 32u;
+
+    uint lane = tid_v.x;
+    uint sg_id = tid_v.y;
+    uint row_in_sg = lane >> 2u;
+    uint lane_in_row = lane & 3u;
+    uint dv = (tgid.y * 4u + sg_id) * ROWS_PER_SG + row_in_sg;
+    uint hv = tgid.z;
+    if (dv >= p.head_v_dim || hv >= p.num_v_heads) return;
+
+    uint hk = hv / (p.num_v_heads / p.num_k_heads);
+    uint k_off = lane_in_row * VALS_PER_LANE;
+    uint state_elems = p.num_v_heads * p.head_v_dim * 128u;
+    uint row_off = (hv * p.head_v_dim + dv) * 128u + k_off;
+
+    device float4* s_row4 = (device float4*)(state_io + row_off);
+    float4 st[8];
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) st[i] = s_row4[i];
+
+    float neg_exp_a = -exp(a_log[hv]);
+    float dt_b = dt_bias[hv];
+    const device half* q_ptr = q + hk * 128u + k_off;
+    const device half* k_ptr = k + hk * 128u + k_off;
+    const device half* v_ptr = v + hv * p.head_v_dim;
+    device half* y_ptr = y_out + hv * p.head_v_dim;
+    const device half* a_ptr = a_in + hv;
+    const device half* b_ptr = b_in + hv;
+
+    uint qk_stride = p.num_k_heads * 128u;
+    uint v_stride  = p.num_v_heads * p.head_v_dim;
+
+    for (uint t = 0u; t < p.seq_len; ++t) {
+        float g = 0.0f;
+        float beta = 0.0f;
+        if (lane == 0u) {
+            float av = float(a_ptr[0]) + dt_b;
+            float sp = (av > 20.0f) ? av : log(1.0f + exp(av));
+            g = exp(neg_exp_a * sp);
+            beta = 1.0f / (1.0f + exp(-float(b_ptr[0])));
+        }
+        g = simd_broadcast(g, 0);
+        beta = simd_broadcast(beta, 0);
+
+        const device half4* k4 = (const device half4*)k_ptr;
+        half4 kh[8];
+        float kv_mem = 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            kh[i] = k4[i];
+            st[i] *= g;
+            kv_mem += dot(st[i], float4(kh[i]));
+        }
+        kv_mem += simd_shuffle_xor(kv_mem, 1);
+        kv_mem += simd_shuffle_xor(kv_mem, 2);
+
+        float delta = (float(v_ptr[dv]) - kv_mem) * beta;
+
+        const device half4* q4 = (const device half4*)q_ptr;
+        float out_v = 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            st[i] = fma(float4(kh[i]), float4(delta), st[i]);
+            out_v += dot(st[i], float4(q4[i]));
+        }
+        out_v += simd_shuffle_xor(out_v, 1);
+        out_v += simd_shuffle_xor(out_v, 2);
+        if (lane_in_row == 0u) y_ptr[dv] = half(out_v);
+
+        if (t + 1u < p.seq_len) {
+            device float4* sn4 = (device float4*)(snap_out + t * state_elems + row_off);
+            #pragma unroll
+            for (uint i = 0u; i < 8u; ++i) sn4[i] = st[i];
+        }
+
+        q_ptr += qk_stride;
+        k_ptr += qk_stride;
+        v_ptr += v_stride;
+        y_ptr += v_stride;
+        a_ptr += p.num_v_heads;
+        b_ptr += p.num_v_heads;
+    }
+
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) s_row4[i] = st[i];
 }
 
 #if __METAL_VERSION__ >= 400
@@ -8636,6 +9610,306 @@ kernel void moe_q6_gate_up_swiglu_bf16(
 ) {
     moe_q6_gate_up_swiglu_impl<bfloat>(x, topk_ids, w_gate, s_gate, b_gate, w_up, s_up, b_up, out, p, tgid, simd_lane, simd_id, simds_per_tg);
 }
+
+/// Small-batch (`seq = 2..=8`) Expert Coalescer for speculative verify:
+/// Deduplicates `seq * top_k` routed pairs into unique active experts so each unique expert's
+/// 2.56 MB Q6 weights are read EXACTLY ONCE from DRAM across all tokens that selected it!
+/// Layout of `coalesce_buf` (u32):
+///   [0] = n_uniq
+///   [1 .. 65) = uniq_exp[u]
+///   [65 .. 129) = uniq_cnt[u]
+///   [129 .. 641) = uniq_pairs[u * 8 + i] = (tok << 8) | slot (where slot = tok * top_k + k)
+/// Grid: (1, 1, 1), TG: (1, 1, 1) (at most 64 pairs -> finishes in < 1 us!).
+kernel void moe_small_coalesce(
+    const device uint* topk_ids      [[buffer(0)]],
+    device uint* coalesce_buf        [[buffer(1)]],
+    constant MoeLinearParams& p      [[buffer(2)]]
+) {
+    uint total = min(p.seq_len * p.top_k, 64u);
+    uint n_uniq = 0u;
+    for (uint s = 0u; s < total; ++s) {
+        uint exp = topk_ids[s];
+        uint tok = s / p.top_k;
+        uint found = n_uniq;
+        for (uint u = 0u; u < n_uniq; ++u) {
+            if (coalesce_buf[1u + u] == exp) {
+                found = u;
+                break;
+            }
+        }
+        if (found == n_uniq) {
+            coalesce_buf[1u + n_uniq] = exp;
+            coalesce_buf[65u + n_uniq] = 1u;
+            coalesce_buf[129u + n_uniq * 8u] = (tok << 8u) | s;
+            n_uniq++;
+        } else {
+            uint c = coalesce_buf[65u + found];
+            if (c < 8u) {
+                coalesce_buf[129u + found * 8u + c] = (tok << 8u) | s;
+                coalesce_buf[65u + found] = c + 1u;
+            }
+        }
+    }
+    coalesce_buf[0] = n_uniq;
+}
+
+/// Expert-coalesced small-batch 6-bit MoE Gate+Up+SwiGLU (`seq = 2..=8`).
+/// Grid: (ceil(inter / 4), seq * top_k, 1), TG: (128, 1, 1).
+template <typename SBType>
+inline void moe_q6_small_gate_up_swiglu_impl(
+    const device half* x,
+    const device uint* coalesce_buf,
+    const device uint* w_gate,
+    const device SBType* s_gate,
+    const device SBType* b_gate,
+    const device uint* w_up,
+    const device SBType* s_up,
+    const device SBType* b_up,
+    device half* out,
+    constant MoeLinearParams& p,
+    uint2 tgid,
+    uint simd_lane,
+    uint simd_id,
+    uint simds_per_tg
+) {
+    uint u = tgid.y;
+    if (u >= coalesce_buf[0]) return;
+    uint row = tgid.x * simds_per_tg + simd_id;
+    if (row >= p.out_features) return;
+
+    uint exp = coalesce_buf[1u + u];
+    uint cnt = coalesce_buf[65u + u];
+    uint chunks_per_row = p.in_features >> 4u;
+    uint words_per_row = chunks_per_row * 3u;
+    uint group_shift = ctz(p.group_size);
+    uint groups_per_row = p.in_features >> group_shift;
+
+    uint rw = (exp * p.out_features + row) * words_per_row;
+    uint rsb = (exp * p.out_features + row) * groups_per_row;
+
+    if (cnt == 1u) {
+        uint pair0 = coalesce_buf[129u + u * 8u];
+        uint tok0 = pair0 >> 8u;
+        uint slot0 = pair0 & 0xFFu;
+        const device half* x0p = x + tok0 * p.in_features;
+        float ga = 0.0f, ua = 0.0f;
+        for (uint c = simd_lane; c < chunks_per_row; c += 32u) {
+            const device half4* xp = (const device half4*)(x0p + (c << 4u));
+            half4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+            float4 s4 = (float4(x0) + float4(x1)) + (float4(x2) + float4(x3));
+            float xs = (s4.x + s4.y) + (s4.z + s4.w);
+            uint g = (c << 4u) >> group_shift;
+            uint w_off = c * 3u;
+            ga = fma(float(s_gate[rsb + g]), dot16_q6_u3(w_gate + rw + w_off, x0, x1, x2, x3), fma(float(b_gate[rsb + g]), xs, ga));
+            ua = fma(float(s_up[rsb + g]),   dot16_q6_u3(w_up   + rw + w_off, x0, x1, x2, x3), fma(float(b_up[rsb + g]),   xs, ua));
+        }
+        ga = simd_sum(ga); ua = simd_sum(ua);
+        if (simd_lane == 0u) out[slot0 * p.out_features + row] = half((ga / (1.0f + fast::exp(-ga))) * ua);
+        return;
+    }
+
+    if (cnt == 2u) {
+        uint p0 = coalesce_buf[129u + u * 8u];
+        uint p1 = coalesce_buf[129u + u * 8u + 1u];
+        const device half* xp0 = x + (p0 >> 8u) * p.in_features;
+        const device half* xp1 = x + (p1 >> 8u) * p.in_features;
+        float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
+        for (uint c = simd_lane; c < chunks_per_row; c += 32u) {
+            uint g = (c << 4u) >> group_shift;
+            uint w_off = c * 3u;
+            float sg = float(s_gate[rsb + g]), bg = float(b_gate[rsb + g]);
+            float su = float(s_up[rsb + g]),   bu = float(b_up[rsb + g]);
+            const device uint* wg = w_gate + rw + w_off;
+            const device uint* wu = w_up   + rw + w_off;
+            uint xc = c << 4u;
+            const device half4* a = (const device half4*)(xp0 + xc);
+            half4 x0 = a[0], x1 = a[1], x2 = a[2], x3 = a[3];
+            float4 s4 = (float4(x0) + float4(x1)) + (float4(x2) + float4(x3));
+            float xs = (s4.x + s4.y) + (s4.z + s4.w);
+            g0 = fma(sg, dot16_q6_u3(wg, x0, x1, x2, x3), fma(bg, xs, g0));
+            u0 = fma(su, dot16_q6_u3(wu, x0, x1, x2, x3), fma(bu, xs, u0));
+
+            a = (const device half4*)(xp1 + xc);
+            x0 = a[0]; x1 = a[1]; x2 = a[2]; x3 = a[3];
+            s4 = (float4(x0) + float4(x1)) + (float4(x2) + float4(x3));
+            xs = (s4.x + s4.y) + (s4.z + s4.w);
+            g1 = fma(sg, dot16_q6_u3(wg, x0, x1, x2, x3), fma(bg, xs, g1));
+            u1 = fma(su, dot16_q6_u3(wu, x0, x1, x2, x3), fma(bu, xs, u1));
+        }
+        g0 = simd_sum(g0); u0 = simd_sum(u0);
+        g1 = simd_sum(g1); u1 = simd_sum(u1);
+        if (simd_lane == 0u) {
+            out[(p0 & 0xFFu) * p.out_features + row] = half((g0 / (1.0f + fast::exp(-g0))) * u0);
+            out[(p1 & 0xFFu) * p.out_features + row] = half((g1 / (1.0f + fast::exp(-g1))) * u1);
+        }
+        return;
+    }
+
+    // cnt = 3..=8
+    float ga[8] = {0,0,0,0,0,0,0,0};
+    float ua[8] = {0,0,0,0,0,0,0,0};
+    uint toks[8];
+    uint slots[8];
+    for (uint i = 0u; i < cnt; ++i) {
+        uint pr = coalesce_buf[129u + u * 8u + i];
+        toks[i] = pr >> 8u;
+        slots[i] = pr & 0xFFu;
+    }
+    for (uint c = simd_lane; c < chunks_per_row; c += 32u) {
+        uint g = (c << 4u) >> group_shift;
+        uint w_off = c * 3u;
+        float sg = float(s_gate[rsb + g]), bg = float(b_gate[rsb + g]);
+        float su = float(s_up[rsb + g]),   bu = float(b_up[rsb + g]);
+        const device uint* wg = w_gate + rw + w_off;
+        const device uint* wu = w_up   + rw + w_off;
+        uint xc = c << 4u;
+        for (uint i = 0u; i < cnt; ++i) {
+            const device half4* a = (const device half4*)(x + toks[i] * p.in_features + xc);
+            half4 x0 = a[0], x1 = a[1], x2 = a[2], x3 = a[3];
+            float4 s4 = (float4(x0) + float4(x1)) + (float4(x2) + float4(x3));
+            float xs = (s4.x + s4.y) + (s4.z + s4.w);
+            ga[i] = fma(sg, dot16_q6_u3(wg, x0, x1, x2, x3), fma(bg, xs, ga[i]));
+            ua[i] = fma(su, dot16_q6_u3(wu, x0, x1, x2, x3), fma(bu, xs, ua[i]));
+        }
+    }
+    for (uint i = 0u; i < cnt; ++i) {
+        float gv = simd_sum(ga[i]);
+        float uv = simd_sum(ua[i]);
+        if (simd_lane == 0u) out[slots[i] * p.out_features + row] = half((gv / (1.0f + fast::exp(-gv))) * uv);
+    }
+}
+
+kernel void moe_q6_small_gate_up_swiglu(
+    const device half* x [[buffer(0)]], const device uint* coalesce_buf [[buffer(1)]],
+    const device uint* w_gate [[buffer(2)]], const device half* s_gate [[buffer(3)]], const device half* b_gate [[buffer(4)]],
+    const device uint* w_up [[buffer(5)]], const device half* s_up [[buffer(6)]], const device half* b_up [[buffer(7)]],
+    device half* out [[buffer(8)]], constant MoeLinearParams& p [[buffer(9)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]], uint simds_per_tg [[simdgroups_per_threadgroup]]
+) { moe_q6_small_gate_up_swiglu_impl<half>(x, coalesce_buf, w_gate, s_gate, b_gate, w_up, s_up, b_up, out, p, tgid, simd_lane, simd_id, simds_per_tg); }
+
+kernel void moe_q6_small_gate_up_swiglu_bf16(
+    const device half* x [[buffer(0)]], const device uint* coalesce_buf [[buffer(1)]],
+    const device uint* w_gate [[buffer(2)]], const device bfloat* s_gate [[buffer(3)]], const device bfloat* b_gate [[buffer(4)]],
+    const device uint* w_up [[buffer(5)]], const device bfloat* s_up [[buffer(6)]], const device bfloat* b_up [[buffer(7)]],
+    device half* out [[buffer(8)]], constant MoeLinearParams& p [[buffer(9)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]], uint simds_per_tg [[simdgroups_per_threadgroup]]
+) { moe_q6_small_gate_up_swiglu_impl<bfloat>(x, coalesce_buf, w_gate, s_gate, b_gate, w_up, s_up, b_up, out, p, tgid, simd_lane, simd_id, simds_per_tg); }
+
+/// Expert-coalesced small-batch 6-bit MoE Down-projection into `down_slots [seq*top_k, hidden]`.
+/// Grid: (ceil(hidden / 4), seq * top_k, 1), TG: (128, 1, 1).
+template <typename SBType>
+inline void moe_q6_small_down_impl(
+    const device half* x_slots,
+    const device uint* coalesce_buf,
+    const device uint* w_down,
+    const device SBType* s_down,
+    const device SBType* b_down,
+    device half* down_slots,
+    constant MoeLinearParams& p,
+    uint2 tgid,
+    uint simd_lane,
+    uint simd_id,
+    uint simds_per_tg
+) {
+    uint u = tgid.y;
+    if (u >= coalesce_buf[0]) return;
+    uint row = tgid.x * simds_per_tg + simd_id;
+    if (row >= p.out_features) return;
+
+    uint exp = coalesce_buf[1u + u];
+    uint cnt = coalesce_buf[65u + u];
+    uint chunks_per_row = p.in_features >> 4u;
+    uint words_per_row = chunks_per_row * 3u;
+    uint group_shift = ctz(p.group_size);
+    uint groups_per_row = p.in_features >> group_shift;
+
+    uint rw = (exp * p.out_features + row) * words_per_row;
+    uint rsb = (exp * p.out_features + row) * groups_per_row;
+
+    if (cnt == 1u) {
+        uint slot0 = coalesce_buf[129u + u * 8u] & 0xFFu;
+        const device half* x0p = x_slots + slot0 * p.in_features;
+        float acc = 0.0f;
+        for (uint c = simd_lane; c < chunks_per_row; c += 32u) {
+            const device half4* xp = (const device half4*)(x0p + (c << 4u));
+            half4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+            float4 s4 = (float4(x0) + float4(x1)) + (float4(x2) + float4(x3));
+            float xs = (s4.x + s4.y) + (s4.z + s4.w);
+            uint g = (c << 4u) >> group_shift;
+            acc = fma(float(s_down[rsb + g]), dot16_q6_u3(w_down + rw + c * 3u, x0, x1, x2, x3), fma(float(b_down[rsb + g]), xs, acc));
+        }
+        acc = simd_sum(acc);
+        if (simd_lane == 0u) down_slots[slot0 * p.out_features + row] = half(acc);
+        return;
+    }
+
+    if (cnt == 2u) {
+        uint slot0 = coalesce_buf[129u + u * 8u] & 0xFFu;
+        uint slot1 = coalesce_buf[129u + u * 8u + 1u] & 0xFFu;
+        const device half* xp0 = x_slots + slot0 * p.in_features;
+        const device half* xp1 = x_slots + slot1 * p.in_features;
+        float a0 = 0.0f, a1 = 0.0f;
+        for (uint c = simd_lane; c < chunks_per_row; c += 32u) {
+            uint g = (c << 4u) >> group_shift;
+            float sc = float(s_down[rsb + g]), bi = float(b_down[rsb + g]);
+            const device uint* wd = w_down + rw + c * 3u;
+            uint xc = c << 4u;
+            const device half4* a = (const device half4*)(xp0 + xc);
+            half4 x0 = a[0], x1 = a[1], x2 = a[2], x3 = a[3];
+            float4 s4 = (float4(x0) + float4(x1)) + (float4(x2) + float4(x3));
+            a0 = fma(sc, dot16_q6_u3(wd, x0, x1, x2, x3), fma(bi, (s4.x + s4.y) + (s4.z + s4.w), a0));
+
+            a = (const device half4*)(xp1 + xc);
+            x0 = a[0]; x1 = a[1]; x2 = a[2]; x3 = a[3];
+            s4 = (float4(x0) + float4(x1)) + (float4(x2) + float4(x3));
+            a1 = fma(sc, dot16_q6_u3(wd, x0, x1, x2, x3), fma(bi, (s4.x + s4.y) + (s4.z + s4.w), a1));
+        }
+        a0 = simd_sum(a0); a1 = simd_sum(a1);
+        if (simd_lane == 0u) {
+            down_slots[slot0 * p.out_features + row] = half(a0);
+            down_slots[slot1 * p.out_features + row] = half(a1);
+        }
+        return;
+    }
+
+    float acc[8] = {0,0,0,0,0,0,0,0};
+    uint slots[8];
+    for (uint i = 0u; i < cnt; ++i) slots[i] = coalesce_buf[129u + u * 8u + i] & 0xFFu;
+    for (uint c = simd_lane; c < chunks_per_row; c += 32u) {
+        uint g = (c << 4u) >> group_shift;
+        float sc = float(s_down[rsb + g]), bi = float(b_down[rsb + g]);
+        const device uint* wd = w_down + rw + c * 3u;
+        uint xc = c << 4u;
+        for (uint i = 0u; i < cnt; ++i) {
+            const device half4* a = (const device half4*)(x_slots + slots[i] * p.in_features + xc);
+            half4 x0 = a[0], x1 = a[1], x2 = a[2], x3 = a[3];
+            float4 s4 = (float4(x0) + float4(x1)) + (float4(x2) + float4(x3));
+            acc[i] = fma(sc, dot16_q6_u3(wd, x0, x1, x2, x3), fma(bi, (s4.x + s4.y) + (s4.z + s4.w), acc[i]));
+        }
+    }
+    for (uint i = 0u; i < cnt; ++i) {
+        float v = simd_sum(acc[i]);
+        if (simd_lane == 0u) down_slots[slots[i] * p.out_features + row] = half(v);
+    }
+}
+
+kernel void moe_q6_small_down(
+    const device half* x_slots [[buffer(0)]], const device uint* coalesce_buf [[buffer(1)]],
+    const device uint* w_down [[buffer(2)]], const device half* s_down [[buffer(3)]], const device half* b_down [[buffer(4)]],
+    device half* down_slots [[buffer(5)]], constant MoeLinearParams& p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]], uint simds_per_tg [[simdgroups_per_threadgroup]]
+) { moe_q6_small_down_impl<half>(x_slots, coalesce_buf, w_down, s_down, b_down, down_slots, p, tgid, simd_lane, simd_id, simds_per_tg); }
+
+kernel void moe_q6_small_down_bf16(
+    const device half* x_slots [[buffer(0)]], const device uint* coalesce_buf [[buffer(1)]],
+    const device uint* w_down [[buffer(2)]], const device bfloat* s_down [[buffer(3)]], const device bfloat* b_down [[buffer(4)]],
+    device half* down_slots [[buffer(5)]], constant MoeLinearParams& p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]], uint simds_per_tg [[simdgroups_per_threadgroup]]
+) { moe_q6_small_down_impl<bfloat>(x_slots, coalesce_buf, w_down, s_down, b_down, down_slots, p, tgid, simd_lane, simd_id, simds_per_tg); }
 
 /// 6-bit MoE Down-projection + weighted top-k sum (+ optional fused shared expert add).
 template <typename SBType, bool FUSE_SHARED>
@@ -12231,6 +13505,247 @@ kernel void q4_hc_up_sigmoid_mix_q6_bf16(
     q4_hc_up_sigmoid_mix_q6_impl<bfloat>(w_mid, normed, up_w, up_s, up_b, mixed, p, tgid, lane, sg);
 }
 
+struct Q4HcDownSmallParams {
+    uint seq_len;
+    uint out_features;
+    uint in_features;
+    uint group_size;
+    uint lowrank;
+    uint hc;
+    uint has_combine;
+};
+
+/// Fused small-batch (`seq = 2..=4`) Split-K `hc_down` + `/ hc` + `SiLU` + `2*sigmoid(inject)`:
+/// 100% GPU occupancy (`Grid: (out_features, 1, 1), TG: (128, 1, 1)`), reads `[260, 8192]` Q6 ONCE!
+template <typename SBType>
+inline void q4_hc_down_silu_div_q6_small_impl(
+    const device half* x,
+    const device uint* weight,
+    const device SBType* scales,
+    const device SBType* biases,
+    device half* w_mid,
+    device float* inject,
+    constant Q4HcDownSmallParams& p,
+    threadgroup float* sg_acc,
+    uint row,
+    uint tid,
+    uint lane,
+    uint sg
+) {
+    if (row >= p.out_features) return;
+    uint chunks_per_row = p.in_features >> 4u;
+    uint words_per_row = chunks_per_row * 3u;
+    uint group_shift = ctz(p.group_size);
+    uint groups_per_row = p.in_features >> group_shift;
+    uint rw = row * words_per_row;
+    uint rsb = row * groups_per_row;
+    uint seq = p.seq_len;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint c = tid; c < chunks_per_row; c += 128u) {
+        const device uint* wu = weight + rw + c * 3u;
+        uint u0 = wu[0], u1 = wu[1], u2 = wu[2];
+        uint s0 = u0 & 0xFFFFu, s1 = u0 >> 16u;
+        uint s2 = u1 & 0xFFFFu, s3 = u1 >> 16u;
+        uint s4 = u2 & 0xFFFFu, s5 = u2 >> 16u;
+        float4 w0 = float4(float(s0 & 0x3Fu), float((s0 >> 6u) & 0x3Fu), float(((s0 >> 12u) | (s1 << 4u)) & 0x3Fu), float((s1 >> 2u) & 0x3Fu));
+        float4 w1 = float4(float((s1 >> 8u) & 0x3Fu), float(((s1 >> 14u) | (s2 << 2u)) & 0x3Fu), float((s2 >> 4u) & 0x3Fu), float(s2 >> 10u));
+        float4 w2 = float4(float(s3 & 0x3Fu), float((s3 >> 6u) & 0x3Fu), float(((s3 >> 12u) | (s4 << 4u)) & 0x3Fu), float((s4 >> 2u) & 0x3Fu));
+        float4 w3 = float4(float((s4 >> 8u) & 0x3Fu), float(((s4 >> 14u) | (s5 << 2u)) & 0x3Fu), float((s5 >> 4u) & 0x3Fu), float(s5 >> 10u));
+        uint g = (c << 4u) >> group_shift;
+        float sc = sb_to_float(scales[rsb + g]);
+        float bi = sb_to_float(biases[rsb + g]);
+        uint xc = c << 4u;
+
+        const device half4* xp = (const device half4*)(x + xc);
+        float4 f0 = float4(xp[0]), f1 = float4(xp[1]), f2 = float4(xp[2]), f3 = float4(xp[3]);
+        float4 s4x = (f0 + f1) + (f2 + f3);
+        a0 = fma(sc, (dot(w0, f0) + dot(w1, f1)) + (dot(w2, f2) + dot(w3, f3)), fma(bi, (s4x.x + s4x.y) + (s4x.z + s4x.w), a0));
+
+        xp = (const device half4*)(x + p.in_features + xc);
+        f0 = float4(xp[0]); f1 = float4(xp[1]); f2 = float4(xp[2]); f3 = float4(xp[3]);
+        s4x = (f0 + f1) + (f2 + f3);
+        a1 = fma(sc, (dot(w0, f0) + dot(w1, f1)) + (dot(w2, f2) + dot(w3, f3)), fma(bi, (s4x.x + s4x.y) + (s4x.z + s4x.w), a1));
+
+        if (seq >= 3u) {
+            xp = (const device half4*)(x + 2u * p.in_features + xc);
+            f0 = float4(xp[0]); f1 = float4(xp[1]); f2 = float4(xp[2]); f3 = float4(xp[3]);
+            s4x = (f0 + f1) + (f2 + f3);
+            a2 = fma(sc, (dot(w0, f0) + dot(w1, f1)) + (dot(w2, f2) + dot(w3, f3)), fma(bi, (s4x.x + s4x.y) + (s4x.z + s4x.w), a2));
+        }
+        if (seq >= 4u) {
+            xp = (const device half4*)(x + 3u * p.in_features + xc);
+            f0 = float4(xp[0]); f1 = float4(xp[1]); f2 = float4(xp[2]); f3 = float4(xp[3]);
+            s4x = (f0 + f1) + (f2 + f3);
+            a3 = fma(sc, (dot(w0, f0) + dot(w1, f1)) + (dot(w2, f2) + dot(w3, f3)), fma(bi, (s4x.x + s4x.y) + (s4x.z + s4x.w), a3));
+        }
+    }
+
+    a0 = simd_sum(a0); a1 = simd_sum(a1);
+    if (seq >= 3u) a2 = simd_sum(a2);
+    if (seq >= 4u) a3 = simd_sum(a3);
+    if (lane == 0u) {
+        sg_acc[0u * 4u + sg] = a0;
+        sg_acc[1u * 4u + sg] = a1;
+        if (seq >= 3u) sg_acc[2u * 4u + sg] = a2;
+        if (seq >= 4u) sg_acc[3u * 4u + sg] = a3;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < seq) {
+        uint base = tid * 4u;
+        float total = (sg_acc[base + 0u] + sg_acc[base + 1u]) + (sg_acc[base + 2u] + sg_acc[base + 3u]);
+        float v = total / float(p.hc);
+        if (row < p.lowrank) {
+            w_mid[tid * p.lowrank + row] = half(v / (1.0f + fast::exp(-v)));
+        } else if (p.has_combine != 0u && row < p.lowrank + p.hc) {
+            inject[tid * p.hc + (row - p.lowrank)] = 2.0f / (1.0f + fast::exp(-v));
+        }
+    }
+}
+
+kernel void q4_hc_down_silu_div_q6_small(
+    const device half* x [[buffer(0)]], const device uint* weight [[buffer(1)]],
+    const device half* scales [[buffer(2)]], const device half* biases [[buffer(3)]],
+    device half* w_mid [[buffer(4)]], device float* inject [[buffer(5)]],
+    constant Q4HcDownSmallParams& p [[buffer(6)]], uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sg_acc[16];
+    q4_hc_down_silu_div_q6_small_impl<half>(x, weight, scales, biases, w_mid, inject, p, sg_acc, row, tid, lane, sg);
+}
+
+kernel void q4_hc_down_silu_div_q6_small_bf16(
+    const device half* x [[buffer(0)]], const device uint* weight [[buffer(1)]],
+    const device bfloat* scales [[buffer(2)]], const device bfloat* biases [[buffer(3)]],
+    device half* w_mid [[buffer(4)]], device float* inject [[buffer(5)]],
+    constant Q4HcDownSmallParams& p [[buffer(6)]], uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sg_acc[16];
+    q4_hc_down_silu_div_q6_small_impl<bfloat>(x, weight, scales, biases, w_mid, inject, p, sg_acc, row, tid, lane, sg);
+}
+
+struct Q4HcUpMixSmallParams {
+    uint seq_len;
+    uint d;
+    uint hc;
+    uint lowrank;
+    uint group_size;
+};
+
+/// Fused small-batch (`seq = 2..=4`, `lowrank == 256`, `bits == 6`) `hc_up` + `sigmoid_mix_mean`:
+/// Reads `[8192, 256]` Q6 weights ONCE across all `seq` tokens!
+/// Grid: (ceil(d / 8), 1, 1), TG: (128, 1, 1).
+template <typename SBType>
+inline void q4_hc_up_sigmoid_mix_q6_small_impl(
+    const device half* w_mid,
+    const device half* normed,
+    const device uint* up_w,
+    const device SBType* up_s,
+    const device SBType* up_b,
+    device half* mixed,
+    constant Q4HcUpMixSmallParams& p,
+    uint tgid, uint lane, uint sg
+) {
+    uint half_sg = lane >> 4u;
+    uint hl = lane & 15u;
+    uint j = tgid * 8u + sg * 2u + half_sg;
+    if (j >= p.d) return;
+
+    uint seq = p.seq_len;
+    uint group_shift = ctz(p.group_size);
+    uint groups_per_row = p.lowrank >> group_shift;
+    uint words_per_row = (p.lowrank >> 4u) * 3u;
+    uint g = (hl << 4u) >> group_shift;
+    uint w_off = hl * 3u;
+    uint x_off = hl << 4u;
+    uint hc_dim = p.hc * p.d;
+
+    const device half4* xp0 = (const device half4*)(w_mid + x_off);
+    float4 f00 = float4(xp0[0]), f01 = float4(xp0[1]), f02 = float4(xp0[2]), f03 = float4(xp0[3]);
+    float4 s40 = (f00 + f01) + (f02 + f03);
+    float xs0 = (s40.x + s40.y) + (s40.z + s40.w);
+
+    const device half4* xp1 = (const device half4*)(w_mid + p.lowrank + x_off);
+    float4 f10 = float4(xp1[0]), f11 = float4(xp1[1]), f12 = float4(xp1[2]), f13 = float4(xp1[3]);
+    float4 s41 = (f10 + f11) + (f12 + f13);
+    float xs1 = (s41.x + s41.y) + (s41.z + s41.w);
+
+    float4 f20 = 0, f21 = 0, f22 = 0, f23 = 0; float xs2 = 0.0f;
+    if (seq >= 3u) {
+        const device half4* xp2 = (const device half4*)(w_mid + 2u * p.lowrank + x_off);
+        f20 = float4(xp2[0]); f21 = float4(xp2[1]); f22 = float4(xp2[2]); f23 = float4(xp2[3]);
+        float4 s42 = (f20 + f21) + (f22 + f23);
+        xs2 = (s42.x + s42.y) + (s42.z + s42.w);
+    }
+    float4 f30 = 0, f31 = 0, f32 = 0, f33 = 0; float xs3 = 0.0f;
+    if (seq >= 4u) {
+        const device half4* xp3 = (const device half4*)(w_mid + 3u * p.lowrank + x_off);
+        f30 = float4(xp3[0]); f31 = float4(xp3[1]); f32 = float4(xp3[2]); f33 = float4(xp3[3]);
+        float4 s43 = (f30 + f31) + (f32 + f33);
+        xs3 = (s43.x + s43.y) + (s43.z + s43.w);
+    }
+
+    float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
+    for (uint c = 0u; c < p.hc; ++c) {
+        uint row = c * p.d + j;
+        const device uint* wu = up_w + row * words_per_row + w_off;
+        uint u0 = wu[0], u1 = wu[1], u2 = wu[2];
+        uint s0 = u0 & 0xFFFFu, s1 = u0 >> 16u;
+        uint s2 = u1 & 0xFFFFu, s3 = u1 >> 16u;
+        uint s4 = u2 & 0xFFFFu, s5 = u2 >> 16u;
+        float4 w0 = float4(float(s0 & 0x3Fu), float((s0 >> 6u) & 0x3Fu), float(((s0 >> 12u) | (s1 << 4u)) & 0x3Fu), float((s1 >> 2u) & 0x3Fu));
+        float4 w1 = float4(float((s1 >> 8u) & 0x3Fu), float(((s1 >> 14u) | (s2 << 2u)) & 0x3Fu), float((s2 >> 4u) & 0x3Fu), float(s2 >> 10u));
+        float4 w2 = float4(float(s3 & 0x3Fu), float((s3 >> 6u) & 0x3Fu), float(((s3 >> 12u) | (s4 << 4u)) & 0x3Fu), float((s4 >> 2u) & 0x3Fu));
+        float4 w3 = float4(float((s4 >> 8u) & 0x3Fu), float(((s4 >> 14u) | (s5 << 2u)) & 0x3Fu), float((s5 >> 4u) & 0x3Fu), float(s5 >> 10u));
+        float sc = sb_to_float(up_s[row * groups_per_row + g]);
+        float bi = sb_to_float(up_b[row * groups_per_row + g]);
+
+        float v0 = fma(sc, (dot(w0, f00) + dot(w1, f01)) + (dot(w2, f02) + dot(w3, f03)), bi * xs0);
+        v0 += simd_shuffle_xor(v0, 8u); v0 += simd_shuffle_xor(v0, 4u); v0 += simd_shuffle_xor(v0, 2u); v0 += simd_shuffle_xor(v0, 1u);
+        if (hl == 0u) m0 = fma(1.0f / (1.0f + fast::exp(-v0)), float(normed[row]), m0);
+
+        float v1 = fma(sc, (dot(w0, f10) + dot(w1, f11)) + (dot(w2, f12) + dot(w3, f13)), bi * xs1);
+        v1 += simd_shuffle_xor(v1, 8u); v1 += simd_shuffle_xor(v1, 4u); v1 += simd_shuffle_xor(v1, 2u); v1 += simd_shuffle_xor(v1, 1u);
+        if (hl == 0u) m1 = fma(1.0f / (1.0f + fast::exp(-v1)), float(normed[hc_dim + row]), m1);
+
+        if (seq >= 3u) {
+            float v2 = fma(sc, (dot(w0, f20) + dot(w1, f21)) + (dot(w2, f22) + dot(w3, f23)), bi * xs2);
+            v2 += simd_shuffle_xor(v2, 8u); v2 += simd_shuffle_xor(v2, 4u); v2 += simd_shuffle_xor(v2, 2u); v2 += simd_shuffle_xor(v2, 1u);
+            if (hl == 0u) m2 = fma(1.0f / (1.0f + fast::exp(-v2)), float(normed[2u * hc_dim + row]), m2);
+        }
+        if (seq >= 4u) {
+            float v3 = fma(sc, (dot(w0, f30) + dot(w1, f31)) + (dot(w2, f32) + dot(w3, f33)), bi * xs3);
+            v3 += simd_shuffle_xor(v3, 8u); v3 += simd_shuffle_xor(v3, 4u); v3 += simd_shuffle_xor(v3, 2u); v3 += simd_shuffle_xor(v3, 1u);
+            if (hl == 0u) m3 = fma(1.0f / (1.0f + fast::exp(-v3)), float(normed[3u * hc_dim + row]), m3);
+        }
+    }
+    if (hl == 0u) {
+        float inv_hc = 1.0f / float(p.hc);
+        mixed[j] = half(m0 * inv_hc);
+        mixed[p.d + j] = half(m1 * inv_hc);
+        if (seq >= 3u) mixed[2u * p.d + j] = half(m2 * inv_hc);
+        if (seq >= 4u) mixed[3u * p.d + j] = half(m3 * inv_hc);
+    }
+}
+
+kernel void q4_hc_up_sigmoid_mix_q6_small(
+    const device half* w_mid [[buffer(0)]], const device half* normed [[buffer(1)]],
+    const device uint* up_w [[buffer(2)]], const device half* up_s [[buffer(3)]], const device half* up_b [[buffer(4)]],
+    device half* mixed [[buffer(5)]], constant Q4HcUpMixSmallParams& p [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]
+) { q4_hc_up_sigmoid_mix_q6_small_impl<half>(w_mid, normed, up_w, up_s, up_b, mixed, p, tgid, lane, sg); }
+
+kernel void q4_hc_up_sigmoid_mix_q6_small_bf16(
+    const device half* w_mid [[buffer(0)]], const device half* normed [[buffer(1)]],
+    const device uint* up_w [[buffer(2)]], const device bfloat* up_s [[buffer(3)]], const device bfloat* up_b [[buffer(4)]],
+    device half* mixed [[buffer(5)]], constant Q4HcUpMixSmallParams& p [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]
+) { q4_hc_up_sigmoid_mix_q6_small_impl<bfloat>(w_mid, normed, up_w, up_s, up_b, mixed, p, tgid, lane, sg); }
+
 /// `hyper[t, c*d + j] += x[t, j] * inject[t, c]`.
 /// Grid: (ceil(d/256), hc, seq_len), TG: (256, 1, 1).
 kernel void q4_hc_inject_add(
@@ -12348,6 +13863,62 @@ kernel void q4_ple_dilated_conv_silu_add(
     for (uint s = 0u; s < state_len; ++s) {
         conv_state[s * p.hc_dim + ch] = half(win[s]);
     }
+}
+
+/// Snapshot-recording variant of `q4_ple_dilated_conv_silu_add` for zero-replay speculative verification:
+/// writes updated `conv_state` after each `t < seq_len - 1` into `snap_out [seq_len - 1, state_len, hc_dim]`.
+kernel void q4_ple_dilated_conv_silu_add_snap(
+    const device half* gated         [[buffer(0)]],
+    const device half* norm_g        [[buffer(1)]],
+    device half* conv_state          [[buffer(2)]],
+    const device float* conv_w       [[buffer(3)]],
+    device half* hyper               [[buffer(4)]],
+    device half* snap_out            [[buffer(5)]],
+    constant Q4PleConvParams& p      [[buffer(6)]],
+    uint ch                          [[thread_position_in_grid]]
+) {
+    if (ch >= p.hc_dim) return;
+    uint state_len = (p.k - 1u) * p.dilation;
+    float w[8];
+    for (uint j = 0u; j < p.k; ++j) w[j] = conv_w[ch * p.k + j];
+    float win[16];
+    for (uint s = 0u; s < state_len; ++s) win[s] = float(conv_state[s * p.hc_dim + ch]);
+    uint state_stride = state_len * p.hc_dim;
+
+    for (uint t = 0u; t < p.seq_len; ++t) {
+        uint idx = t * p.hc_dim + ch;
+        float xt = float(norm_g[idx]);
+        float acc = xt * w[p.k - 1u];
+        for (uint j = 0u; j + 1u < p.k; ++j) acc = fma(win[j * p.dilation], w[j], acc);
+        float silu_y = acc / (1.0f + fast::exp(-acc));
+        hyper[idx] = half(float(hyper[idx]) + float(gated[idx]) + silu_y);
+
+        for (uint s = 0u; s + 1u < state_len; ++s) win[s] = win[s + 1u];
+        if (state_len > 0u) win[state_len - 1u] = xt;
+        if (t + 1u < p.seq_len) {
+            device half* sn = snap_out + t * state_stride;
+            for (uint s = 0u; s < state_len; ++s) sn[s * p.hc_dim + ch] = half(win[s]);
+        }
+    }
+
+    for (uint s = 0u; s < state_len; ++s) conv_state[s * p.hc_dim + ch] = half(win[s]);
+}
+
+/// Qwen4 MTP input combine: `res_hc[t, c, j] = e_proj[t, j] + h_proj[t, c, j]`.
+/// Grid: (ceil(hc*d / 256), seq_len, 1), TG: (256, 1, 1).
+kernel void q4_mtp_combine_eh(
+    const device half* e_proj        [[buffer(0)]],
+    const device half* h_proj        [[buffer(1)]],
+    device half* out_hyper           [[buffer(2)]],
+    constant Q4StreamParams& p       [[buffer(3)]],
+    uint2 gid                        [[thread_position_in_grid]]
+) {
+    uint idx = gid.x;
+    uint t = gid.y;
+    uint hc_dim = p.hc * p.d;
+    if (idx >= hc_dim || t >= p.seq_len) return;
+    uint j = idx % p.d;
+    out_hyper[t * hc_dim + idx] = half(float(e_proj[t * p.d + j]) + float(h_proj[t * hc_dim + idx]));
 }
 
 struct Q4QsaCacheParams {
