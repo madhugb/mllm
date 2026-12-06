@@ -3458,6 +3458,7 @@ impl Qwen35MetalModel {
             &position_ids,
             vis_bufs.as_ref().map(|(e, p, n)| (e, p, *n)),
             &mut state,
+            None,
             max_new_tokens,
             temperature,
             top_p,
@@ -3495,10 +3496,11 @@ impl Qwen35MetalModel {
     where
         F: FnMut(u32),
     {
+        let cp_slice: Vec<usize> = checkpoint_prefix_len.into_iter().collect();
         self.generate_with_prefix_cache_controlled(
             prompt_tokens,
             images,
-            checkpoint_prefix_len,
+            &cp_slice,
             working_state,
             working_tokens,
             prefix_cache,
@@ -3522,7 +3524,7 @@ impl Qwen35MetalModel {
         &mut self,
         prompt_tokens: &[u32],
         images: &[PreprocessedImage],
-        checkpoint_prefix_len: Option<usize>,
+        checkpoint_prefix_lens: &[usize],
         working_state: &mut Option<Qwen35MetalState>,
         working_tokens: &mut Vec<u32>,
         prefix_cache: &mut PrefixCache<Qwen35StateSnapshot>,
@@ -3621,42 +3623,48 @@ impl Qwen35MetalModel {
             0
         };
 
-        // Optional system-prompt checkpoint so future requests sharing the same system prompt
-        // get an exact DeltaNet + KV hit even when the user question changes!
+        // Optional checkpoints (system prompt + per-turn pre-generation boundary) so multi-turn
+        // agentic sessions (e.g. OpenCode) hit exact DeltaNet + KV + MTP cache on EVERY turn!
+        let initial_cached = reuse_len;
         let mut checkpoint_ms = 0.0f64;
-        if let Some(cp_len) = checkpoint_prefix_len
-            && prefix_cache.is_enabled()
-            && cp_len >= 32
-            && cp_len > reuse_len
-            && cp_len < prompt_tokens.len()
-            && !prefix_cache.contains_exact(&prompt_tokens[..cp_len])
-        {
-            let t_cp = Instant::now();
-            let cp_slice = &prompt_tokens[reuse_len..cp_len];
-            let cp_pos = build_text_mrope_positions(reuse_len, cp_slice.len());
-            let prev_h: Option<Vec<u16>> = if self.mtp.is_some()
-                && reuse_len > 0
-                && state.has_last_trunk_hyper
-                && let Some(lth) = state.last_trunk_hyper.as_ref()
+        let mut sorted_cps: Vec<usize> = checkpoint_prefix_lens.to_vec();
+        sorted_cps.sort_unstable();
+        sorted_cps.dedup();
+        let mut post_prefill_checkpoint = false;
+        for &cp_len in &sorted_cps {
+            if !prefix_cache.is_enabled() || cp_len < 32 || cp_len <= reuse_len {
+                continue;
+            }
+            if cp_len == prompt_tokens.len() {
+                if cp_len - reuse_len >= 32 && !prefix_cache.contains_exact(prompt_tokens) {
+                    post_prefill_checkpoint = true;
+                }
+                continue;
+            }
+            if cp_len < prompt_tokens.len()
+                && cp_len - reuse_len >= 32
+                && !prefix_cache.contains_exact(&prompt_tokens[..cp_len])
             {
-                let hc_dim = self.config.hc_count.max(1) * self.config.hidden_size;
-                Some(lth.as_u16_slice()[..hc_dim].to_vec())
-            } else {
-                None
-            };
-            let _ = self.forward_step(cp_slice, &cp_pos, None, state, false)?;
-            self.sync_mtp_after_prefill(cp_slice, reuse_len, prev_h.as_deref(), state)?;
-            prefix_cache.insert(prompt_tokens[..cp_len].to_vec(), state.snapshot());
-            checkpoint_ms = t_cp.elapsed().as_secs_f64() * 1000.0;
-            reuse_len = cp_len;
+                let t_cp = Instant::now();
+                let cp_slice = &prompt_tokens[reuse_len..cp_len];
+                let cp_pos = build_text_mrope_positions(reuse_len, cp_slice.len());
+                let prev_h: Option<Vec<u16>> = if self.mtp.is_some()
+                    && reuse_len > 0
+                    && state.has_last_trunk_hyper
+                    && let Some(lth) = state.last_trunk_hyper.as_ref()
+                {
+                    let hc_dim = self.config.hc_count.max(1) * self.config.hidden_size;
+                    Some(lth.as_u16_slice()[..hc_dim].to_vec())
+                } else {
+                    None
+                };
+                let _ = self.forward_step(cp_slice, &cp_pos, None, state, false)?;
+                self.sync_mtp_after_prefill(cp_slice, reuse_len, prev_h.as_deref(), state)?;
+                prefix_cache.insert(prompt_tokens[..cp_len].to_vec(), state.snapshot());
+                checkpoint_ms += t_cp.elapsed().as_secs_f64() * 1000.0;
+                reuse_len = cp_len;
+            }
         }
-
-        let reported_cached = if checkpoint_ms > 0.0 {
-            // Only count tokens that were already cached BEFORE this request
-            reuse_len.saturating_sub(checkpoint_prefix_len.unwrap_or(0).saturating_sub(live_exact.max(cache_exact)))
-        } else {
-            reuse_len
-        };
 
         let suffix_len = prompt_tokens.len() - reuse_len;
         let suffix_pos = build_text_mrope_positions(reuse_len, suffix_len);
@@ -3666,6 +3674,7 @@ impl Qwen35MetalModel {
             &suffix_pos,
             None,
             state,
+            if post_prefill_checkpoint { Some(prefix_cache) } else { None },
             max_new_tokens,
             temperature,
             top_p,
@@ -3675,8 +3684,8 @@ impl Qwen35MetalModel {
             on_token,
         )?;
         info.prompt_ms += checkpoint_ms;
-        info.cached_tokens = reported_cached;
-        let uncached = prompt_tokens.len().saturating_sub(reported_cached);
+        info.cached_tokens = initial_cached;
+        let uncached = prompt_tokens.len().saturating_sub(initial_cached);
         if info.prompt_ms > 0.0 {
             info.prefill_tok_per_sec = uncached as f64 / (info.prompt_ms / 1000.0);
         }
@@ -3692,6 +3701,7 @@ impl Qwen35MetalModel {
         suffix_position_ids: &[i32],
         vis_ref: Option<(&MetalBuffer, &MetalBuffer, usize)>,
         state: &mut Qwen35MetalState,
+        post_prefill_cache: Option<&mut PrefixCache<Qwen35StateSnapshot>>,
         max_new_tokens: usize,
         temperature: f32,
         top_p: f32,
@@ -3739,6 +3749,9 @@ impl Qwen35MetalModel {
         };
         if use_mtp {
             self.sync_mtp_after_prefill(suffix, cached_prefix_len, prev_trunk_hyper.as_deref(), state)?;
+        }
+        if let Some(cache) = post_prefill_cache {
+            cache.insert(prompt_tokens.to_vec(), state.snapshot());
         }
         let prompt_time_s = t_prefill.elapsed().as_secs_f64();
 

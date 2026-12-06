@@ -403,7 +403,35 @@ pub fn format_qwen_chat(
     enable_thinking: bool,
     response_format: Option<&ResponseFormat>,
 ) -> (String, Option<String>) {
+    let (s, mut cps) = format_qwen_chat_with_checkpoints(
+        model_type,
+        messages,
+        tools,
+        enable_thinking,
+        response_format,
+    );
+    let sys_prefix = if !cps.is_empty() && cps[0].starts_with("<|im_start|>system\n") {
+        Some(cps.remove(0))
+    } else {
+        None
+    };
+    (s, sys_prefix)
+}
+
+/// Formats a Qwen 3/3.5/4 chat prompt and returns stable exact-prefix checkpoint strings:
+/// 1. System prompt (+ tool schemas) boundary `<|im_start|>system\n...<|im_end|>\n`
+/// 2. Turn boundary right before any trailing `<think></think>` generation stub
+///    (`...<|im_end|>\n<|im_start|>assistant\n`), so multi-turn agentic sessions (e.g. OpenCode)
+///    get exact DeltaNet + KV + MTP cache hits on EVERY turn instead of re-prefilling from the system prompt!
+pub fn format_qwen_chat_with_checkpoints(
+    model_type: &str,
+    messages: &[ChatMsg],
+    tools: &[ToolDefinition],
+    enable_thinking: bool,
+    response_format: Option<&ResponseFormat>,
+) -> (String, Vec<String>) {
     let mut s = String::new();
+    let mut checkpoints: Vec<String> = Vec::new();
     let rf_instr = response_format.and_then(ResponseFormat::system_instruction);
     let has_first_sys = messages
         .first()
@@ -450,13 +478,11 @@ pub fn format_qwen_chat(
         }
     }
 
-    let sys_prefix = if !sys_body.is_empty() {
+    if !sys_body.is_empty() {
         let block = format!("<|im_start|>system\n{sys_body}<|im_end|>\n");
         s.push_str(&block);
-        Some(block)
-    } else {
-        None
-    };
+        checkpoints.push(block);
+    }
 
     for msg in &messages[start_idx..] {
         if msg.role == "tool" {
@@ -495,12 +521,15 @@ pub fn format_qwen_chat(
     }
 
     s.push_str("<|im_start|>assistant\n");
+    if messages.len() > start_idx {
+        checkpoints.push(s.clone());
+    }
     if model_type.starts_with("qwen4") && !enable_thinking {
         s.push_str("<think></think>");
     } else if model_type.starts_with("qwen3") && !enable_thinking {
         s.push_str("<think>\n\n</think>\n\n");
     }
-    (s, sys_prefix)
+    (s, checkpoints)
 }
 
 // ============================================================================

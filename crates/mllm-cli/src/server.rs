@@ -19,7 +19,8 @@ use mllm_model::{
     PrefixCache, PreprocessedImage, Qwen35MetalModel, Qwen35MetalState, Qwen35StateSnapshot,
     ResponseFormat, SpeculativeStrategy, StreamDecoder, StreamEvent, StreamOutputParser, TimeInfo,
     ToolCall, ToolDefinition, find_stop_sequence, format_gemma4_chat, format_qwen_chat,
-    generate_speculative, parse_model_output, pick_json_constrained_token,
+    format_qwen_chat_with_checkpoints, generate_speculative, parse_model_output,
+    pick_json_constrained_token,
     preprocess_gemma4_image_bytes, preprocess_gemma4_image_path, preprocess_image_bytes,
     preprocess_image_path,
 };
@@ -588,16 +589,23 @@ fn execute_engine_job(
                     pre_imgs.push(decode_image_url(url, vcfg, &pp)?);
                 }
             }
-            let (prompt_tokens, checkpoint_len) = if pre_imgs.is_empty() {
-                let (prompt_str, sys_prefix) = format_qwen_chat(
+            let (prompt_tokens, checkpoint_lens) = if pre_imgs.is_empty() {
+                let (prompt_str, cp_strs) = format_qwen_chat_with_checkpoints(
                     &model.config.model_type,
                     &job.messages,
                     &job.tools,
                     effective_thinking,
                     job.response_format.as_ref(),
                 );
-                let cp_len = sys_prefix.map(|sp| tokenizer.encode(&sp).len());
-                (tokenizer.encode(&prompt_str), cp_len)
+                let toks = tokenizer.encode(&prompt_str);
+                let mut cps = Vec::with_capacity(cp_strs.len());
+                for cp_s in cp_strs {
+                    let cp_toks = tokenizer.encode(&cp_s);
+                    if !cp_toks.is_empty() && toks.starts_with(&cp_toks) {
+                        cps.push(cp_toks.len());
+                    }
+                }
+                (toks, cps)
             } else {
                 let mut sys = job
                     .messages
@@ -632,7 +640,7 @@ fn execute_engine_job(
                         effective_thinking,
                     )
                     .map_err(|e| e.to_string())?;
-                (toks, None)
+                (toks, Vec::new())
             };
             if prompt_tokens.is_empty() {
                 return Err("encoded prompt is empty".into());
@@ -641,7 +649,7 @@ fn execute_engine_job(
                 .generate_with_prefix_cache_controlled(
                     &prompt_tokens,
                     &pre_imgs,
-                    checkpoint_len,
+                    &checkpoint_lens,
                     working_state,
                     working_tokens,
                     cache,
