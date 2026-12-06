@@ -513,6 +513,12 @@ struct Qwen35Scratch {
     // Lazy 12 MB L2-resident FP16 scratchpad for long-prefill two-stage GEMM
     dequant_scratch: Option<MetalBuffer>,
 
+    // Lazy 3-Stage Metal 4 Chunked WY DeltaNet prefill scratch (head-major [Hv, seq, 128])
+    wy_u: Option<MetalBuffer>,
+    wy_w: Option<MetalBuffer>,
+    wy_g: Option<MetalBuffer>,
+    wy_cap_seq: usize,
+
     // Optional Qwen 4 scratchpad (Hyper-Connections + PLE + QSA Indexer)
     q4: Option<Qwen4Scratch>,
 }
@@ -581,6 +587,10 @@ impl Qwen35Scratch {
             argmax_idxs: ctx.alloc_u32(256)?,
             argmax_out: ctx.alloc_u32(4)?,
             dequant_scratch: None,
+            wy_u: None,
+            wy_w: None,
+            wy_g: None,
+            wy_cap_seq: 0,
             q4: if cfg.is_qwen4() {
                 Some(Qwen4Scratch::new(ctx, cfg, cap)?)
             } else {
@@ -612,6 +622,16 @@ impl Qwen35Scratch {
         if self.moe_down_slots.is_none() || self.moe_down_slots_cap < needed_elems {
             self.moe_down_slots = Some(ctx.alloc_f16(needed_elems)?);
             self.moe_down_slots_cap = needed_elems;
+        }
+        Ok(())
+    }
+
+    fn ensure_wy_scratch(&mut self, ctx: &MetalContext, seq: usize, hv: usize, dk: usize, dv: usize) -> Result<()> {
+        if self.wy_u.is_none() || self.wy_cap_seq < seq {
+            self.wy_u = Some(ctx.alloc_f16(hv * seq * dv)?);
+            self.wy_w = Some(ctx.alloc_f16(hv * seq * dk)?);
+            self.wy_g = Some(ctx.alloc_f32(hv * seq)?);
+            self.wy_cap_seq = seq;
         }
         Ok(())
     }
@@ -1141,6 +1161,19 @@ impl Qwen35MetalModel {
             let needed = seq_len * self.config.num_experts_per_tok.max(1) * self.config.hidden_size;
             self.scratch.ensure_moe_down_slots(&self.ctx, needed)?;
         }
+        if seq_len >= 128
+            && self.config.linear_num_value_heads > 0
+            && self.config.linear_key_head_dim == 128
+            && self.config.linear_value_head_dim == 128
+        {
+            self.scratch.ensure_wy_scratch(
+                &self.ctx,
+                seq_len,
+                self.config.linear_num_value_heads,
+                self.config.linear_key_head_dim,
+                self.config.linear_value_head_dim,
+            )?;
+        }
         let is_qwen4 = self.config.is_qwen4();
         let kv_len_after = start_pos + seq_len;
         let use_qsa_sparse = is_qwen4
@@ -1253,6 +1286,7 @@ impl Qwen35MetalModel {
 
         // 2. Hybrid Transformer Layers
         let mut pending_residual = false;
+        let mut pending_q4_inject = false;
         for (l_idx, layer) in self.layers.iter().enumerate() {
             // 2.0 Optional Qwen 4 Layer-1 N-gram PLE block
             if let Some(ple) = &layer.ple {
@@ -1262,7 +1296,25 @@ impl Qwen35MetalModel {
                 let ple_emb = &q4s.ple_embs[ple.ple_index];
                 batch.encode_linear_with_scratch(ple_emb, seq_len, &ple.key_proj, None, &q4s.ple_key, dq_scratch);
                 batch.encode_linear_with_scratch(ple_emb, seq_len, &ple.value_proj, None, &q4s.ple_val, dq_scratch);
-                batch.encode_q4_group_rms_norm(&q4s.hyper, &ple.norm_query, &q4s.hc_normed, seq_len, hc, h, eps);
+                if pending_q4_inject {
+                    batch.encode_q4_hc_inject_and_group_rms_norm_at_offset(
+                        &q4s.hyper,
+                        0,
+                        &self.scratch.proj_out,
+                        0,
+                        &q4s.hc_inject,
+                        0,
+                        &ple.norm_query,
+                        &q4s.hc_normed,
+                        seq_len,
+                        hc,
+                        h,
+                        eps,
+                    );
+                    pending_q4_inject = false;
+                } else {
+                    batch.encode_q4_group_rms_norm(&q4s.hyper, &ple.norm_query, &q4s.hc_normed, seq_len, hc, h, eps);
+                }
                 batch.barrier();
                 batch.encode_q4_group_rms_norm(&q4s.ple_key, &ple.norm_key, &q4s.ple_key_norm, seq_len, hc, h, eps);
                 batch.barrier();
@@ -1287,7 +1339,13 @@ impl Qwen35MetalModel {
             // 2a. Pre-Attention Norm / Hyper-Connection + Attention branch
             if let Some(hcw) = &layer.attn_hc {
                 let q4s = self.scratch.q4.as_ref().expect("q4 scratch");
-                encode_q4_hc_mix(&batch, &q4s.hyper, 0, hcw, q4s, &self.scratch.normed, seq_len, hc, h, hc_lowrank, eps, dq_scratch);
+                let inject_src = if pending_q4_inject {
+                    pending_q4_inject = false;
+                    Some((&self.scratch.proj_out, 0usize, &q4s.hc_inject, 0usize))
+                } else {
+                    None
+                };
+                encode_q4_hc_mix(&batch, &q4s.hyper, 0, inject_src, hcw, q4s, &self.scratch.normed, seq_len, hc, h, hc_lowrank, eps, dq_scratch);
             }
             match &layer.attn {
                 AttnBranch::Linear(lin) => {
@@ -1450,22 +1508,55 @@ impl Qwen35MetalModel {
                         );
                         batch.barrier();
 
-                        batch.encode_gated_delta_recurrence(
-                            &self.scratch.lin_q,
-                            &self.scratch.lin_k,
-                            &self.scratch.lin_v,
-                            &self.scratch.lin_a,
-                            &self.scratch.lin_b,
-                            &lin.a_log,
-                            &lin.dt_bias,
-                            &lin_slot.ssm_state,
-                            &self.scratch.lin_y,
-                            seq_len,
-                            hk,
-                            hv,
-                            dk,
-                            dv,
-                        );
+                        let used_wy = if seq_len >= 128 {
+                            if let (Some(wy_u), Some(wy_w), Some(wy_g)) = (
+                                self.scratch.wy_u.as_ref(),
+                                self.scratch.wy_w.as_ref(),
+                                self.scratch.wy_g.as_ref(),
+                            ) {
+                                batch.try_encode_gated_delta_recurrence_wy(
+                                    &self.scratch.lin_q,
+                                    &self.scratch.lin_k,
+                                    &self.scratch.lin_v,
+                                    &self.scratch.lin_a,
+                                    &self.scratch.lin_b,
+                                    &lin.a_log,
+                                    &lin.dt_bias,
+                                    &lin_slot.ssm_state,
+                                    &self.scratch.lin_y,
+                                    wy_u,
+                                    wy_w,
+                                    wy_g,
+                                    seq_len,
+                                    hk,
+                                    hv,
+                                    dk,
+                                    dv,
+                                )
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !used_wy {
+                            batch.encode_gated_delta_recurrence(
+                                &self.scratch.lin_q,
+                                &self.scratch.lin_k,
+                                &self.scratch.lin_v,
+                                &self.scratch.lin_a,
+                                &self.scratch.lin_b,
+                                &lin.a_log,
+                                &lin.dt_bias,
+                                &lin_slot.ssm_state,
+                                &self.scratch.lin_y,
+                                seq_len,
+                                hk,
+                                hv,
+                                dk,
+                                dv,
+                            );
+                        }
                         batch.barrier();
 
                         if use_sigmoid_delta_gate {
@@ -1742,21 +1833,21 @@ impl Qwen35MetalModel {
                             let block_topk = (self.config.indexer_budget / r).min(n_blocks);
                             let scores_buf = q4s.qsa_scores.as_ref().expect("qsa_scores");
                             let sel_buf = q4s.qsa_sel_blocks.as_ref().expect("qsa_sel_blocks");
-                            batch.encode_q4_qsa_select_topk(
-                                &q4s.qsa_q_f32,
-                                idx_block_k,
-                                scores_buf,
-                                sel_buf,
-                                seq_len,
-                                start_pos,
-                                self.config.indexer_n_heads,
-                                self.config.indexer_head_dim,
-                                r,
-                                n_blocks,
-                                block_topk,
-                            );
-                            batch.barrier();
                             if seq_len == 1 {
+                                batch.encode_q4_qsa_select_topk(
+                                    &q4s.qsa_q_f32,
+                                    idx_block_k,
+                                    scores_buf,
+                                    sel_buf,
+                                    1,
+                                    start_pos,
+                                    self.config.indexer_n_heads,
+                                    self.config.indexer_head_dim,
+                                    r,
+                                    n_blocks,
+                                    block_topk,
+                                );
+                                batch.barrier();
                                 batch.encode_q4_sdpa_sparse_decode_splitkv(
                                     &self.scratch.q_full,
                                     &kv_slot.k,
@@ -1775,21 +1866,67 @@ impl Qwen35MetalModel {
                                     r,
                                 );
                             } else {
-                                batch.encode_q4_sdpa_sparse_indexed(
-                                    &self.scratch.q_full,
-                                    &kv_slot.k,
-                                    &kv_slot.v,
-                                    sel_buf,
-                                    &self.scratch.attn_out,
-                                    n_heads,
-                                    n_kv,
-                                    head_dim,
-                                    start_pos,
-                                    seq_len,
-                                    max_seq_len,
-                                    block_topk + 1,
-                                    r,
-                                );
+                                // Tokens with abs_pos < indexer_budget attend to 100% of past tokens:
+                                // run Metal 4 FlashAttention-2 on [0..dense_len) and QSA sparse only on [dense_len..seq_len)!
+                                let dense_len = self
+                                    .config
+                                    .indexer_budget
+                                    .saturating_sub(start_pos)
+                                    .min(seq_len);
+                                let sparse_seq = seq_len - dense_len;
+                                if dense_len > 0 {
+                                    batch.encode_sdpa_causal(
+                                        &self.scratch.q_full,
+                                        &kv_slot.k,
+                                        &kv_slot.v,
+                                        &self.scratch.attn_out,
+                                        n_heads,
+                                        n_kv,
+                                        head_dim,
+                                        start_pos,
+                                        dense_len,
+                                        max_seq_len,
+                                    );
+                                }
+                                if sparse_seq > 0 {
+                                    let q_idx_off = dense_len
+                                        * self.config.indexer_n_heads
+                                        * self.config.indexer_head_dim
+                                        * 4;
+                                    let q_off = dense_len * n_heads * head_dim * 2;
+                                    batch.encode_q4_qsa_select_topk_at_offset(
+                                        &q4s.qsa_q_f32,
+                                        q_idx_off,
+                                        idx_block_k,
+                                        scores_buf,
+                                        sel_buf,
+                                        sparse_seq,
+                                        start_pos + dense_len,
+                                        self.config.indexer_n_heads,
+                                        self.config.indexer_head_dim,
+                                        r,
+                                        n_blocks,
+                                        block_topk,
+                                    );
+                                    batch.barrier();
+                                    batch.encode_q4_sdpa_sparse_indexed_at_offset(
+                                        &self.scratch.q_full,
+                                        q_off,
+                                        &kv_slot.k,
+                                        &kv_slot.v,
+                                        sel_buf,
+                                        &self.scratch.attn_out,
+                                        q_off,
+                                        n_heads,
+                                        n_kv,
+                                        head_dim,
+                                        start_pos + dense_len,
+                                        sparse_seq,
+                                        max_seq_len,
+                                        block_topk + 1,
+                                        r,
+                                    );
+                                }
                             }
                             ran_sparse_sdpa = true;
                         }
@@ -1853,10 +1990,9 @@ impl Qwen35MetalModel {
             // 2b. Residual Inject / Post-Attention Norm + MLP Hyper-Connection
             if is_qwen4 {
                 let q4s = self.scratch.q4.as_ref().expect("q4 scratch");
-                batch.encode_q4_hc_inject_add(&q4s.hyper, &self.scratch.proj_out, &q4s.hc_inject, seq_len, hc, h);
-                batch.barrier();
                 let mlp_hcw = layer.mlp_hc.as_ref().expect("mlp_hc");
-                encode_q4_hc_mix(&batch, &q4s.hyper, 0, mlp_hcw, q4s, &self.scratch.normed, seq_len, hc, h, hc_lowrank, eps, dq_scratch);
+                let inject_src = Some((&self.scratch.proj_out, 0usize, &q4s.hc_inject, 0usize));
+                encode_q4_hc_mix(&batch, &q4s.hyper, 0, inject_src, mlp_hcw, q4s, &self.scratch.normed, seq_len, hc, h, hc_lowrank, eps, dq_scratch);
             } else {
                 batch.encode_rms_norm_residual(
                     &self.scratch.hidden,
@@ -2089,9 +2225,7 @@ impl Qwen35MetalModel {
             }
 
             if is_qwen4 {
-                let q4s = self.scratch.q4.as_ref().expect("q4 scratch");
-                batch.encode_q4_hc_inject_add(&q4s.hyper, &self.scratch.proj_out, &q4s.hc_inject, seq_len, hc, h);
-                batch.barrier();
+                pending_q4_inject = true;
                 pending_residual = false;
             }
         }
@@ -2102,7 +2236,17 @@ impl Qwen35MetalModel {
             let q4s = self.scratch.q4.as_ref().expect("q4 scratch");
             let mixer = self.hc_mixer.as_ref().expect("hc_mixer");
             let last_byte_off = (seq_len - 1) * hc * h * 2;
-            encode_q4_hc_mix(&batch, &q4s.hyper, last_byte_off, mixer, q4s, &self.scratch.normed, 1, hc, h, hc_lowrank, eps, None);
+            let inject_src = if pending_q4_inject {
+                Some((
+                    &self.scratch.proj_out,
+                    (seq_len - 1) * h * 2,
+                    &q4s.hc_inject,
+                    (seq_len - 1) * hc * 4,
+                ))
+            } else {
+                None
+            };
+            encode_q4_hc_mix(&batch, &q4s.hyper, last_byte_off, inject_src, mixer, q4s, &self.scratch.normed, 1, hc, h, hc_lowrank, eps, None);
 
             if run_gpu_argmax
                 && batch.try_encode_qmv_lm_head_argmax(
@@ -2757,10 +2901,12 @@ impl Qwen35MetalModel {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_q4_hc_mix(
     batch: &mllm_core::metal::MetalBatch<'_>,
     hyper: &MetalBuffer,
     hyper_byte_offset: usize,
+    inject_src: Option<(&MetalBuffer, usize, &MetalBuffer, usize)>,
     hcw: &HyperConnWeights,
     q4s: &Qwen4Scratch,
     out_mixed: &MetalBuffer,
@@ -2771,28 +2917,57 @@ fn encode_q4_hc_mix(
     eps: f32,
     dq_scratch: Option<&MetalBuffer>,
 ) {
-    batch.encode_q4_group_rms_norm_at_offset(
-        hyper,
-        hyper_byte_offset,
-        &hcw.hc_norm,
-        &q4s.hc_normed,
-        seq_len,
-        hc,
-        h,
-        eps,
-    );
+    if let Some((proj_out, proj_off, hc_inject, inj_off)) = inject_src {
+        batch.encode_q4_hc_inject_and_group_rms_norm_at_offset(
+            hyper,
+            hyper_byte_offset,
+            proj_out,
+            proj_off,
+            hc_inject,
+            inj_off,
+            &hcw.hc_norm,
+            &q4s.hc_normed,
+            seq_len,
+            hc,
+            h,
+            eps,
+        );
+    } else {
+        batch.encode_q4_group_rms_norm_at_offset(
+            hyper,
+            hyper_byte_offset,
+            &hcw.hc_norm,
+            &q4s.hc_normed,
+            seq_len,
+            hc,
+            h,
+            eps,
+        );
+    }
     batch.barrier();
-    batch.encode_linear_with_scratch(&q4s.hc_normed, seq_len, &hcw.down, None, &q4s.hc_down, dq_scratch);
-    batch.barrier();
-    batch.encode_q4_hc_silu_div_and_inject(
-        &q4s.hc_down,
-        &q4s.hc_mid,
-        &q4s.hc_inject,
-        seq_len,
-        lowrank,
-        hc,
-        hcw.use_combine,
-    );
+    if !(seq_len == 1
+        && batch.try_encode_q4_hc_down_silu_div_q6(
+            &q4s.hc_normed,
+            &hcw.down,
+            &q4s.hc_mid,
+            &q4s.hc_inject,
+            lowrank,
+            hc,
+            hcw.use_combine,
+        ))
+    {
+        batch.encode_linear_with_scratch(&q4s.hc_normed, seq_len, &hcw.down, None, &q4s.hc_down, dq_scratch);
+        batch.barrier();
+        batch.encode_q4_hc_silu_div_and_inject(
+            &q4s.hc_down,
+            &q4s.hc_mid,
+            &q4s.hc_inject,
+            seq_len,
+            lowrank,
+            hc,
+            hcw.use_combine,
+        );
+    }
     batch.barrier();
     if !(seq_len == 1
         && batch.try_encode_q4_hc_up_sigmoid_mix_q6(
