@@ -3345,6 +3345,18 @@ impl<'a> MetalBatch<'a> {
         self.encode_linear_impl(x, seq_len, weight, bias, out, true, None);
     }
 
+    pub fn encode_linear_f32out_with_scratch(
+        &self,
+        x: &MetalBuffer,
+        seq_len: usize,
+        weight: &MetalWeightMatrix,
+        bias: Option<&MetalBuffer>,
+        out: &MetalBuffer,
+        dequant_scratch: Option<&MetalBuffer>,
+    ) {
+        self.encode_linear_impl(x, seq_len, weight, bias, out, true, dequant_scratch);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn encode_linear_impl(
         &self,
@@ -3508,13 +3520,13 @@ impl<'a> MetalBatch<'a> {
                 #[cfg(mllm_metal4)]
                 if *bits == 6
                     && seq_len >= 16
-                    && out_features.is_multiple_of(64)
                     && in_features.is_multiple_of(64)
                     && *scale_is_bf16 == *bias_is_bf16
                     && let Some(scratch) = dequant_scratch
                     && scratch.len >= 16 * 1024 * 1024
                 {
                     // 6-bit Metal 4 Prefill: L2-chunked dequant_q6_to_f16 -> gemm_f16_m4 Neural Accelerator!
+                    // Supports arbitrary out_features (e.g. Qwen4 260-row HC down, 32-row DeltaNet a/b, 1-row gate).
                     #[repr(C)]
                     #[derive(Clone, Copy)]
                     struct DequantChunkParams {
@@ -3523,7 +3535,7 @@ impl<'a> MetalBatch<'a> {
                     }
                     let row_bytes = *in_features * 2;
                     let max_rows = (scratch.len / row_bytes) & !127usize;
-                    let chunk_n = (*out_features).min(max_rows.max(64));
+                    let chunk_n = (*out_features).min(max_rows.max(64)).max(1);
                     let n_strips = out_features.div_ceil(chunk_n);
                     let dq_pipe = if *scale_is_bf16 != 0 {
                         self.ctx.lazy_pso("dequant_q6_to_f16_bf16")
@@ -3970,6 +3982,77 @@ impl<'a> MetalBatch<'a> {
                     dtype_tag: *dtype_tag,
                     has_linear_bias,
                 };
+                #[cfg(mllm_metal4)]
+                if seq_len >= 16
+                    && in_features.is_multiple_of(16)
+                    && let Some(scratch) = dequant_scratch
+                    && scratch.len >= 16 * 1024 * 1024
+                {
+                    #[repr(C)]
+                    #[derive(Clone, Copy)]
+                    struct DequantChunkParams {
+                        n_offset: u32,
+                        n_len: u32,
+                    }
+                    let qparams = LinearQuantParams {
+                        seq_len: seq_len as u32,
+                        out_features: *out_features as u32,
+                        in_features: *in_features as u32,
+                        group_size: 64,
+                        bits: 16,
+                        scale_is_bf16: 0,
+                        bias_is_bf16: 0,
+                        has_linear_bias,
+                    };
+                    let row_bytes = *in_features * 2;
+                    let max_rows = (scratch.len / row_bytes) & !127usize;
+                    let chunk_n = (*out_features).min(max_rows.max(64)).max(1);
+                    let n_strips = out_features.div_ceil(chunk_n);
+                    let cast_pipe = self.ctx.lazy_pso("cast_dense_to_f16");
+                    let k4 = *in_features / 4;
+
+                    for s in 0..n_strips {
+                        let no = s * chunk_n;
+                        let nl = (*out_features - no).min(chunk_n);
+                        let cp = DequantChunkParams {
+                            n_offset: no as u32,
+                            n_len: nl as u32,
+                        };
+                        self.encoder.setComputePipelineState(&cast_pipe);
+                        self.set_buf(weight, 0);
+                        self.set_buf(scratch, 1);
+                        self.set_bytes(&params, 2);
+                        self.set_bytes(&cp, 3);
+                        let tg_x = 16usize.min(k4.max(1));
+                        let tg_y = 8usize.min(nl.max(1));
+                        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                            MTLSize { width: k4.div_ceil(tg_x), height: nl.div_ceil(tg_y), depth: 1 },
+                            MTLSize { width: tg_x, height: tg_y, depth: 1 },
+                        );
+                        self.barrier();
+
+                        let (g_pipe, tile_n) = if out_f32 {
+                            (self.ctx.lazy_pso("gemm_f16_m4_f32out"), 64usize)
+                        } else if nl.is_multiple_of(128) {
+                            (self.ctx.lazy_pso("gemm_f16_m4_64x128"), 128usize)
+                        } else {
+                            (self.ctx.lazy_pso("gemm_f16_m4"), 64usize)
+                        };
+                        self.encoder.setComputePipelineState(&g_pipe);
+                        self.set_buf(x, 0);
+                        self.set_buf(scratch, 1);
+                        self.set_buf(bias_buf, 2);
+                        self.set_buf(out, 3);
+                        self.set_bytes(&qparams, 4);
+                        self.set_bytes(&cp, 5);
+                        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                            MTLSize { width: nl.div_ceil(tile_n), height: seq_len.div_ceil(64), depth: 1 },
+                            MTLSize { width: 128, height: 1, depth: 1 },
+                        );
+                        self.barrier();
+                    }
+                    return;
+                }
                 let pipe = if out_f32 {
                     self.ctx.lazy_pso("linear_dense_f32out")
                 } else {
@@ -6107,6 +6190,7 @@ impl<'a> MetalBatch<'a> {
         seq_len: usize,
         top_k: usize,
         max_tiles: usize,
+        bm: usize,
     ) {
         #[repr(C)]
         #[derive(Clone, Copy)]
@@ -6126,10 +6210,11 @@ impl<'a> MetalBatch<'a> {
         };
         let lazy_pipe;
         let pipe = if gate_w.bits == 6 {
-            lazy_pipe = if gate_w.scale_is_bf16 {
-                self.ctx.lazy_pso("moe_gather_qmm_q6_gate_up_swiglu_bf16")
-            } else {
-                self.ctx.lazy_pso("moe_gather_qmm_q6_gate_up_swiglu")
+            lazy_pipe = match (bm == 32, gate_w.scale_is_bf16) {
+                (true, true) => self.ctx.lazy_pso("moe_gather_qmm_q6_gate_up_swiglu_bm32_bf16"),
+                (true, false) => self.ctx.lazy_pso("moe_gather_qmm_q6_gate_up_swiglu_bm32"),
+                (false, true) => self.ctx.lazy_pso("moe_gather_qmm_q6_gate_up_swiglu_bf16"),
+                (false, false) => self.ctx.lazy_pso("moe_gather_qmm_q6_gate_up_swiglu"),
             };
             &lazy_pipe
         } else if gate_w.scale_is_bf16 {
@@ -6179,6 +6264,7 @@ impl<'a> MetalBatch<'a> {
         seq_len: usize,
         top_k: usize,
         max_tiles: usize,
+        bm: usize,
     ) {
         #[repr(C)]
         #[derive(Clone, Copy)]
@@ -6198,10 +6284,11 @@ impl<'a> MetalBatch<'a> {
         };
         let lazy_pipe;
         let pipe = if down_w.bits == 6 {
-            lazy_pipe = if down_w.scale_is_bf16 {
-                self.ctx.lazy_pso("moe_gather_qmm_q6_down_bf16")
-            } else {
-                self.ctx.lazy_pso("moe_gather_qmm_q6_down")
+            lazy_pipe = match (bm == 32, down_w.scale_is_bf16) {
+                (true, true) => self.ctx.lazy_pso("moe_gather_qmm_q6_down_bm32_bf16"),
+                (true, false) => self.ctx.lazy_pso("moe_gather_qmm_q6_down_bm32"),
+                (false, true) => self.ctx.lazy_pso("moe_gather_qmm_q6_down_bf16"),
+                (false, false) => self.ctx.lazy_pso("moe_gather_qmm_q6_down"),
             };
             &lazy_pipe
         } else if down_w.scale_is_bf16 {
@@ -6306,7 +6393,11 @@ impl<'a> MetalBatch<'a> {
         #[cfg(mllm_metal4)]
         {
             if num_experts <= 512 && gate_w.group_size >= 32 && down_w.group_size >= 32 {
-                let bm = 16usize;
+                let bm = if gate_w.bits == 6 && down_w.bits == 6 && seq_len >= 128 {
+                    32usize
+                } else {
+                    16usize
+                };
                 let total_pairs = seq_len * top_k;
                 let max_tiles = total_pairs.min(num_experts + total_pairs.div_ceil(bm));
                 self.encode_moe_build_expert_tiles(
@@ -6333,6 +6424,7 @@ impl<'a> MetalBatch<'a> {
                     seq_len,
                     top_k,
                     max_tiles,
+                    bm,
                 );
                 self.barrier();
 
@@ -6347,6 +6439,7 @@ impl<'a> MetalBatch<'a> {
                     seq_len,
                     top_k,
                     max_tiles,
+                    bm,
                 );
                 self.barrier();
 
@@ -6932,8 +7025,8 @@ impl<'a> MetalBatch<'a> {
         self.set_buf(scores_scratch, 2);
         self.set_bytes(&params, 3);
         self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
-            MTLSize { width: n_blocks, height: seq_len, depth: 1 },
-            MTLSize { width: 32, height: 1, depth: 1 },
+            MTLSize { width: n_blocks.div_ceil(4), height: seq_len.div_ceil(4), depth: 1 },
+            MTLSize { width: 128, height: 1, depth: 1 },
         );
         self.barrier();
 
@@ -6989,16 +7082,123 @@ impl<'a> MetalBatch<'a> {
             compress_ratio: compress_ratio as u32,
             scale: (head_dim as f32).sqrt().recip(),
         };
-        let pipe = self.ctx.lazy_pso("q4_sdpa_sparse_indexed");
+        let gqa = num_heads / num_kv_heads;
+        if gqa <= 8 && head_dim <= 256 && head_dim.is_multiple_of(4) {
+            let pipe = self.ctx.lazy_pso("q4_sdpa_sparse_indexed_gqa");
+            self.encoder.setComputePipelineState(&pipe);
+            self.set_buf(q, 0);
+            self.set_buf(k_cache, 1);
+            self.set_buf(v_cache, 2);
+            self.set_buf(sel_blocks, 3);
+            self.set_buf(out, 4);
+            self.set_bytes(&params, 5);
+            self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                MTLSize { width: num_kv_heads, height: seq_len, depth: 1 },
+                MTLSize { width: gqa * 32, height: 1, depth: 1 },
+            );
+        } else {
+            let pipe = self.ctx.lazy_pso("q4_sdpa_sparse_indexed");
+            self.encoder.setComputePipelineState(&pipe);
+            self.set_buf(q, 0);
+            self.set_buf(k_cache, 1);
+            self.set_buf(v_cache, 2);
+            self.set_buf(sel_blocks, 3);
+            self.set_buf(out, 4);
+            self.set_bytes(&params, 5);
+            self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                MTLSize { width: num_heads, height: seq_len, depth: 1 },
+                MTLSize { width: 32, height: 1, depth: 1 },
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_q4_sdpa_sparse_decode_splitkv(
+        &self,
+        q: &MetalBuffer,
+        k_cache: &MetalBuffer,
+        v_cache: &MetalBuffer,
+        sel_blocks: &MetalBuffer,
+        partial_m: &MetalBuffer,
+        partial_l: &MetalBuffer,
+        partial_o: &MetalBuffer,
+        out: &MetalBuffer,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        start_pos: usize,
+        max_seq_len: usize,
+        num_sel_blocks: usize,
+        compress_ratio: usize,
+    ) {
+        let gqa = n_heads / n_kv_heads;
+        if gqa > 8 || head_dim > 256 || !head_dim.is_multiple_of(4) {
+            self.encode_q4_sdpa_sparse_indexed(
+                q, k_cache, v_cache, sel_blocks, out, n_heads, n_kv_heads, head_dim,
+                start_pos, 1, max_seq_len, num_sel_blocks, compress_ratio,
+            );
+            return;
+        }
+        let num_splits = 32usize.min(num_sel_blocks.max(1));
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Q4SparseSplitParams {
+            n_heads: u32,
+            n_kv_heads: u32,
+            head_dim: u32,
+            start_pos: u32,
+            max_seq_len: u32,
+            num_sel_blocks: u32,
+            compress_ratio: u32,
+            num_splits: u32,
+            scale: f32,
+        }
+        let sp = Q4SparseSplitParams {
+            n_heads: n_heads as u32,
+            n_kv_heads: n_kv_heads as u32,
+            head_dim: head_dim as u32,
+            start_pos: start_pos as u32,
+            max_seq_len: max_seq_len as u32,
+            num_sel_blocks: num_sel_blocks as u32,
+            compress_ratio: compress_ratio as u32,
+            num_splits: num_splits as u32,
+            scale: (head_dim as f32).sqrt().recip(),
+        };
+        let pipe = self.ctx.lazy_pso("q4_sdpa_sparse_gqa_splitkv");
         self.encoder.setComputePipelineState(&pipe);
         self.set_buf(q, 0);
         self.set_buf(k_cache, 1);
         self.set_buf(v_cache, 2);
         self.set_buf(sel_blocks, 3);
-        self.set_buf(out, 4);
-        self.set_bytes(&params, 5);
+        self.set_buf(partial_m, 4);
+        self.set_buf(partial_l, 5);
+        self.set_buf(partial_o, 6);
+        self.set_bytes(&sp, 7);
         self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
-            MTLSize { width: num_heads, height: seq_len, depth: 1 },
+            MTLSize { width: n_kv_heads, height: num_splits, depth: 1 },
+            MTLSize { width: gqa * 32, height: 1, depth: 1 },
+        );
+        self.barrier();
+
+        let reduce_params = SdpaParams {
+            n_heads: n_heads as u32,
+            n_kv_heads: n_kv_heads as u32,
+            head_dim: head_dim as u32,
+            start_pos: start_pos as u32,
+            seq_len: 1,
+            max_seq_len: max_seq_len as u32,
+            scale: (head_dim as f32).sqrt().recip(),
+            num_splits: num_splits as u32,
+        };
+        self.encoder
+            .setComputePipelineState(&self.ctx.p_sdpa_decode_reduce);
+        self.set_buf(partial_m, 0);
+        self.set_buf(partial_l, 1);
+        self.set_buf(partial_o, 2);
+        self.set_buf(out, 3);
+        self.set_bytes(&reduce_params, 4);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize { width: n_heads, height: 1, depth: 1 },
             MTLSize { width: 32, height: 1, depth: 1 },
         );
     }
@@ -8221,6 +8421,7 @@ impl<'a> MetalBatch<'a> {
                     seq_len,
                     top_k,
                     max_tiles,
+                    bm,
                 );
             }
 
@@ -9603,6 +9804,351 @@ mod tests {
                     .fold(0.0f32, f32::max);
                 assert!(err < 3e-3, "q4_hc_up_sigmoid_mix_q6 mismatch (bf16={use_bf16}): {err}");
             }
+        }
+
+        // 6. Split-KV GQA Sparse SDPA decode (head_dim=256, n_heads=16, n_kv=2, 513 blocks) vs reference
+        {
+            let n_heads = 16usize;
+            let n_kv = 2usize;
+            let hd = 256usize;
+            let max_seq = 2400usize;
+            let start_pos = 2398usize; // partial tail block of 3 tokens
+            let r = 4usize;
+            let num_sel = 513usize;
+
+            let q: Vec<f32> = (0..n_heads * hd).map(|i| ((i as f32) * 0.031).sin() * 0.35).collect();
+            let k: Vec<f32> = (0..n_kv * max_seq * hd).map(|i| ((i as f32) * 0.017).cos() * 0.35).collect();
+            let v: Vec<f32> = (0..n_kv * max_seq * hd).map(|i| ((i as f32) * 0.023).sin() * 0.35).collect();
+            let mut sel = Vec::with_capacity(num_sel);
+            for i in 0..512u32 {
+                sel.push((i * 7) % 599);
+            }
+            sel.push((start_pos / r) as u32); // tail partial block
+
+            let mq = ctx.from_f16_of_f32_slice(&q).unwrap();
+            let mk = ctx.from_f16_of_f32_slice(&k).unwrap();
+            let mv = ctx.from_f16_of_f32_slice(&v).unwrap();
+            let msel = ctx.from_u32_slice(&sel).unwrap();
+            let pm = ctx.alloc_f32(n_heads * 32).unwrap();
+            let pl = ctx.alloc_f32(n_heads * 32).unwrap();
+            let po = ctx.alloc_f32(n_heads * 32 * hd).unwrap();
+            let out_ref = ctx.alloc_f16(n_heads * hd).unwrap();
+            let out_split = ctx.alloc_f16(n_heads * hd).unwrap();
+
+            let b = ctx.begin_batch().unwrap();
+            b.encode_q4_sdpa_sparse_indexed(&mq, &mk, &mv, &msel, &out_ref, n_heads, n_kv, hd, start_pos, 1, max_seq, num_sel, r);
+            b.encode_q4_sdpa_sparse_decode_splitkv(&mq, &mk, &mv, &msel, &pm, &pl, &po, &out_split, n_heads, n_kv, hd, start_pos, max_seq, num_sel, r);
+            b.commit_and_wait();
+
+            let err = out_ref
+                .to_f32_vec_from_f16()
+                .iter()
+                .zip(out_split.to_f32_vec_from_f16().iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(err < 2e-3, "q4_sdpa_sparse_gqa_splitkv mismatch: {err}");
+        }
+    }
+
+    #[test]
+    fn test_metal4_qwen4_prefill_optimizations() {
+        let ctx = MetalContext::new().unwrap();
+        let mut cache = HashMap::new();
+        let dq_scratch = ctx.alloc_f16(1024 * 256).unwrap();
+
+        // 1. Non-64-aligned Q6 Metal 4 prefill (out=260, in=256, seq=73, F16 & BF16 scales, F16 & F32 out)
+        //    Matches Qwen 4 hcw.down [260, 8192] and shared_expert_gate [1, 2048].
+        for (out_f, in_f, seq) in [(260usize, 256usize, 73usize), (32, 256, 73), (1, 256, 73)] {
+            for use_bf16 in [false, true] {
+                let wm = make_q6_weight(out_f, in_f, 64, use_bf16);
+                let m_wm = ctx.bind_weight_matrix(&wm, &mut cache).unwrap();
+                let x: Vec<f32> = (0..seq * in_f)
+                    .map(|i| f16::from_f32(((i as f32) * 0.037).sin() * 0.35).to_f32())
+                    .collect();
+                let mut cpu_out = vec![0.0f32; seq * out_f];
+                crate::cpu_ops::linear(&x, seq, &wm, None, &mut cpu_out).unwrap();
+
+                let mx = ctx.from_f16_of_f32_slice(&x).unwrap();
+                let mo_f16 = ctx.alloc_f16(seq * out_f).unwrap();
+                let mo_f32 = ctx.alloc_f32(seq * out_f).unwrap();
+                let b = ctx.begin_batch().unwrap();
+                b.encode_linear_with_scratch(&mx, seq, &m_wm, None, &mo_f16, Some(&dq_scratch));
+                b.encode_linear_f32out_with_scratch(&mx, seq, &m_wm, None, &mo_f32, Some(&dq_scratch));
+                b.commit_and_wait();
+
+                let err_f16 = cpu_out
+                    .iter()
+                    .zip(mo_f16.to_f32_vec_from_f16().iter())
+                    .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
+                    .fold(0.0f32, f32::max);
+                let err_f32 = cpu_out
+                    .iter()
+                    .zip(mo_f32.as_f32_slice().iter())
+                    .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    err_f16 < 5e-3 && err_f32 < 5e-3,
+                    "unaligned Q6 Metal 4 prefill mismatch (out={out_f}, bf16={use_bf16}): f16={err_f16}, f32={err_f32}"
+                );
+            }
+        }
+
+        // 2. Dense BF16 Metal 4 prefill (out=256 and out=37, in=256, seq=73, F16 & F32 out)
+        //    Matches Qwen 4 router_gate [256, 2048] BF16.
+        for out_f in [256usize, 37usize] {
+            let in_f = 256usize;
+            let seq = 73usize;
+            let w_bf16: Vec<half::bf16> = (0..out_f * in_f)
+                .map(|i| half::bf16::from_f32(((i as f32) * 0.019).cos() * 0.25))
+                .collect();
+            let raw: Vec<u8> = w_bf16.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let wm = WeightMatrix::Dense(
+                crate::tensor::Tensor::from_bytes(raw, vec![out_f, in_f], DType::BF16).unwrap(),
+            );
+            let m_wm = ctx.bind_weight_matrix(&wm, &mut cache).unwrap();
+            let x: Vec<f32> = (0..seq * in_f)
+                .map(|i| f16::from_f32(((i as f32) * 0.029).sin() * 0.4).to_f32())
+                .collect();
+            let mut cpu_out = vec![0.0f32; seq * out_f];
+            crate::cpu_ops::linear(&x, seq, &wm, None, &mut cpu_out).unwrap();
+
+            let mx = ctx.from_f16_of_f32_slice(&x).unwrap();
+            let mo_f16 = ctx.alloc_f16(seq * out_f).unwrap();
+            let mo_f32 = ctx.alloc_f32(seq * out_f).unwrap();
+            let b = ctx.begin_batch().unwrap();
+            b.encode_linear_with_scratch(&mx, seq, &m_wm, None, &mo_f16, Some(&dq_scratch));
+            b.encode_linear_f32out_with_scratch(&mx, seq, &m_wm, None, &mo_f32, Some(&dq_scratch));
+            b.commit_and_wait();
+
+            let err_f16 = cpu_out
+                .iter()
+                .zip(mo_f16.to_f32_vec_from_f16().iter())
+                .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
+                .fold(0.0f32, f32::max);
+            let err_f32 = cpu_out
+                .iter()
+                .zip(mo_f32.as_f32_slice().iter())
+                .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
+                .fold(0.0f32, f32::max);
+            assert!(
+                err_f16 < 5e-3 && err_f32 < 5e-3,
+                "Dense BF16 Metal 4 prefill mismatch (out={out_f}): f16={err_f16}, f32={err_f32}"
+            );
+        }
+
+        // 3. Q6 MoE Gather-QMM BM=32 (seq=160 >= 128, F16 & BF16 scales) vs per-token Q6 MoE decode
+        {
+            let seq = 160usize;
+            let num_experts = 16usize;
+            let top_k = 4usize;
+            let h = 128usize;
+            let inter = 128usize;
+            let gs = 64usize;
+            for use_bf16 in [false, true] {
+                let mut make_stacked = |out_f: usize, in_f: usize| -> MetalStackedMoeWeights {
+                    let wm = make_q6_weight(num_experts * out_f, in_f, gs, use_bf16);
+                    match ctx.bind_weight_matrix(&wm, &mut cache).unwrap() {
+                        MetalWeightMatrix::Quantized { weight, scales, biases, byte_len, .. } => {
+                            MetalStackedMoeWeights {
+                                weight, scales, biases, num_experts, out_features: out_f,
+                                in_features: in_f, group_size: gs, bits: 6, scale_is_bf16: use_bf16, byte_len,
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                };
+                let w_gate = make_stacked(inter, h);
+                let w_up = make_stacked(inter, h);
+                let w_down = make_stacked(h, inter);
+
+                let x: Vec<f32> = (0..seq * h)
+                    .map(|i| f16::from_f32(((i as f32) * 0.043).sin() * 0.3).to_f32())
+                    .collect();
+                let shared_out: Vec<f32> = (0..seq * h)
+                    .map(|i| f16::from_f32(((i as f32) * 0.021).cos() * 0.25).to_f32())
+                    .collect();
+                let shared_gate: Vec<f32> = (0..seq).map(|i| ((i as f32) * 0.11).sin()).collect();
+                let mut topk_ids = Vec::with_capacity(seq * top_k);
+                let mut topk_wts = Vec::with_capacity(seq * top_k);
+                for t in 0..seq {
+                    // Skewed: expert 0 gets all 160 tokens (5 full BM=32 tiles!), expert 15 gets 0!
+                    topk_ids.push(0u32);
+                    topk_ids.push(((t % 5) + 1) as u32);
+                    topk_ids.push(((t % 7) + 6) as u32);
+                    topk_ids.push(((t % 2) + 13) as u32);
+                    topk_wts.extend_from_slice(&[0.4f32, 0.3, 0.2, 0.1]);
+                }
+
+                let mx = ctx.from_f16_of_f32_slice(&x).unwrap();
+                let mids = ctx.from_u32_slice(&topk_ids).unwrap();
+                let mwts = ctx.from_f32_slice(&topk_wts).unwrap();
+                let msh_out = ctx.from_f16_of_f32_slice(&shared_out).unwrap();
+                let msh_gate = ctx.from_f32_slice(&shared_gate).unwrap();
+
+                let ref_hid = ctx.alloc_f16(seq * top_k * inter).unwrap();
+                let ref_out = ctx.alloc_f16(seq * h).unwrap();
+                let b = ctx.begin_batch().unwrap();
+                b.encode_moe_q4_gate_up_swiglu(&mx, &mids, &w_gate, &w_up, &ref_hid, seq, top_k);
+                b.barrier();
+                b.encode_moe_q4_down_weighted_add_shared(
+                    &ref_hid, &mids, &mwts, &w_down, &msh_out, &msh_gate, &ref_out, seq, top_k,
+                );
+                b.commit_and_wait();
+
+                let sorted_pairs = ctx.alloc_u32(seq * top_k).unwrap();
+                let tile_exp_len = ctx.alloc_u32(num_experts + (seq * top_k).div_ceil(16) + 16).unwrap();
+                let tile_start = ctx.alloc_u32(num_experts + (seq * top_k).div_ceil(16) + 16).unwrap();
+                let total_tiles = ctx.alloc_u32(4).unwrap();
+                let g_hid = ctx.alloc_f16(seq * top_k * inter).unwrap();
+                let g_down_slots = ctx.alloc_f16(seq * top_k * h).unwrap();
+                let g_out = ctx.alloc_f16(seq * h).unwrap();
+
+                let b2 = ctx.begin_batch().unwrap();
+                let used = b2.try_encode_moe_prefill_gather(
+                    &mx, &mids, &mwts, &sorted_pairs, &tile_exp_len, &tile_start, &total_tiles,
+                    &w_gate, &w_up, &w_down, &g_hid, &g_down_slots, &msh_out, &msh_gate, &g_out,
+                    seq, num_experts, top_k,
+                );
+                b2.commit_and_wait();
+                assert!(used, "expected Metal 4 Q6 MoE BM=32 gather to run");
+
+                let err = ref_out
+                    .to_f32_vec_from_f16()
+                    .iter()
+                    .zip(g_out.to_f32_vec_from_f16().iter())
+                    .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
+                    .fold(0.0f32, f32::max);
+                assert!(err < 1e-2, "Q6 MoE gather BM=32 mismatch (bf16={use_bf16}): err={err}");
+            }
+        }
+
+        // 4. 4x4 tiled QSA block scoring + GQA sparse SDPA prefill (seq=37, n_heads=16, n_kv=2, hd=128, n_blocks=25)
+        {
+            let seq = 37usize;
+            let start_pos = 62usize; // total_len = 99, n_blocks = 24 complete + 1 partial -> test n_blocks=25
+            let max_seq = 128usize;
+            let n_heads = 16usize;
+            let n_kv = 2usize;
+            let hd = 128usize;
+            let r = 4usize;
+            let idx_heads = 4usize;
+            let idx_dim = 128usize;
+            let topk_blocks = 12usize;
+            let n_blocks = (start_pos + seq) / r; // 24 complete blocks
+            let num_sel = topk_blocks + 1;
+
+            let q_idx: Vec<f32> = (0..seq * idx_heads * idx_dim).map(|i| ((i as f32) * 0.031).sin() * 0.4).collect();
+            let block_k: Vec<f32> = (0..max_seq * idx_dim).map(|i| f16::from_f32(((i as f32) * 0.017).cos() * 0.4).to_f32()).collect();
+            let q: Vec<f32> = (0..seq * n_heads * hd).map(|i| f16::from_f32(((i as f32) * 0.027).sin() * 0.35).to_f32()).collect();
+            let k: Vec<f32> = (0..n_kv * max_seq * hd).map(|i| f16::from_f32(((i as f32) * 0.019).cos() * 0.35).to_f32()).collect();
+            let v: Vec<f32> = (0..n_kv * max_seq * hd).map(|i| f16::from_f32(((i as f32) * 0.023).sin() * 0.35).to_f32()).collect();
+
+            let mq_idx = ctx.from_f32_slice(&q_idx).unwrap();
+            let mblock_k = ctx.from_f16_of_f32_slice(&block_k).unwrap();
+            let mscores = ctx.alloc_f32(seq * n_blocks).unwrap();
+            let msel = ctx.alloc_u32(seq * num_sel).unwrap();
+            let mq = ctx.from_f16_of_f32_slice(&q).unwrap();
+            let mk = ctx.from_f16_of_f32_slice(&k).unwrap();
+            let mv = ctx.from_f16_of_f32_slice(&v).unwrap();
+            let mout = ctx.alloc_f16(seq * n_heads * hd).unwrap();
+
+            let b = ctx.begin_batch().unwrap();
+            b.encode_q4_qsa_select_topk(
+                &mq_idx, &mblock_k, &mscores, &msel,
+                seq, start_pos, idx_heads, idx_dim, r, n_blocks, topk_blocks,
+            );
+            b.barrier();
+            b.encode_q4_sdpa_sparse_indexed(
+                &mq, &mk, &mv, &msel, &mout,
+                n_heads, n_kv, hd, start_pos, seq, max_seq, num_sel, r,
+            );
+            b.commit_and_wait();
+
+            // Verify 4x4 tiled QSA scores against CPU reference
+            let scores_gpu = mscores.as_f32_slice();
+            let inv_sqrt_idx = 1.0f32 / (idx_dim as f32).sqrt();
+            let mut max_score_err = 0.0f32;
+            for t in 0..seq {
+                let n_complete = (start_pos + t + 1) / r;
+                for blk in 0..n_blocks {
+                    let gpu_s = scores_gpu[t * n_blocks + blk];
+                    if blk >= n_complete {
+                        assert!(gpu_s < -1e20, "expected masked score at t={t}, blk={blk}, got {gpu_s}");
+                    } else {
+                        let kb_row = blk * r + (r - 1);
+                        let mut cpu_s = 0.0f32;
+                        for ih in 0..idx_heads {
+                            let qb = (t * idx_heads + ih) * idx_dim;
+                            let kb = kb_row * idx_dim;
+                            let mut dot = 0.0f32;
+                            for d in 0..idx_dim {
+                                dot += q_idx[qb + d] * block_k[kb + d];
+                            }
+                            if dot > 0.0 {
+                                cpu_s += dot;
+                            }
+                        }
+                        cpu_s *= inv_sqrt_idx;
+                        max_score_err = max_score_err.max((cpu_s - gpu_s).abs());
+                    }
+                }
+            }
+            assert!(max_score_err < 2e-3, "q4_qsa_score_blocks 4x4 tiled mismatch: {max_score_err}");
+
+            // Verify GQA sparse SDPA prefill output against CPU reference
+            let sel_gpu = msel.as_u32_slice();
+            let out_gpu = mout.to_f32_vec_from_f16();
+            let scale = 1.0f32 / (hd as f32).sqrt();
+            let gqa = n_heads / n_kv;
+            let mut max_sdpa_err = 0.0f32;
+            for t in 0..seq {
+                let abs_pos = start_pos + t;
+                for h in 0..n_heads {
+                    let kvh = h / gqa;
+                    let qb = (t * n_heads + h) * hd;
+                    let mut m = f32::NEG_INFINITY;
+                    let mut l = 0.0f32;
+                    let mut acc = vec![0.0f32; hd];
+                    for bi in 0..num_sel {
+                        let blk = sel_gpu[t * num_sel + bi];
+                        if blk == u32::MAX {
+                            continue;
+                        }
+                        let pos0 = (blk as usize) * r;
+                        for off in 0..r {
+                            let pos = pos0 + off;
+                            if pos > abs_pos {
+                                break;
+                            }
+                            let kb = (kvh * max_seq + pos) * hd;
+                            let mut dot = 0.0f32;
+                            for d in 0..hd {
+                                dot += q[qb + d] * k[kb + d];
+                            }
+                            let s = dot * scale;
+                            let mn = m.max(s);
+                            let alpha = if m.is_finite() { (m - mn).exp() } else { 0.0 };
+                            let beta = (s - mn).exp();
+                            l = l * alpha + beta;
+                            for d in 0..hd {
+                                acc[d] = acc[d] * alpha + beta * v[kb + d];
+                            }
+                            m = mn;
+                        }
+                    }
+                    let inv_l = if l > 0.0 { 1.0 / l } else { 0.0 };
+                    for d in 0..hd {
+                        let diff = (acc[d] * inv_l - out_gpu[qb + d]).abs();
+                        if diff > max_sdpa_err {
+                            max_sdpa_err = diff;
+                        }
+                    }
+                }
+            }
+            assert!(
+                max_sdpa_err < 3e-3,
+                "q4_sdpa_sparse_indexed_gqa prefill mismatch: {max_sdpa_err}"
+            );
         }
     }
 }

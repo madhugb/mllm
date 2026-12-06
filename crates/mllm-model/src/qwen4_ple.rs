@@ -178,36 +178,69 @@ impl NGramPleTable {
         prev_tokens.copy_from_slice(&history[tail_start..]);
 
         let eos = self.eos_token_id as u64;
-        let mut row_f32 = vec![0.0f32; self.head_dim];
-        let mut ngram_toks = vec![0u64; self.ngram_size];
+        let lookup_chunk = |t_start: usize, dst_chunk: &mut [u16]| -> Result<()> {
+            let chunk_seq = dst_chunk.len() / embed_dim;
+            let mut row_f32 = vec![0.0f32; self.head_dim];
+            let mut ngram_toks = vec![0u64; self.ngram_size];
+            for local_t in 0..chunk_seq {
+                let t = t_start + local_t;
+                ngram_toks[0] = history[t + hist_len] as u64;
+                if self.ngram_size > 1 {
+                    ngram_toks[1] = history[t + hist_len - 1] as u64;
+                }
+                for s in 2..self.ngram_size {
+                    let older = history[t + hist_len - s] as u64;
+                    ngram_toks[s] = if ngram_toks[s - 1] == eos { eos } else { older };
+                }
 
-        for t in 0..seq {
-            ngram_toks[0] = history[t + hist_len] as u64;
-            if self.ngram_size > 1 {
-                ngram_toks[1] = history[t + hist_len - 1] as u64;
-            }
-            for s in 2..self.ngram_size {
-                let older = history[t + hist_len - s] as u64;
-                ngram_toks[s] = if ngram_toks[s - 1] == eos { eos } else { older };
-            }
-
-            let mut mixed = ngram_toks[0].wrapping_mul(self.mults[0]);
-            let dst_tok = &mut out_f16[t * embed_dim..(t + 1) * embed_dim];
-            for s in 1..self.ngram_size {
-                mixed ^= ngram_toks[s].wrapping_mul(self.mults[s]);
-                let lo = (s - 1) * self.heads_per_ngram;
-                for hh in 0..self.heads_per_ngram {
-                    let h = lo + hh;
-                    let row_idx = (mixed % self.sizes[h]) as usize;
-                    self.tables[h]
-                        .dequantize_row(row_idx, &mut row_f32)
-                        .map_err(|e| ModelError::InvalidConfig(format!("PLE dequantize error: {e}")))?;
-                    let dst_head = &mut dst_tok[h * self.head_dim..(h + 1) * self.head_dim];
-                    for (dst, &val) in dst_head.iter_mut().zip(row_f32.iter()) {
-                        *dst = f16::from_f32(val).to_bits();
+                let mut mixed = ngram_toks[0].wrapping_mul(self.mults[0]);
+                let dst_tok = &mut dst_chunk[local_t * embed_dim..(local_t + 1) * embed_dim];
+                for s in 1..self.ngram_size {
+                    mixed ^= ngram_toks[s].wrapping_mul(self.mults[s]);
+                    let lo = (s - 1) * self.heads_per_ngram;
+                    for hh in 0..self.heads_per_ngram {
+                        let h = lo + hh;
+                        let row_idx = (mixed % self.sizes[h]) as usize;
+                        self.tables[h]
+                            .dequantize_row(row_idx, &mut row_f32)
+                            .map_err(|e| ModelError::InvalidConfig(format!("PLE dequantize error: {e}")))?;
+                        let dst_head = &mut dst_tok[h * self.head_dim..(h + 1) * self.head_dim];
+                        for (dst, &val) in dst_head.iter_mut().zip(row_f32.iter()) {
+                            *dst = f16::from_f32(val).to_bits();
+                        }
                     }
                 }
             }
+            Ok(())
+        };
+
+        let out_slice = &mut out_f16[..seq * embed_dim];
+        // Parallelize prefill PLE lookups across up to 16 threads so cold mmap page faults
+        // run concurrently across the NVMe queue instead of stalling at queue-depth 1.
+        if seq >= 32 {
+            let num_threads = (seq / 16).clamp(2, 16);
+            let chunk_tokens = seq.div_ceil(num_threads);
+            let chunk_elems = chunk_tokens * embed_dim;
+            let mut first_err: Option<ModelError> = None;
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(num_threads);
+                for (ci, dst_chunk) in out_slice.chunks_mut(chunk_elems).enumerate() {
+                    let t_start = ci * chunk_tokens;
+                    handles.push(s.spawn(move || lookup_chunk(t_start, dst_chunk)));
+                }
+                for h in handles {
+                    if let Ok(Err(e)) = h.join() {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            });
+            if let Some(e) = first_err {
+                return Err(e);
+            }
+        } else {
+            lookup_chunk(0, out_slice)?;
         }
         Ok(())
     }

@@ -1366,19 +1366,21 @@ impl Qwen35MetalModel {
                                 &self.scratch.lin_z,
                                 dq_scratch,
                             );
-                            batch.encode_linear(
+                            batch.encode_linear_with_scratch(
                                 &self.scratch.normed,
                                 seq_len,
                                 &lin.in_proj_a,
                                 None,
                                 &self.scratch.lin_a,
+                                dq_scratch,
                             );
-                            batch.encode_linear(
+                            batch.encode_linear_with_scratch(
                                 &self.scratch.normed,
                                 seq_len,
                                 &lin.in_proj_b,
                                 None,
                                 &self.scratch.lin_b,
+                                dq_scratch,
                             );
                         }
                     }
@@ -1754,21 +1756,41 @@ impl Qwen35MetalModel {
                                 block_topk,
                             );
                             batch.barrier();
-                            batch.encode_q4_sdpa_sparse_indexed(
-                                &self.scratch.q_full,
-                                &kv_slot.k,
-                                &kv_slot.v,
-                                sel_buf,
-                                &self.scratch.attn_out,
-                                n_heads,
-                                n_kv,
-                                head_dim,
-                                start_pos,
-                                seq_len,
-                                max_seq_len,
-                                block_topk + 1,
-                                r,
-                            );
+                            if seq_len == 1 {
+                                batch.encode_q4_sdpa_sparse_decode_splitkv(
+                                    &self.scratch.q_full,
+                                    &kv_slot.k,
+                                    &kv_slot.v,
+                                    sel_buf,
+                                    &self.scratch.sdpa_m,
+                                    &self.scratch.sdpa_l,
+                                    &self.scratch.sdpa_o,
+                                    &self.scratch.attn_out,
+                                    n_heads,
+                                    n_kv,
+                                    head_dim,
+                                    start_pos,
+                                    max_seq_len,
+                                    block_topk + 1,
+                                    r,
+                                );
+                            } else {
+                                batch.encode_q4_sdpa_sparse_indexed(
+                                    &self.scratch.q_full,
+                                    &kv_slot.k,
+                                    &kv_slot.v,
+                                    sel_buf,
+                                    &self.scratch.attn_out,
+                                    n_heads,
+                                    n_kv,
+                                    head_dim,
+                                    start_pos,
+                                    seq_len,
+                                    max_seq_len,
+                                    block_topk + 1,
+                                    r,
+                                );
+                            }
                             ran_sparse_sdpa = true;
                         }
                     }
@@ -1852,19 +1874,21 @@ impl Qwen35MetalModel {
             match &layer.mlp {
                 MlpBranch::Moe(moe) => {
                     // Router logits (FP32) + shared expert gate scalar (FP32)
-                    batch.encode_linear_f32out(
+                    batch.encode_linear_f32out_with_scratch(
                         &self.scratch.normed,
                         seq_len,
                         &moe.router_gate,
                         None,
                         &self.scratch.router_logits,
+                        dq_scratch,
                     );
-                    batch.encode_linear_f32out(
+                    batch.encode_linear_f32out_with_scratch(
                         &self.scratch.normed,
                         seq_len,
                         &moe.shared_expert_gate,
                         None,
                         &self.scratch.shared_gate_f32,
+                        dq_scratch,
                     );
                     // Shared expert gate+up+silu (can overlap with router!)
                     let shared_inter = self.config.shared_expert_intermediate_size;
