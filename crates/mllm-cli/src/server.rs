@@ -19,7 +19,7 @@ use mllm_model::{
     PrefixCache, PreprocessedImage, Qwen35MetalModel, Qwen35MetalState, Qwen35StateSnapshot,
     ResponseFormat, SpeculativeStrategy, StreamDecoder, StreamEvent, StreamOutputParser, TimeInfo,
     ToolCall, ToolDefinition, find_stop_sequence, format_gemma4_chat, format_qwen_chat,
-    format_qwen_chat_with_checkpoints, generate_speculative, parse_model_output,
+    format_qwen_chat_with_checkpoints, generate_speculative, parse_model_output_with_thinking,
     pick_json_constrained_token,
     preprocess_gemma4_image_bytes, preprocess_gemma4_image_path, preprocess_image_bytes,
     preprocess_image_path,
@@ -839,6 +839,12 @@ pub fn run_stdio(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
 
         let (tx, mut rx) = mpsc::unbounded_channel::<EngineEvent>();
         let job = build_engine_job(req, tx);
+        let initial_in_thought = model_type.starts_with("qwen4")
+            && !job
+                .response_format
+                .as_ref()
+                .is_some_and(ResponseFormat::is_json)
+            && job.enable_thinking;
         execute_engine_job(&mut loaded, &tokenizer, &eos_ids, false, 5, job);
 
         let mut raw_text = String::new();
@@ -850,7 +856,12 @@ pub fn run_stdio(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
                     info,
                     mut finish_reason,
                 } => {
-                    let parsed = parse_model_output(&model_type, &raw_text, req_num);
+                    let parsed = parse_model_output_with_thinking(
+                        &model_type,
+                        &raw_text,
+                        req_num,
+                        initial_in_thought,
+                    );
                     if !parsed.tool_calls.is_empty() {
                         finish_reason = "tool_calls";
                     }
@@ -938,7 +949,49 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
         let _ = ready_tx.send(Ok((model_type, summary)));
 
         while let Some(job) = job_rx.blocking_recv() {
-            execute_engine_job(&mut loaded, &tokenizer, &eos_ids, ngram, draft_k, job);
+            let err_tx = job.tx.clone();
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                execute_engine_job(&mut loaded, &tokenizer, &eos_ids, ngram, draft_k, job);
+            }));
+            if let Err(payload) = res {
+                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "unknown panic".to_string()
+                };
+                eprintln!("[mllm-serve] ERROR: engine worker caught panic (resetting working state): {msg}");
+                match &mut loaded {
+                    LoadedServerModel::Dense {
+                        working_kv,
+                        working_tokens,
+                        ..
+                    } => {
+                        *working_kv = None;
+                        working_tokens.clear();
+                    }
+                    LoadedServerModel::Qwen35 {
+                        working_state,
+                        working_tokens,
+                        ..
+                    } => {
+                        *working_state = None;
+                        working_tokens.clear();
+                    }
+                    LoadedServerModel::Gemma4 {
+                        working_state,
+                        working_tokens,
+                        ..
+                    } => {
+                        *working_state = None;
+                        working_tokens.clear();
+                    }
+                }
+                let _ = err_tx.send(EngineEvent::Error(format!(
+                    "internal engine error: {msg}"
+                )));
+            }
         }
     });
 
@@ -979,8 +1032,15 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
     })
 }
 
-async fn health_handler() -> impl IntoResponse {
-    Json(serde_json::json!({ "status": "ok" }))
+async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
+    if state.job_tx.is_closed() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "status": "unhealthy", "error": "engine worker unavailable" })),
+        )
+            .into_response();
+    }
+    Json(serde_json::json!({ "status": "ok" })).into_response()
 }
 
 async fn models_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -1029,6 +1089,11 @@ fn emit_stream_event(
     sent_role: &mut bool,
     sse_tx: &mpsc::UnboundedSender<std::result::Result<Event, Infallible>>,
 ) -> bool {
+    match &ev {
+        StreamEvent::Reasoning(r) if r.is_empty() => return true,
+        StreamEvent::Content(c) if c.is_empty() => return true,
+        _ => {}
+    }
     let mut delta = serde_json::Map::new();
     if !*sent_role {
         delta.insert("role".into(), serde_json::json!("assistant"));
@@ -1036,15 +1101,9 @@ fn emit_stream_event(
     }
     match ev {
         StreamEvent::Reasoning(r) => {
-            if r.is_empty() {
-                return true;
-            }
             delta.insert("reasoning_content".into(), serde_json::json!(r));
         }
         StreamEvent::Content(c) => {
-            if c.is_empty() {
-                return true;
-            }
             delta.insert("content".into(), serde_json::json!(c));
         }
         StreamEvent::ToolCall { index, call } => {
@@ -1114,10 +1173,11 @@ fn build_engine_job(req: ChatCompletionRequest, tx: mpsc::UnboundedSender<Engine
 
     let enable_thinking = match req.enable_thinking {
         Some(v) => v,
-        None => req
-            .reasoning_effort
-            .as_deref()
-            .is_some_and(|e| !e.eq_ignore_ascii_case("none") && !e.is_empty()),
+        None => req.reasoning_effort.as_deref().is_some_and(|e| {
+            !e.eq_ignore_ascii_case("none")
+                && !e.eq_ignore_ascii_case("off")
+                && !e.is_empty()
+        }),
     };
     let effective_tools = filter_tools_by_choice(req.tools, req.tool_choice.as_ref());
     let stops = req.stop.map(StopSpec::into_vec).unwrap_or_default();
@@ -1152,6 +1212,12 @@ async fn chat_completions_handler(
 
     let (tx, mut rx) = mpsc::unbounded_channel::<EngineEvent>();
     let job = build_engine_job(req, tx);
+    let initial_in_thought = model_type.starts_with("qwen4")
+        && !job
+            .response_format
+            .as_ref()
+            .is_some_and(ResponseFormat::is_json)
+        && job.enable_thinking;
 
     if state.job_tx.send(job).is_err() {
         return (
@@ -1164,8 +1230,10 @@ async fn chat_completions_handler(
     if stream {
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<std::result::Result<Event, Infallible>>();
         tokio::spawn(async move {
-            let mut parser = StreamOutputParser::new(&model_type, req_num);
+            let mut parser =
+                StreamOutputParser::new_with_thinking(&model_type, req_num, initial_in_thought);
             let mut sent_role = false;
+            let mut finished = false;
             while let Some(ev) = rx.recv().await {
                 match ev {
                     EngineEvent::Delta(piece) => {
@@ -1184,6 +1252,7 @@ async fn chat_completions_handler(
                             }
                         }
                         if !alive {
+                            finished = true;
                             break;
                         }
                     }
@@ -1202,6 +1271,12 @@ async fn chat_completions_handler(
                             ) {
                                 break;
                             }
+                        }
+                        if parser.fallback_tool_call_count() > 0 {
+                            eprintln!(
+                                "[mllm-serve] warn: req {req_num} had {} unparsed <tool_call> block(s); emitted as text fallback",
+                                parser.fallback_tool_call_count()
+                            );
                         }
                         if parser.has_tool_calls() {
                             finish_reason = "tool_calls";
@@ -1231,15 +1306,24 @@ async fn chat_completions_handler(
                         });
                         let _ = sse_tx.send(Ok(Event::default().data(final_chunk.to_string())));
                         let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
+                        finished = true;
                         break;
                     }
                     EngineEvent::Error(msg) => {
                         let err_chunk = serde_json::json!({ "error": { "message": msg } });
                         let _ = sse_tx.send(Ok(Event::default().data(err_chunk.to_string())));
                         let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
+                        finished = true;
                         break;
                     }
                 }
+            }
+            if !finished {
+                let err_chunk = serde_json::json!({
+                    "error": { "message": "engine worker terminated unexpectedly" }
+                });
+                let _ = sse_tx.send(Ok(Event::default().data(err_chunk.to_string())));
+                let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
             }
         });
 
@@ -1256,7 +1340,12 @@ async fn chat_completions_handler(
                     info,
                     mut finish_reason,
                 } => {
-                    let parsed = parse_model_output(&model_type, &raw_text, req_num);
+                    let parsed = parse_model_output_with_thinking(
+                        &model_type,
+                        &raw_text,
+                        req_num,
+                        initial_in_thought,
+                    );
                     if !parsed.tool_calls.is_empty() {
                         finish_reason = "tool_calls";
                     }

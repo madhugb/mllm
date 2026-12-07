@@ -10,8 +10,8 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBarrierScope, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder,
-    MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineDescriptor,
+    MTLBarrierScope, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus,
+    MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineDescriptor,
     MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLEvent,
     MTLLibrary, MTLPipelineOption, MTLResourceOptions, MTLSize,
 };
@@ -509,6 +509,16 @@ pub struct MetalContext {
     gemma4: OnceCell<Gemma4Psos>,
 }
 
+fn check_cmd_buf_status(cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>) {
+    if cmd_buf.status() == MTLCommandBufferStatus::Error {
+        let detail = cmd_buf
+            .error()
+            .map(|e| e.localizedDescription().to_string())
+            .unwrap_or_else(|| "unknown Metal GPU error".to_string());
+        panic!("Metal GPU command buffer failed: {detail}");
+    }
+}
+
 /// Handle to an asynchronously committed Metal command buffer for zero-bubble pipelining.
 pub struct InFlightCmd {
     cmd_buf: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
@@ -517,6 +527,7 @@ pub struct InFlightCmd {
 impl InFlightCmd {
     pub fn wait(self) {
         self.cmd_buf.waitUntilCompleted();
+        check_cmd_buf_status(&self.cmd_buf);
     }
 }
 
@@ -1678,6 +1689,7 @@ impl MetalContext {
         blit.endEncoding();
         cmd_buf.commit();
         cmd_buf.waitUntilCompleted();
+        check_cmd_buf_status(&cmd_buf);
         Ok(())
     }
 
@@ -9738,6 +9750,7 @@ impl<'a> MetalBatch<'a> {
         self.encoder.endEncoding();
         self.cmd_buf.commit();
         self.cmd_buf.waitUntilCompleted();
+        check_cmd_buf_status(&self.cmd_buf);
     }
 
     /// Commits asynchronously with an `MTLEvent` signal so the next command buffer can be

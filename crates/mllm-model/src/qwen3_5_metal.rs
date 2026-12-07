@@ -1553,6 +1553,7 @@ impl Qwen35MetalModel {
         pipelined: bool,
         wait_prev_event: bool,
         verify_mode: bool,
+        compute_logits: bool,
     ) -> Result<Option<InFlightCmd>> {
         let seq_len = if gpu_in_slot.is_some() { 1 } else { tokens.len() };
         let start_pos = state.seq_len;
@@ -2745,7 +2746,21 @@ impl Qwen35MetalModel {
 
         // 3 & 4. Final Norm / Qwen4 Hyper-Connection Mixer + LM Head
         let head = self.lm_head.as_ref().unwrap_or(&self.embed_tokens);
-        if is_qwen4 {
+        if !compute_logits {
+            // Intermediate prefill chunk: finalize Qwen 4 hyper injection for MTP sync, skip LM head.
+            if is_qwen4 && self.mtp.is_some() && pending_q4_inject {
+                let q4s = self.scratch.q4.as_ref().expect("q4 scratch");
+                batch.encode_q4_hc_inject_add(
+                    &q4s.hyper,
+                    &self.scratch.proj_out,
+                    &q4s.hc_inject,
+                    seq_len,
+                    hc,
+                    h,
+                );
+                batch.barrier();
+            }
+        } else if is_qwen4 {
             let q4s = self.scratch.q4.as_ref().expect("q4 scratch");
             let mixer = self.hc_mixer.as_ref().expect("hc_mixer");
             if verify_mode {
@@ -2935,8 +2950,69 @@ impl Qwen35MetalModel {
             false,
             false,
             false,
+            true,
         )?;
         if run_gpu_argmax {
+            Ok(self.scratch.argmax_out.as_u32_slice()[0])
+        } else {
+            Ok(0)
+        }
+    }
+
+    /// Prefills a text token slice in bounded Metal chunks (`<= 2048` tokens per command buffer)
+    /// so scratch RAM stays ~250 MB (instead of 15+ GB at 48K–64K context) and no command buffer
+    /// ever hits macOS's GPU watchdog timeout. Keeps MTP KV cache synced per chunk.
+    fn prefill_chunked(
+        &mut self,
+        tokens: &[u32],
+        state: &mut Qwen35MetalState,
+        sync_mtp: bool,
+        compute_final_logits: bool,
+        run_gpu_argmax: bool,
+    ) -> Result<u32> {
+        const PREFILL_CHUNK: usize = 2048;
+        if tokens.is_empty() {
+            return Ok(0);
+        }
+        let hc_dim = self.config.hc_count.max(1) * self.config.hidden_size;
+        let mut offset = 0usize;
+        while offset < tokens.len() {
+            let clen = (tokens.len() - offset).min(PREFILL_CHUNK);
+            let chunk = &tokens[offset..offset + clen];
+            let is_last = offset + clen == tokens.len();
+            let cur_pos = state.seq_len;
+            let prev_h: Option<Vec<u16>> = if sync_mtp
+                && self.mtp.is_some()
+                && cur_pos > 0
+                && state.has_last_trunk_hyper
+                && let Some(lth) = state.last_trunk_hyper.as_ref()
+            {
+                Some(lth.as_u16_slice()[..hc_dim].to_vec())
+            } else {
+                None
+            };
+            let chunk_pos =
+                build_text_mrope_positions_signed(cur_pos as i32 + state.rope_delta, clen);
+            let do_logits = is_last && compute_final_logits;
+            self.encode_and_submit(
+                chunk,
+                &chunk_pos,
+                None,
+                state,
+                do_logits && run_gpu_argmax,
+                None,
+                0,
+                false,
+                false,
+                false,
+                do_logits,
+            )?;
+            if sync_mtp {
+                self.sync_mtp_after_prefill(chunk, cur_pos, prev_h.as_deref(), state)?;
+            }
+            offset += clen;
+        }
+        if compute_final_logits && run_gpu_argmax {
             Ok(self.scratch.argmax_out.as_u32_slice()[0])
         } else {
             Ok(0)
@@ -3558,21 +3634,26 @@ impl Qwen35MetalModel {
 
         let needed = (prompt_tokens.len() + max_new_tokens + 16)
             .min(self.config.max_position_embeddings);
+        let has_explicit_checkpoints = !checkpoint_prefix_lens.is_empty();
         let needs_alloc = working_state
             .as_ref()
             .is_none_or(|st| st.max_seq_len() < needed);
         if needs_alloc {
-            if let Some(old_st) = working_state.as_ref()
+            if !has_explicit_checkpoints
+                && let Some(old_st) = working_state.as_ref()
                 && !working_tokens.is_empty()
                 && prefix_cache.is_enabled()
                 && working_tokens.len() >= 16
             {
                 prefix_cache.insert(working_tokens.clone(), old_st.snapshot());
             }
-            let cap = needed
-                .max(4096)
-                .next_power_of_two()
-                .min(self.config.max_position_embeddings);
+            // Grow in 8K-token steps instead of powers-of-two (avoids jumping 65K -> 131K!).
+            let cap = if needed <= 4096 {
+                4096
+            } else {
+                needed.div_ceil(8192) * 8192
+            }
+            .min(self.config.max_position_embeddings);
             *working_state = Some(self.create_state(cap)?);
             working_tokens.clear();
         }
@@ -3601,10 +3682,17 @@ impl Qwen35MetalModel {
             prefix_cache.record_hit(live_exact);
             live_exact
         } else if cache_exact > 0 {
-            if !working_tokens.is_empty() && working_tokens.len() >= 16 {
-                prefix_cache.insert(working_tokens.clone(), state.snapshot());
-            }
-            if let Some((snap, l)) = prefix_cache.lookup_exact_prefix(prompt_tokens) {
+            // Restore the matching checkpoint FIRST before any LRU insertion so a large
+            // previous working state can NEVER evict the exact entry we are about to reuse!
+            let old_snap = if !has_explicit_checkpoints
+                && !working_tokens.is_empty()
+                && working_tokens.len() >= 16
+            {
+                Some((working_tokens.clone(), state.snapshot()))
+            } else {
+                None
+            };
+            let restored = if let Some((snap, l)) = prefix_cache.lookup_exact_prefix(prompt_tokens) {
                 state.restore(snap);
                 prefix_cache.record_hit(l);
                 l
@@ -3612,9 +3700,16 @@ impl Qwen35MetalModel {
                 state.reset();
                 prefix_cache.record_miss();
                 0
+            };
+            if let Some((toks, snap)) = old_snap {
+                prefix_cache.insert(toks, snap);
             }
+            restored
         } else {
-            if !working_tokens.is_empty() && prefix_cache.is_enabled() && working_tokens.len() >= 16
+            if !has_explicit_checkpoints
+                && !working_tokens.is_empty()
+                && prefix_cache.is_enabled()
+                && working_tokens.len() >= 16
             {
                 prefix_cache.insert(working_tokens.clone(), state.snapshot());
             }
@@ -3647,19 +3742,7 @@ impl Qwen35MetalModel {
             {
                 let t_cp = Instant::now();
                 let cp_slice = &prompt_tokens[reuse_len..cp_len];
-                let cp_pos = build_text_mrope_positions(reuse_len, cp_slice.len());
-                let prev_h: Option<Vec<u16>> = if self.mtp.is_some()
-                    && reuse_len > 0
-                    && state.has_last_trunk_hyper
-                    && let Some(lth) = state.last_trunk_hyper.as_ref()
-                {
-                    let hc_dim = self.config.hc_count.max(1) * self.config.hidden_size;
-                    Some(lth.as_u16_slice()[..hc_dim].to_vec())
-                } else {
-                    None
-                };
-                let _ = self.forward_step(cp_slice, &cp_pos, None, state, false)?;
-                self.sync_mtp_after_prefill(cp_slice, reuse_len, prev_h.as_deref(), state)?;
+                self.prefill_chunked(cp_slice, state, self.mtp.is_some(), false, false)?;
                 prefix_cache.insert(prompt_tokens[..cp_len].to_vec(), state.snapshot());
                 checkpoint_ms += t_cp.elapsed().as_secs_f64() * 1000.0;
                 reuse_len = cp_len;
@@ -3720,23 +3803,18 @@ impl Qwen35MetalModel {
         let mut state_tokens: Vec<u32> = Vec::with_capacity(prompt_tokens.len() + max_new_tokens);
         state_tokens.extend_from_slice(prompt_tokens);
 
-        // 2. Prompt prefill (uncached suffix only)
+        // 2. Prompt prefill (uncached suffix only, chunked for text so scratch stays <= 2048 tok)
         let t_prefill = Instant::now();
         let use_mtp = self.mtp.is_some()
             && vis_ref.is_none()
             && logit_picker.is_none()
             && state.rope_delta == 0;
-        let prev_trunk_hyper: Option<Vec<u16>> = if use_mtp
-            && cached_prefix_len > 0
-            && state.has_last_trunk_hyper
-            && let Some(lth) = state.last_trunk_hyper.as_ref()
-        {
-            let hc_dim = self.config.hc_count.max(1) * self.config.hidden_size;
-            Some(lth.as_u16_slice()[..hc_dim].to_vec())
+        let raw_tok = if vis_ref.is_none() {
+            self.prefill_chunked(suffix, state, use_mtp, true, greedy)?
         } else {
-            None
+            let tok = self.forward_step(suffix, suffix_position_ids, vis_ref, state, greedy)?;
+            tok
         };
-        let raw_tok = self.forward_step(suffix, suffix_position_ids, vis_ref, state, greedy)?;
         let mut next_tok_opt = if greedy {
             Some(raw_tok)
         } else {
@@ -3747,9 +3825,6 @@ impl Qwen35MetalModel {
                 Some(sample_token(logits, temperature, top_p, &mut rng))
             }
         };
-        if use_mtp {
-            self.sync_mtp_after_prefill(suffix, cached_prefix_len, prev_trunk_hyper.as_deref(), state)?;
-        }
         if let Some(cache) = post_prefill_cache {
             cache.insert(prompt_tokens.to_vec(), state.snapshot());
         }
@@ -3893,6 +3968,7 @@ impl Qwen35MetalModel {
                             0,
                             false,
                             false,
+                            true,
                             true,
                         )?;
                         if mtp_diag {
@@ -4086,6 +4162,7 @@ impl Qwen35MetalModel {
                         true,
                         false,
                         false,
+                        true,
                     )?;
                     state_tokens.push(next_tok);
                     let mut cur_out_slot = 1usize;
@@ -4107,6 +4184,7 @@ impl Qwen35MetalModel {
                                 true,
                                 true,
                                 false,
+                                true,
                             )?;
                         }
 
@@ -4396,10 +4474,14 @@ fn encode_q4_hc_mix(
 }
 
 fn build_text_mrope_positions(start_pos: usize, len: usize) -> Vec<i32> {
+    build_text_mrope_positions_signed(start_pos as i32, len)
+}
+
+fn build_text_mrope_positions_signed(start_pos: i32, len: usize) -> Vec<i32> {
     let mut pos = Vec::with_capacity(3 * len);
     for _ in 0..3 {
         for i in 0..len {
-            pos.push((start_pos + i) as i32);
+            pos.push(start_pos + i as i32);
         }
     }
     pos

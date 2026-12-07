@@ -420,8 +420,8 @@ pub fn format_qwen_chat(
 
 /// Formats a Qwen 3/3.5/4 chat prompt and returns stable exact-prefix checkpoint strings:
 /// 1. System prompt (+ tool schemas) boundary `<|im_start|>system\n...<|im_end|>\n`
-/// 2. Turn boundary right before any trailing `<think></think>` generation stub
-///    (`...<|im_end|>\n<|im_start|>assistant\n`), so multi-turn agentic sessions (e.g. OpenCode)
+/// 2. Turn boundary right before generation (`...<|im_start|>assistant\n<think></think>` on Qwen 4,
+///    or `...<|im_start|>assistant\n` on Qwen 3/3.5), so multi-turn agentic sessions (e.g. OpenCode)
 ///    get exact DeltaNet + KV + MTP cache hits on EVERY turn instead of re-prefilling from the system prompt!
 pub fn format_qwen_chat_with_checkpoints(
     model_type: &str,
@@ -430,9 +430,95 @@ pub fn format_qwen_chat_with_checkpoints(
     enable_thinking: bool,
     response_format: Option<&ResponseFormat>,
 ) -> (String, Vec<String>) {
+    let is_qwen4 = model_type.starts_with("qwen4");
     let mut s = String::new();
     let mut checkpoints: Vec<String> = Vec::new();
     let rf_instr = response_format.and_then(ResponseFormat::system_instruction);
+
+    if is_qwen4 {
+        // Official Qwen 4 chat_template.jinja layout:
+        // 1. Control system block: "Reasoning effort is set to off|high." (+ tools + response_format)
+        // 2. Any leading user-supplied system/developer messages
+        // 3. Conversation turns with `<think></think>` + native XML `<tool_call>` in assistant history
+        // 4. Generation prompt `<|im_start|>assistant\n<think></think>` (off) or `<|im_start|>assistant\n<think>` (on)
+        let effort = if enable_thinking { "high" } else { "off" };
+        let mut ctrl_sys = format!("Reasoning effort is set to {effort}.");
+        if let Some(instr) = &rf_instr {
+            ctrl_sys.push_str("\n\n");
+            ctrl_sys.push_str(instr);
+        }
+        if !tools.is_empty() {
+            ctrl_sys.push_str(
+                "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+                 You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+            );
+            for tool in tools {
+                if let Ok(js) = serde_json::to_string(tool) {
+                    ctrl_sys.push_str(&js);
+                    ctrl_sys.push('\n');
+                }
+            }
+            ctrl_sys.push_str(
+                "</tools>\n\nIf you choose to call a function, use exactly this format:\n\
+                 <tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>",
+            );
+        }
+        s.push_str("<|im_start|>system\n");
+        s.push_str(&ctrl_sys);
+        s.push_str("<|im_end|>\n");
+
+        let mut start_idx = 0usize;
+        while start_idx < messages.len()
+            && (messages[start_idx].role == "system" || messages[start_idx].role == "developer")
+        {
+            s.push_str("<|im_start|>system\n");
+            s.push_str(messages[start_idx].content.trim());
+            s.push_str("<|im_end|>\n");
+            start_idx += 1;
+        }
+        checkpoints.push(s.clone());
+
+        for msg in &messages[start_idx..] {
+            if msg.role == "tool" {
+                s.push_str("<|im_start|>tool\n");
+                s.push_str(&msg.content);
+                s.push_str("\n<|im_end|>\n");
+            } else if msg.role == "assistant" {
+                s.push_str("<|im_start|>assistant\n<think></think>");
+                let trimmed = msg.content.trim();
+                if !trimmed.is_empty() {
+                    s.push_str(trimmed);
+                }
+                for tc in &msg.tool_calls {
+                    format_qwen4_xml_tool_call(&mut s, tc);
+                }
+                s.push_str("<|im_end|>\n");
+            } else {
+                let role = if msg.role == "developer" {
+                    "system"
+                } else {
+                    msg.role.as_str()
+                };
+                s.push_str("<|im_start|>");
+                s.push_str(role);
+                s.push('\n');
+                if !msg.content.is_empty() {
+                    s.push_str(&msg.content);
+                }
+                s.push_str("<|im_end|>\n");
+            }
+        }
+
+        s.push_str("<|im_start|>assistant\n<think>");
+        if !enable_thinking {
+            s.push_str("</think>");
+        }
+        if messages.len() > start_idx {
+            checkpoints.push(s.clone());
+        }
+        return (s, checkpoints);
+    }
+
     let has_first_sys = messages
         .first()
         .is_some_and(|m| m.role == "system" || m.role == "developer");
@@ -465,17 +551,10 @@ pub fn format_qwen_chat_with_checkpoints(
                 sys_body.push('\n');
             }
         }
-        if model_type.starts_with("qwen4") {
-            sys_body.push_str(
-                "</tools>\n\nIf you choose to call a function, use exactly this format:\n\
-                 <tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>",
-            );
-        } else {
-            sys_body.push_str(
-                "</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n\
-                 <tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
-            );
-        }
+        sys_body.push_str(
+            "</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n\
+             <tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
+        );
     }
 
     if !sys_body.is_empty() {
@@ -486,18 +565,17 @@ pub fn format_qwen_chat_with_checkpoints(
 
     for msg in &messages[start_idx..] {
         if msg.role == "tool" {
-            if model_type.starts_with("qwen4") {
-                s.push_str("<|im_start|>tool\n");
-                s.push_str(&msg.content);
-                s.push_str("\n<|im_end|>\n");
-            } else {
-                s.push_str("<|im_start|>user\n<tool_response>\n");
-                s.push_str(&msg.content);
-                s.push_str("\n</tool_response><|im_end|>\n");
-            }
+            s.push_str("<|im_start|>user\n<tool_response>\n");
+            s.push_str(&msg.content);
+            s.push_str("\n</tool_response><|im_end|>\n");
         } else {
+            let role = if msg.role == "developer" {
+                "system"
+            } else {
+                msg.role.as_str()
+            };
             s.push_str("<|im_start|>");
-            s.push_str(&msg.role);
+            s.push_str(role);
             s.push('\n');
             if !msg.content.is_empty() {
                 s.push_str(&msg.content);
@@ -524,12 +602,29 @@ pub fn format_qwen_chat_with_checkpoints(
     if messages.len() > start_idx {
         checkpoints.push(s.clone());
     }
-    if model_type.starts_with("qwen4") && !enable_thinking {
-        s.push_str("<think></think>");
-    } else if model_type.starts_with("qwen3") && !enable_thinking {
+    if model_type.starts_with("qwen3") && !enable_thinking {
         s.push_str("<think>\n\n</think>\n\n");
     }
     (s, checkpoints)
+}
+
+fn format_qwen4_xml_tool_call(out: &mut String, tc: &ToolCall) {
+    out.push_str("<tool_call>\n<function=");
+    out.push_str(&tc.function.name);
+    out.push_str(">\n");
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&tc.function.arguments) {
+        for (k, v) in &map {
+            out.push_str("<parameter=");
+            out.push_str(k);
+            out.push_str(">\n");
+            match v {
+                Value::String(sv) => out.push_str(sv),
+                other => out.push_str(&other.to_string()),
+            }
+            out.push_str("\n</parameter>\n");
+        }
+    }
+    out.push_str("</function>\n</tool_call>");
 }
 
 // ============================================================================
@@ -546,10 +641,21 @@ pub struct ParsedCompletion {
 /// Parses raw model output (preserving structural special tags like `<|channel>`, `<|tool_call>`,
 /// `<|"|>`, `<think>`, `<tool_call>`) into clean OpenAI `content`, `reasoning_content`, and `tool_calls`.
 pub fn parse_model_output(model_type: &str, raw: &str, call_id_seed: u64) -> ParsedCompletion {
+    parse_model_output_with_thinking(model_type, raw, call_id_seed, false)
+}
+
+/// Like `parse_model_output`, with `initial_in_thought = true` when the prompt already pre-opened
+/// `<think>` (e.g. Qwen 4 with `enable_thinking = true`).
+pub fn parse_model_output_with_thinking(
+    model_type: &str,
+    raw: &str,
+    call_id_seed: u64,
+    initial_in_thought: bool,
+) -> ParsedCompletion {
     if model_type.starts_with("gemma4") {
         parse_gemma4_output(raw, call_id_seed)
     } else {
-        parse_qwen_output(raw, call_id_seed)
+        parse_qwen_output_inner(raw, call_id_seed, initial_in_thought)
     }
 }
 
@@ -591,17 +697,24 @@ fn parse_gemma4_output(raw: &str, call_id_seed: u64) -> ParsedCompletion {
 
         // 2. Check `<|tool_call>call:name{...}<tool_call|>`
         if let Some(after_tc) = rest.strip_prefix("<|tool_call>") {
-            if let Some(end) = after_tc.find("<tool_call|>") {
-                let body = after_tc[..end].trim();
-                if let Some(tc) = parse_gemma4_single_tool_call(body, call_id_seed, call_idx) {
-                    call_idx += 1;
-                    tool_calls.push(tc);
-                }
-                rest = &after_tc[end + "<tool_call|>".len()..];
-                continue;
+            let (raw_body, closed, next_rest) = if let Some(end) = after_tc.find("<tool_call|>") {
+                (&after_tc[..end], true, &after_tc[end + "<tool_call|>".len()..])
             } else {
-                break;
+                (after_tc, false, "")
+            };
+            if let Some(tc) = parse_gemma4_single_tool_call(raw_body.trim(), call_id_seed, call_idx) {
+                call_idx += 1;
+                tool_calls.push(tc);
+            } else {
+                // Never silently drop unparsed tool call text.
+                content_buf.push_str("<|tool_call>");
+                content_buf.push_str(raw_body);
+                if closed {
+                    content_buf.push_str("<tool_call|>");
+                }
             }
+            rest = next_rest;
+            continue;
         }
 
         // Advance to next tag or end
@@ -827,12 +940,33 @@ impl<'a> Gemma4ArgParser<'a> {
     }
 }
 
-fn parse_qwen_output(raw: &str, call_id_seed: u64) -> ParsedCompletion {
+fn parse_qwen_output_inner(
+    raw: &str,
+    call_id_seed: u64,
+    initial_in_thought: bool,
+) -> ParsedCompletion {
     let mut rest = raw;
     let mut reasoning_parts: Vec<String> = Vec::new();
     let mut tool_calls: Vec<ToolCall> = Vec::new();
     let mut content_buf = String::new();
     let mut call_idx = 0u64;
+
+    if initial_in_thought {
+        rest = rest.strip_prefix("<think>").unwrap_or(rest);
+        if let Some(end) = rest.find("</think>") {
+            let thought = rest[..end].trim();
+            if !thought.is_empty() {
+                reasoning_parts.push(thought.to_string());
+            }
+            rest = &rest[end + "</think>".len()..];
+        } else {
+            let thought = rest.trim();
+            if !thought.is_empty() {
+                reasoning_parts.push(thought.to_string());
+            }
+            rest = "";
+        }
+    }
 
     while !rest.is_empty() {
         if let Some(after_think) = rest.strip_prefix("<think>") {
@@ -853,14 +987,24 @@ fn parse_qwen_output(raw: &str, call_id_seed: u64) -> ParsedCompletion {
         }
 
         if let Some(after_tc) = rest.strip_prefix("<tool_call>") {
-            let (body, next_rest) = if let Some(end) = after_tc.find("</tool_call>") {
-                (after_tc[..end].trim(), &after_tc[end + "</tool_call>".len()..])
-            } else {
-                (after_tc.trim(), "")
+            let close_pos = after_tc.find("</tool_call>");
+            let next_open_pos = after_tc.find("<tool_call>");
+            let (raw_body, closed, next_rest) = match (close_pos, next_open_pos) {
+                (Some(c), Some(o)) if o < c => (&after_tc[..o], false, &after_tc[o..]),
+                (Some(c), _) => (&after_tc[..c], true, &after_tc[c + "</tool_call>".len()..]),
+                (None, Some(o)) => (&after_tc[..o], false, &after_tc[o..]),
+                (None, None) => (after_tc, false, ""),
             };
-            if let Some(tc) = parse_qwen_single_tool_call(body, call_id_seed, call_idx) {
+            if let Some(tc) = parse_qwen_single_tool_call(raw_body.trim(), call_id_seed, call_idx) {
                 tool_calls.push(tc);
                 call_idx += 1;
+            } else {
+                // Never silently drop unparsed tool call text.
+                content_buf.push_str("<tool_call>");
+                content_buf.push_str(raw_body);
+                if closed {
+                    content_buf.push_str("</tool_call>");
+                }
             }
             rest = next_rest;
             continue;
@@ -897,11 +1041,22 @@ fn parse_qwen_output(raw: &str, call_id_seed: u64) -> ParsedCompletion {
     }
 }
 
+fn strip_single_newline_wrap(s: &str) -> &str {
+    let s = s.strip_prefix("\r\n").or_else(|| s.strip_prefix('\n')).unwrap_or(s);
+    s.strip_suffix("\r\n").or_else(|| s.strip_suffix('\n')).unwrap_or(s)
+}
+
 fn parse_qwen_xml_tool_call(body: &str, seed: u64, idx: u64) -> Option<ToolCall> {
     let fn_start = body.find("<function=")?;
     let after_eq = &body[fn_start + "<function=".len()..];
     let gt = after_eq.find('>')?;
-    let name = after_eq[..gt].trim().to_string();
+    let name = after_eq[..gt]
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .to_string();
+    if name.is_empty() {
+        return None;
+    }
     let mut rest = &after_eq[gt + 1..];
     if let Some(fn_end) = rest.find("</function>") {
         rest = &rest[..fn_end];
@@ -910,14 +1065,27 @@ fn parse_qwen_xml_tool_call(body: &str, seed: u64, idx: u64) -> Option<ToolCall>
     while let Some(p_start) = rest.find("<parameter=") {
         let after_p = &rest[p_start + "<parameter=".len()..];
         let p_gt = after_p.find('>')?;
-        let key = after_p[..p_gt].trim().to_string();
+        let key = after_p[..p_gt]
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .to_string();
         let after_val = &after_p[p_gt + 1..];
-        let p_end = after_val.find("</parameter>")?;
-        let raw_val = after_val[..p_end].trim();
-        let val = serde_json::from_str::<Value>(raw_val)
-            .unwrap_or_else(|_| Value::String(raw_val.to_string()));
+        let (raw_slice, next_rest) = if let Some(p_end) = after_val.find("</parameter>") {
+            (&after_val[..p_end], &after_val[p_end + "</parameter>".len()..])
+        } else if let Some(next_p) = after_val.find("<parameter=") {
+            (&after_val[..next_p], &after_val[next_p..])
+        } else {
+            // Tolerate a missing closing </parameter> on the final parameter.
+            (after_val, "")
+        };
+        let unwrapped = strip_single_newline_wrap(raw_slice);
+        let trimmed = unwrapped.trim();
+        let val = match serde_json::from_str::<Value>(trimmed) {
+            Ok(Value::String(_)) | Err(_) => Value::String(unwrapped.to_string()),
+            Ok(non_string) => non_string,
+        };
         map.insert(key, val);
-        rest = &after_val[p_end + "</parameter>".len()..];
+        rest = next_rest;
     }
     Some(ToolCall {
         id: format!("call_{seed}_{idx}"),
@@ -947,28 +1115,52 @@ enum StreamMode {
 /// Incremental tag-aware streaming parser that splits Gemma 4 (`<|channel>thought...<channel|>`,
 /// `<|tool_call>...<tool_call|>`) and Qwen (`<think>...</think>`, `<tool_call>...</tool_call>`)
 /// tokens into clean OpenAI `delta.reasoning_content`, `delta.content`, and `delta.tool_calls`
-/// without leaking partial structural tags.
+/// without leaking partial structural tags or silently dropping unparsed blocks.
 pub struct StreamOutputParser {
     is_gemma4: bool,
     call_id_seed: u64,
     call_idx: u64,
+    fallback_tool_calls: usize,
     mode: StreamMode,
     buf: String,
 }
 
 impl StreamOutputParser {
     pub fn new(model_type: &str, call_id_seed: u64) -> Self {
+        Self::new_with_thinking(model_type, call_id_seed, false)
+    }
+
+    pub fn new_with_thinking(
+        model_type: &str,
+        call_id_seed: u64,
+        initial_in_thought: bool,
+    ) -> Self {
+        let is_gemma4 = model_type.starts_with("gemma4");
+        let mode = if initial_in_thought && !is_gemma4 {
+            StreamMode::Thought { strip_header: false }
+        } else {
+            StreamMode::Content
+        };
         Self {
-            is_gemma4: model_type.starts_with("gemma4"),
+            is_gemma4,
             call_id_seed,
             call_idx: 0,
-            mode: StreamMode::Content,
+            fallback_tool_calls: 0,
+            mode,
             buf: String::new(),
         }
     }
 
     pub fn has_tool_calls(&self) -> bool {
         self.call_idx > 0
+    }
+
+    pub fn tool_call_count(&self) -> u64 {
+        self.call_idx
+    }
+
+    pub fn fallback_tool_call_count(&self) -> usize {
+        self.fallback_tool_calls
     }
 
     pub fn push(&mut self, delta: &str) -> Vec<StreamEvent> {
@@ -981,6 +1173,14 @@ impl StreamOutputParser {
 
     pub fn finish(&mut self) -> Vec<StreamEvent> {
         self.drain(true)
+    }
+
+    fn parse_single_tool_call(&self, body: &str) -> Option<ToolCall> {
+        if self.is_gemma4 {
+            parse_gemma4_single_tool_call(body, self.call_id_seed, self.call_idx)
+        } else {
+            parse_qwen_single_tool_call(body, self.call_id_seed, self.call_idx)
+        }
     }
 
     fn drain(&mut self, eof: bool) -> Vec<StreamEvent> {
@@ -1050,6 +1250,10 @@ impl StreamOutputParser {
                         self.mode = StreamMode::Thought { strip_header: false };
                         continue;
                     }
+                    if !self.is_gemma4 && self.buf.starts_with(thought_open) {
+                        self.buf.drain(..thought_open.len());
+                        continue;
+                    }
                     if let Some(pos) = self.buf.find(thought_close) {
                         if pos > 0 {
                             let text: String = self.buf.drain(..pos).collect();
@@ -1072,24 +1276,52 @@ impl StreamOutputParser {
                     break;
                 }
                 StreamMode::ToolCall => {
-                    if let Some(pos) = self.buf.find(tool_close) {
-                        let body = self.buf[..pos].trim().to_string();
-                        self.buf.drain(..pos + tool_close.len());
-                        self.mode = StreamMode::Content;
-                        let parsed = if self.is_gemma4 {
-                            parse_gemma4_single_tool_call(&body, self.call_id_seed, self.call_idx)
-                        } else {
-                            parse_qwen_single_tool_call(&body, self.call_id_seed, self.call_idx)
-                        };
-                        if let Some(call) = parsed {
+                    let close_pos = self.buf.find(tool_close);
+                    let next_open_pos = self.buf.find(tool_open);
+                    // If the model forgot `</tool_call>` before starting a second `<tool_call>`,
+                    // flush the first block before the nested `tool_open`.
+                    if let Some(next_open) = next_open_pos
+                        && close_pos.is_none_or(|c| next_open < c)
+                    {
+                        let raw_body = self.buf[..next_open].to_string();
+                        self.buf.drain(..next_open + tool_open.len());
+                        if let Some(call) = self.parse_single_tool_call(raw_body.trim()) {
                             let idx = self.call_idx as usize;
                             self.call_idx += 1;
                             events.push(StreamEvent::ToolCall { index: idx, call });
+                        } else if !raw_body.trim().is_empty() {
+                            self.fallback_tool_calls += 1;
+                            events.push(StreamEvent::Content(format!("{tool_open}{raw_body}")));
+                        }
+                        continue;
+                    }
+                    if let Some(pos) = close_pos {
+                        let raw_body = self.buf[..pos].to_string();
+                        self.buf.drain(..pos + tool_close.len());
+                        self.mode = StreamMode::Content;
+                        if let Some(call) = self.parse_single_tool_call(raw_body.trim()) {
+                            let idx = self.call_idx as usize;
+                            self.call_idx += 1;
+                            events.push(StreamEvent::ToolCall { index: idx, call });
+                        } else {
+                            self.fallback_tool_calls += 1;
+                            events.push(StreamEvent::Content(format!(
+                                "{tool_open}{raw_body}{tool_close}"
+                            )));
                         }
                         continue;
                     }
                     if eof {
-                        self.buf.clear();
+                        let raw_body = std::mem::take(&mut self.buf);
+                        self.mode = StreamMode::Content;
+                        if let Some(call) = self.parse_single_tool_call(raw_body.trim()) {
+                            let idx = self.call_idx as usize;
+                            self.call_idx += 1;
+                            events.push(StreamEvent::ToolCall { index: idx, call });
+                        } else {
+                            self.fallback_tool_calls += 1;
+                            events.push(StreamEvent::Content(format!("{tool_open}{raw_body}")));
+                        }
                     }
                     break;
                 }
@@ -1743,5 +1975,150 @@ mod tests {
         assert!(prompt.contains("<|tool>declaration:get_weather{"));
         assert!(prompt.contains("required:[<|\"|>city<|\"|>]"));
         assert!(prompt.ends_with("<|turn>model\n<|channel>thought\n<channel|>"));
+    }
+
+    #[test]
+    fn test_qwen4_chat_template_native_xml_and_checkpoints() {
+        let tools = vec![ToolDefinition {
+            tool_type: "function".into(),
+            function: FunctionDefinition {
+                name: "shell".into(),
+                description: Some("Run shell".into()),
+                parameters: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}}
+                })),
+            },
+        }];
+        let msgs = vec![
+            ChatMsg {
+                role: "system".into(),
+                content: "Be concise.".into(),
+                tool_calls: vec![],
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMsg {
+                role: "user".into(),
+                content: "List files".into(),
+                tool_calls: vec![],
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMsg {
+                role: "assistant".into(),
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "call_1".into(),
+                    call_type: "function".into(),
+                    function: FunctionCall {
+                        name: "shell".into(),
+                        arguments: r#"{"command":"ls -la"}"#.into(),
+                    },
+                }],
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMsg {
+                role: "tool".into(),
+                content: "README.md".into(),
+                tool_calls: vec![],
+                tool_call_id: Some("call_1".into()),
+                name: Some("shell".into()),
+            },
+        ];
+
+        let (prompt, cps) = format_qwen_chat_with_checkpoints("qwen4_moe", &msgs, &tools, false, None);
+        assert!(prompt.starts_with("<|im_start|>system\nReasoning effort is set to off."));
+        assert!(prompt.contains("<|im_start|>assistant\n<think></think><tool_call>\n<function=shell>\n<parameter=command>\nls -la\n</parameter>\n</function>\n</tool_call><|im_end|>\n"));
+        assert!(!prompt.contains(r#"{"arguments""#));
+        assert!(prompt.ends_with("<|im_start|>assistant\n<think></think>"));
+        assert_eq!(cps.len(), 2);
+        assert!(prompt.starts_with(&cps[0]));
+        assert_eq!(cps[1], prompt);
+
+        // With thinking enabled, generation prompt opens `<think>` without closing it.
+        let (prompt_think, _) = format_qwen_chat_with_checkpoints("qwen4_moe", &msgs, &tools, true, None);
+        assert!(prompt_think.starts_with("<|im_start|>system\nReasoning effort is set to high."));
+        assert!(prompt_think.ends_with("<|im_start|>assistant\n<think>"));
+    }
+
+    #[test]
+    fn test_stream_output_parser_qwen4_tool_call_edge_cases_never_drop() {
+        // 1. Unclosed <tool_call> and missing </parameter> at EOF still parses cleanly.
+        let mut p = StreamOutputParser::new("qwen4_moe", 10);
+        let mut events = p.push("<tool_call>\n<function=edit>\n<parameter=oldString>\n    let x = 1;\n</function>");
+        events.extend(p.finish());
+        assert_eq!(p.fallback_tool_call_count(), 0);
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            StreamEvent::ToolCall { call, .. } => {
+                assert_eq!(call.function.name, "edit");
+                let args: Value = serde_json::from_str(&call.function.arguments).unwrap();
+                assert_eq!(args["oldString"], "    let x = 1;");
+            }
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
+
+        // 2. Malformed <tool_call> falls back to Content instead of silently dropping!
+        let mut p2 = StreamOutputParser::new("qwen4_moe", 11);
+        let mut ev2 = p2.push("<tool_call>\n{\"name\": \"shell\", \"arguments\": \"broken \\s\"}\n</tool_call>");
+        ev2.extend(p2.finish());
+        assert_eq!(p2.fallback_tool_call_count(), 1);
+        let text: String = ev2
+            .into_iter()
+            .filter_map(|e| match e {
+                StreamEvent::Content(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert!(text.contains("<tool_call>"));
+        assert!(text.contains("shell"));
+
+        // 3. Two consecutive tool calls where the first omitted </tool_call>.
+        let mut p3 = StreamOutputParser::new("qwen4_moe", 12);
+        let mut ev3 = p3.push(
+            "<tool_call>\n<function=read>\n<parameter=path>\na.rs\n</parameter>\n</function>\n\
+             <tool_call>\n<function=read>\n<parameter=path>\nb.rs\n</parameter>\n</function>\n</tool_call>",
+        );
+        ev3.extend(p3.finish());
+        let calls: Vec<ToolCall> = ev3
+            .into_iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolCall { call, .. } => Some(call),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].function.name, "read");
+        assert_eq!(calls[1].function.name, "read");
+    }
+
+    #[test]
+    fn test_stream_output_parser_qwen4_initial_in_thought() {
+        let mut p = StreamOutputParser::new_with_thinking("qwen4_moe", 20, true);
+        let mut events = p.push("Thinking step 1...");
+        events.extend(p.push(" done.</think>Final answer."));
+        events.extend(p.finish());
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        for ev in events {
+            match ev {
+                StreamEvent::Reasoning(s) => reasoning.push_str(&s),
+                StreamEvent::Content(s) => content.push_str(&s),
+                StreamEvent::ToolCall { .. } => {}
+            }
+        }
+        assert_eq!(reasoning, "Thinking step 1... done.");
+        assert_eq!(content, "Final answer.");
+
+        let parsed = parse_model_output_with_thinking(
+            "qwen4_moe",
+            "Thinking step 1... done.</think>Final answer.",
+            20,
+            true,
+        );
+        assert_eq!(parsed.reasoning_content.as_deref(), Some("Thinking step 1... done."));
+        assert_eq!(parsed.content.as_deref(), Some("Final answer."));
     }
 }

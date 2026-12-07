@@ -39,7 +39,7 @@ pub use tools::{
     ChatMsg, FunctionCall, FunctionDefinition, JsonGrammarState, JsonSchemaSpec, ParsedCompletion,
     ResponseFormat, StreamEvent, StreamOutputParser, ToolCall, ToolDefinition, find_stop_sequence,
     format_gemma4_chat, format_qwen_chat, format_qwen_chat_with_checkpoints, parse_model_output,
-    pick_json_constrained_token,
+    parse_model_output_with_thinking, pick_json_constrained_token,
 };
 pub use transformer::{TimeInfo, TransformerModel};
 #[cfg(target_os = "macos")]

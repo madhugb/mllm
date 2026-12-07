@@ -171,12 +171,13 @@ impl BpeTokenizer {
             }
 
             // Find the next position where any added token starts so we process the plain span in between.
+            let first_len = rest.chars().next().map_or(1, char::len_utf8);
             let mut next_special = text.len();
             for (lit, _) in &self.added_literals {
                 if !lit.is_empty()
-                    && let Some(rel) = rest[1..].find(lit.as_str())
+                    && let Some(rel) = rest[first_len..].find(lit.as_str())
                 {
-                    let abs = cursor + 1 + rel;
+                    let abs = cursor + first_len + rel;
                     if abs < next_special {
                         next_special = abs;
                     }
@@ -617,7 +618,31 @@ fn build_gpt2_byte_maps() -> ([char; 256], HashMap<char, u8>) {
     (byte_to_char, char_to_byte)
 }
 
-/// Pure-Rust GPT-4 / Qwen2.5 / Llama-3 style pre-tokenizer (cl100k-like boundaries).
+#[inline]
+fn is_unicode_mark(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE20..=0xFE2F
+    )
+}
+
+#[inline]
+fn is_letter_or_mark(c: char) -> bool {
+    c.is_alphabetic() || is_unicode_mark(c)
+}
+
+#[inline]
+fn is_crlf(c: char) -> bool {
+    c == '\r' || c == '\n'
+}
+
+/// Pure-Rust exact implementation of the Qwen 2.5 / Qwen 3 / Qwen 3.5 / Qwen 4 / Llama 3
+/// cl100k pre-tokenizer regex:
+/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
 fn pre_tokenize(text: &str) -> Vec<&str> {
     let mut pieces = Vec::new();
     let bytes = text.as_bytes();
@@ -626,7 +651,7 @@ fn pre_tokenize(text: &str) -> Vec<&str> {
     while i < text.len() {
         let rest = &text[i..];
 
-        // 1. English contractions: 's, 't, 're, 've, 'm, 'll, 'd (case-insensitive)
+        // 1. English contractions: (?i:'s|'t|'re|'ve|'m|'ll|'d)
         if rest.starts_with('\'')
             && let Some(len) = match_contraction(rest)
         {
@@ -636,119 +661,101 @@ fn pre_tokenize(text: &str) -> Vec<&str> {
         }
 
         let ch = rest.chars().next().unwrap();
+        let ch_len = ch.len_utf8();
 
-        // 2. Newline runs (\r or \n)
-        if ch == '\n' || ch == '\r' {
+        // 2. [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+        if is_letter_or_mark(ch) {
             let start = i;
-            while i < text.len() && (bytes[i] == b'\n' || bytes[i] == b'\r') {
+            i += ch_len;
+            while i < text.len() {
+                let c = text[i..].chars().next().unwrap();
+                if is_letter_or_mark(c) {
+                    i += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            pieces.push(&text[start..i]);
+            continue;
+        }
+        if !is_crlf(ch) && !ch.is_numeric() && i + ch_len < text.len() {
+            let next_ch = text[i + ch_len..].chars().next().unwrap();
+            if is_letter_or_mark(next_ch) {
+                let start = i;
+                i += ch_len + next_ch.len_utf8();
+                while i < text.len() {
+                    let c = text[i..].chars().next().unwrap();
+                    if is_letter_or_mark(c) {
+                        i += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                pieces.push(&text[start..i]);
+                continue;
+            }
+        }
+
+        // 3. \p{N} (single Unicode digit)
+        if ch.is_numeric() {
+            pieces.push(&text[i..i + ch_len]);
+            i += ch_len;
+            continue;
+        }
+
+        // 4.  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
+        let is_punct = |c: char| !c.is_whitespace() && !is_letter_or_mark(c) && !c.is_numeric();
+        if is_punct(ch)
+            || (ch == ' '
+                && i + 1 < text.len()
+                && is_punct(text[i + 1..].chars().next().unwrap()))
+        {
+            let start = i;
+            if ch == ' ' {
+                i += 1;
+            }
+            while i < text.len() {
+                let c = text[i..].chars().next().unwrap();
+                if is_punct(c) {
+                    i += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            while i < text.len() && (bytes[i] == b'\r' || bytes[i] == b'\n') {
                 i += 1;
             }
             pieces.push(&text[start..i]);
             continue;
         }
 
-        // 3. Individual ASCII digits (matches Qwen2.5/Qwen3 `\p{N}`)
-        if ch.is_ascii_digit() {
-            pieces.push(&text[i..i + 1]);
-            i += 1;
-            continue;
-        }
-
-        // 4. Optional single leading non-newline space before letters or punctuation
-        if ch == ' ' {
-            let after_space = i + 1;
-            if after_space < text.len() {
-                let next_ch = text[after_space..].chars().next().unwrap();
-                if next_ch.is_alphabetic() {
-                    let start = i;
-                    i = after_space;
-                    while i < text.len() {
-                        let c = text[i..].chars().next().unwrap();
-                        if c.is_alphabetic() {
-                            i += c.len_utf8();
-                        } else {
-                            break;
-                        }
-                    }
-                    pieces.push(&text[start..i]);
-                    continue;
-                } else if !next_ch.is_whitespace() && !next_ch.is_ascii_digit() {
-                    // Space + punctuation run
-                    let start = i;
-                    i = after_space;
-                    while i < text.len() {
-                        let c = text[i..].chars().next().unwrap();
-                        if !c.is_whitespace() && !c.is_alphabetic() && !c.is_ascii_digit() {
-                            i += c.len_utf8();
-                        } else {
-                            break;
-                        }
-                    }
-                    pieces.push(&text[start..i]);
-                    continue;
-                }
-            }
-            // Standalone whitespace run (excluding newlines)
-            let start = i;
-            while i < text.len() {
-                let c = text[i..].chars().next().unwrap();
-                if c.is_whitespace() && c != '\n' && c != '\r' {
-                    // Keep last space attached to following word if multiple spaces precede a word
-                    let next_i = i + c.len_utf8();
-                    if next_i < text.len() && i > start {
-                        let peek = text[next_i..].chars().next().unwrap();
-                        if !peek.is_whitespace() {
-                            break;
-                        }
-                    }
-                    i = next_i;
-                } else {
-                    break;
-                }
-            }
-            pieces.push(&text[start..i]);
-            continue;
-        }
-
-        // 5. Letters run
-        if ch.is_alphabetic() {
-            let start = i;
-            while i < text.len() {
-                let c = text[i..].chars().next().unwrap();
-                if c.is_alphabetic() {
-                    i += c.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            pieces.push(&text[start..i]);
-            continue;
-        }
-
-        // 6. Other whitespace (tabs, etc.)
-        if ch.is_whitespace() {
-            let start = i;
-            while i < text.len() {
-                let c = text[i..].chars().next().unwrap();
-                if c.is_whitespace() && c != '\n' && c != '\r' {
-                    i += c.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            pieces.push(&text[start..i]);
-            continue;
-        }
-
-        // 7. Punctuation / symbol run
+        // 5/6/7. Whitespace runs: \s*[\r\n]+ | \s+(?!\S) | \s+
         let start = i;
-        while i < text.len() {
-            let c = text[i..].chars().next().unwrap();
-            if !c.is_whitespace() && !c.is_alphabetic() && !c.is_ascii_digit() {
-                i += c.len_utf8();
-            } else {
+        let mut ws_end = i;
+        let mut last_crlf_end = None;
+        let mut last_ws_start = start;
+        let mut ws_count = 0usize;
+        while ws_end < text.len() {
+            let c = text[ws_end..].chars().next().unwrap();
+            if !c.is_whitespace() {
                 break;
             }
+            last_ws_start = ws_end;
+            ws_end += c.len_utf8();
+            ws_count += 1;
+            if is_crlf(c) {
+                last_crlf_end = Some(ws_end);
+            }
+        }
+        if let Some(end) = last_crlf_end {
+            // 5. \s*[\r\n]+
+            i = end;
+        } else if ws_end < text.len() && ws_count >= 2 {
+            // 6. \s+(?!\S) — stop one whitespace char before the next non-whitespace char
+            i = last_ws_start;
+        } else {
+            // 6 (at EOF) or 7 (\s+)
+            i = ws_end.max(start + ch_len);
         }
         pieces.push(&text[start..i]);
     }
@@ -834,5 +841,32 @@ mod tests {
         let ids = tok.encode("<bos><|turn>Hello, world!🚀");
         assert_eq!(ids, vec![2, 105, 17, 18, 27, 28, 29, 30, 31, 32]);
         assert_eq!(tok.decode(&ids, true), "Hello, world!🚀");
+    }
+
+    #[test]
+    fn test_cl100k_qwen_pre_tokenize_paths_code_and_utf8() {
+        assert_eq!(
+            pre_tokenize("/Users/dev/code/demo/demo-server/src/index.ts"),
+            vec!["/Users", "/dev", "/code", "/demo", "/demo", "-server", "/src", "/index", ".ts"]
+        );
+        assert_eq!(
+            pre_tokenize("README.txt boxcli.py local_processor.py"),
+            vec!["README", ".txt", " boxcli", ".py", " local", "_processor", ".py"]
+        );
+        assert_eq!(
+            pre_tokenize("<function=read>\n<parameter=path>\n  foo.\n\nbar"),
+            vec!["<function", "=read", ">\n", "<parameter", "=path", ">\n", " ", " foo", ".\n\n", "bar"]
+        );
+        assert_eq!(
+            pre_tokenize("don't   123"),
+            vec!["don", "'t", "  ", " ", "1", "2", "3"]
+        );
+        // Multi-byte UTF-8 right after an added token must not panic on char boundaries.
+        let json = r#"{
+            "model": {"vocab": {"h": 0}, "merges": []},
+            "added_tokens": [{"id": 1, "content": "<|im_start|>", "special": true}]
+        }"#;
+        let tok = BpeTokenizer::from_json_str(json).unwrap();
+        let _ = tok.encode("<|im_start|>— hello <|im_start|>");
     }
 }
