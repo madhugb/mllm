@@ -14,6 +14,45 @@ use mllm_model::{
 };
 use mllm_model::{BpeTokenizer, ModelConfig, SafetensorsStore, StreamDecoder, TimeInfo, TransformerModel};
 
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MetalBackend {
+    Dense,
+    Qwen,
+    Gemma,
+}
+
+#[cfg(target_os = "macos")]
+impl MetalBackend {
+    fn for_config(config: &ModelConfig) -> Self {
+        if config.is_gemma4() {
+            Self::Gemma
+        } else if config.is_qwen3_5() || config.is_qwen4() {
+            Self::Qwen
+        } else {
+            Self::Dense
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+enum MetalModel {
+    Dense(MetalTransformerModel),
+    Qwen(Qwen35MetalModel),
+    Gemma(Gemma4MetalModel),
+}
+
+#[cfg(target_os = "macos")]
+impl MetalBackend {
+    fn load(self, path: &std::path::Path) -> mllm_model::Result<MetalModel> {
+        match self {
+            Self::Dense => MetalTransformerModel::load_from_dir(path).map(MetalModel::Dense),
+            Self::Qwen => Qwen35MetalModel::load_from_dir(path).map(MetalModel::Qwen),
+            Self::Gemma => Gemma4MetalModel::load_from_dir(path).map(MetalModel::Gemma),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliDevice {
     Cpu,
@@ -229,7 +268,6 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let t0 = Instant::now();
             let tokenizer = BpeTokenizer::from_dir(&model_dir)?;
-            let probe_cfg = ModelConfig::from_dir(&model_dir)?;
 
             match device {
                 CliDevice::Metal => {
@@ -237,8 +275,15 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     return Err("Metal backend is only available on macOS".into());
 
                     #[cfg(target_os = "macos")]
-                    if probe_cfg.is_gemma4() {
-                        let mut model = Gemma4MetalModel::load_from_dir(&model_dir)?;
+                    let loaded = {
+                        let backend = MetalBackend::for_config(&ModelConfig::from_dir(&model_dir)?);
+                        if backend == MetalBackend::Dense && !images.is_empty() {
+                            return Err("--image prompts require a multimodal model (e.g. Qwen 3.5)".into());
+                        }
+                        backend.load(&model_dir)?
+                    };
+                    #[cfg(target_os = "macos")]
+                    if let MetalModel::Gemma(mut model) = loaded {
                         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
                         let mut pre_imgs: Vec<Gemma4PreprocessedImage> =
@@ -336,8 +381,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                                 time_info.effective_bandwidth_gbps,
                             );
                         }
-                    } else if probe_cfg.is_qwen3_5() || probe_cfg.is_qwen4() {
-                        let mut model = Qwen35MetalModel::load_from_dir(&model_dir)?;
+                    } else if let MetalModel::Qwen(mut model) = loaded {
                         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
                         let mut pre_imgs: Vec<PreprocessedImage> = Vec::with_capacity(images.len());
@@ -436,11 +480,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                                 time_info.effective_bandwidth_gbps,
                             );
                         }
-                    } else {
-                        if !images.is_empty() {
-                            return Err("--image prompts require a multimodal model (e.g. Qwen 3.5)".into());
-                        }
-                        let mut model = MetalTransformerModel::load_from_dir(&model_dir)?;
+                    } else if let MetalModel::Dense(mut model) = loaded {
                         let mut draft_model = if let Some(dd) = &draft {
                             Some(MetalTransformerModel::load_from_dir(dd)?)
                         } else {
@@ -659,9 +699,9 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
 
                     #[cfg(target_os = "macos")]
                     {
-                        let bench_cfg = ModelConfig::from_dir(&model_dir)?;
-                        if bench_cfg.is_gemma4() {
-                            let mut model = Gemma4MetalModel::load_from_dir(&model_dir)?;
+                        let backend = MetalBackend::for_config(&ModelConfig::from_dir(&model_dir)?);
+                        let loaded = backend.load(&model_dir)?;
+                        if let MetalModel::Gemma(mut model) = loaded {
                             let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
                             let prompt_tokens: Vec<u32> = (0..prompt_len)
@@ -692,8 +732,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                                 "effective_bw   : {:.1} GB/s",
                                 info.effective_bandwidth_gbps
                             );
-                        } else if bench_cfg.is_qwen3_5() || bench_cfg.is_qwen4() {
-                        let mut model = Qwen35MetalModel::load_from_dir(&model_dir)?;
+                        } else if let MetalModel::Qwen(mut model) = loaded {
                         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
                         let prompt_tokens: Vec<u32> = (0..prompt_len)
@@ -724,8 +763,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                             "effective_bw   : {:.1} GB/s",
                             info.effective_bandwidth_gbps
                         );
-                    } else {
-                        let mut model = MetalTransformerModel::load_from_dir(&model_dir)?;
+                    } else if let MetalModel::Dense(mut model) = loaded {
                         let mut draft_model = if let Some(dd) = &draft {
                             Some(MetalTransformerModel::load_from_dir(dd)?)
                         } else {

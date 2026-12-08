@@ -38,17 +38,12 @@ pub struct SafetensorsStore {
 impl SafetensorsStore {
     pub fn open_dir(model_dir: &Path) -> Result<Self> {
         let index_path = model_dir.join("model.safetensors.index.json");
-        let shard_files: Vec<String> = if index_path.exists() {
+        let mut shard_files: Vec<String> = if index_path.exists() {
             let text = fs::read_to_string(&index_path)?;
             let idx: SafetensorsIndex = serde_json::from_str(&text)?;
             let mut unique: Vec<String> = idx.weight_map.into_values().collect();
             unique.sort();
             unique.dedup();
-            // Auto-load sidecar `mtp.safetensors` if present alongside a sharded model
-            let mtp_sidecar = model_dir.join("mtp.safetensors");
-            if mtp_sidecar.exists() && !unique.iter().any(|s| s == "mtp.safetensors") {
-                unique.push("mtp.safetensors".to_string());
-            }
             unique
         } else {
             let single = model_dir.join("model.safetensors");
@@ -71,6 +66,12 @@ impl SafetensorsStore {
                 found
             }
         };
+
+        if model_dir.join("mtp.safetensors").exists()
+            && !shard_files.iter().any(|name| name == "mtp.safetensors")
+        {
+            shard_files.push("mtp.safetensors".to_owned());
+        }
 
         let mut shards = Vec::with_capacity(shard_files.len());
         let mut tensors = HashMap::new();
@@ -251,19 +252,24 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let file_path = dir.join("model.safetensors");
 
-        let header = r#"{"w":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]}}"#;
-        let header_bytes = header.as_bytes();
-        let mut buf = Vec::new();
-        buf.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
-        buf.extend_from_slice(header_bytes);
-        for v in [1.0f32, 2.0, 3.0, 4.0] {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        fs::write(&file_path, &buf).unwrap();
+        let write_tensor = |path: &Path, name: &str| {
+            let header =
+                format!(r#"{{"{name}":{{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]}}}}"#);
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&(header.len() as u64).to_le_bytes());
+            buf.extend_from_slice(header.as_bytes());
+            for v in [1.0f32, 2.0, 3.0, 4.0] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            fs::write(path, &buf).unwrap();
+        };
+        write_tensor(&file_path, "w");
+        write_tensor(&dir.join("mtp.safetensors"), "mtp.fc_embedding.weight");
 
         let store = SafetensorsStore::open_dir(&dir).unwrap();
         let vals = store.load_f32_vec("w").unwrap();
         assert_eq!(vals, vec![1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(store.load_f32_vec("mtp.fc_embedding.weight").unwrap(), vals);
 
         let _ = fs::remove_dir_all(&dir);
     }

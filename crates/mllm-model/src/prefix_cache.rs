@@ -110,6 +110,25 @@ impl<S: PrefixSnapshot> PrefixCache<S> {
         }
     }
 
+    /// Restore the matching snapshot before inserting the outgoing session, which may evict it.
+    pub(crate) fn restore_truncatable(
+        &mut self,
+        prompt_tokens: &[u32],
+        outgoing: Option<(Vec<u32>, S)>,
+        restore: impl FnOnce(&S, usize),
+    ) -> Option<usize> {
+        let restored = self
+            .lookup_truncatable(prompt_tokens)
+            .map(|(snapshot, len)| {
+                restore(snapshot, len);
+                len
+            });
+        if let Some((tokens, snapshot)) = outgoing {
+            self.insert(tokens, snapshot);
+        }
+        restored
+    }
+
     /// Finds the longest cached entry whose token sequence is a strict prefix of
     /// `prompt_tokens` (`entry.tokens.len() < prompt_tokens.len()`). Required for
     /// recurrent/hybrid architectures (Qwen 3.5 Gated DeltaNet) whose SSM state cannot
@@ -266,6 +285,24 @@ mod tests {
         assert_eq!(cache.stats().entries, 2);
         assert!(cache.contains_exact(&[1, 2, 3, 4, 5]));
         assert!(!cache.contains_exact(&[1, 2, 9, 10]));
+    }
+
+    #[test]
+    fn restores_cached_prefix_before_outgoing_session_evicts_it() {
+        let mut cache = PrefixCache::new(100);
+        cache.insert(vec![1, 2, 3], DummySnap(100));
+        let mut restored = None;
+
+        let matched = cache.restore_truncatable(
+            &[1, 2, 3, 4],
+            Some((vec![5, 6, 7], DummySnap(100))),
+            |snapshot, len| restored = Some((snapshot.0, len)),
+        );
+
+        assert_eq!(matched, Some(3));
+        assert_eq!(restored, Some((100, 3)));
+        assert!(!cache.contains_exact(&[1, 2, 3]));
+        assert!(cache.contains_exact(&[5, 6, 7]));
     }
 
     #[test]

@@ -2133,11 +2133,13 @@ impl Gemma4MetalModel {
             prefix_cache.record_hit(live_lcp);
             live_lcp
         } else if cache_lcp > 0 {
-            if !working_tokens.is_empty() && working_tokens.len() >= 16 {
-                prefix_cache.insert(working_tokens.clone(), state.snapshot());
-            }
-            if let Some((snap, l)) = prefix_cache.lookup_truncatable(prompt_tokens) {
-                state.restore_prefix(snap, l);
+            let outgoing =
+                (working_tokens.len() >= 16).then(|| (working_tokens.clone(), state.snapshot()));
+            if let Some(l) =
+                prefix_cache.restore_truncatable(prompt_tokens, outgoing, |snapshot, len| {
+                    state.restore_prefix(snapshot, len)
+                })
+            {
                 prefix_cache.record_hit(l);
                 l
             } else {

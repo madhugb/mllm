@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::{MetalBackend, MetalModel};
+
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -13,6 +15,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
+use mllm_model::prefix_cache::PrefixSnapshot;
+use mllm_model::tools::ParsedCompletion;
 use mllm_model::{
     BpeTokenizer, ChatMsg, DenseKvSnapshot, Gemma4KvSnapshot, Gemma4MetalModel, Gemma4MetalState,
     Gemma4PreprocessedImage, JsonGrammarState, MetalKvCache, MetalTransformerModel, ModelConfig,
@@ -183,6 +187,8 @@ struct EngineJob {
     messages: Vec<ChatMsg>,
     image_urls: Vec<String>,
     tools: Vec<ToolDefinition>,
+    tool_choice: ToolChoice,
+    schema: Option<jsonschema::Validator>,
     response_format: Option<ResponseFormat>,
     stops: Vec<String>,
     enable_thinking: bool,
@@ -193,25 +199,40 @@ struct EngineJob {
     tx: mpsc::UnboundedSender<EngineEvent>,
 }
 
+struct WorkingSession<State, Snapshot: PrefixSnapshot> {
+    state: Option<State>,
+    tokens: Vec<u32>,
+    cache: PrefixCache<Snapshot>,
+}
+
+impl<State, Snapshot: PrefixSnapshot> WorkingSession<State, Snapshot> {
+    fn new(cache_bytes: usize) -> Self {
+        Self {
+            state: None,
+            tokens: Vec::new(),
+            cache: PrefixCache::new(cache_bytes),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.state = None;
+        self.tokens.clear();
+    }
+}
+
 enum LoadedServerModel {
     Dense {
         model: MetalTransformerModel,
         draft: Option<MetalTransformerModel>,
-        working_kv: Option<MetalKvCache>,
-        working_tokens: Vec<u32>,
-        cache: PrefixCache<DenseKvSnapshot>,
+        session: WorkingSession<MetalKvCache, DenseKvSnapshot>,
     },
     Qwen35 {
         model: Qwen35MetalModel,
-        working_state: Option<Qwen35MetalState>,
-        working_tokens: Vec<u32>,
-        cache: PrefixCache<Qwen35StateSnapshot>,
+        session: WorkingSession<Qwen35MetalState, Qwen35StateSnapshot>,
     },
     Gemma4 {
         model: Gemma4MetalModel,
-        working_state: Option<Gemma4MetalState>,
-        working_tokens: Vec<u32>,
-        cache: PrefixCache<Gemma4KvSnapshot>,
+        session: WorkingSession<Gemma4MetalState, Gemma4KvSnapshot>,
     },
 }
 
@@ -305,109 +326,127 @@ fn load_server_model(
 ) -> std::result::Result<(LoadedServerModel, BpeTokenizer, Vec<u32>, String, String), String> {
     let t0 = Instant::now();
     let tokenizer = BpeTokenizer::from_dir(model_dir).map_err(|e| e.to_string())?;
-    let probe = ModelConfig::from_dir(model_dir).map_err(|e| e.to_string())?;
+    let config = ModelConfig::from_dir(model_dir).map_err(|e| e.to_string())?;
+    let backend = MetalBackend::for_config(&config);
     let cache_desc = if prefix_cache_bytes > 0 {
         format!("{} MB LRU", prefix_cache_bytes / (1024 * 1024))
     } else {
         "off".to_string()
     };
-    if probe.is_gemma4() {
-        let model = Gemma4MetalModel::load_from_dir(model_dir).map_err(|e| e.to_string())?;
-        let eos_ids = collect_eos_ids(&model.config, &tokenizer);
-        let model_type = model.config.model_type.clone();
-        let summary = format!(
-            "{} on {} ({:.1} MB active / {:.1} GB total weights, vision: {}, prefix_cache: {}) loaded in {:.1} ms",
-            model.config.model_type,
-            model.device_name(),
-            model.active_weight_bytes() as f64 / (1024.0 * 1024.0),
-            model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
-            model.has_vision(),
-            cache_desc,
-            t0.elapsed().as_secs_f64() * 1000.0
-        );
-        Ok((
-            LoadedServerModel::Gemma4 {
-                model,
-                working_state: None,
-                working_tokens: Vec::new(),
-                cache: PrefixCache::new(prefix_cache_bytes),
-            },
-            tokenizer,
-            eos_ids,
-            model_type,
-            summary,
-        ))
-    } else if probe.is_qwen3_5() || probe.is_qwen4() {
-        let model = Qwen35MetalModel::load_from_dir(model_dir).map_err(|e| e.to_string())?;
-        let eos_ids = collect_eos_ids(&model.config, &tokenizer);
-        let model_type = model.config.model_type.clone();
-        let summary = format!(
-            "{} on {} ({:.1} MB active / {:.1} GB total weights, vision: {}, mtp: {}, prefix_cache: {}) loaded in {:.1} ms",
-            model.config.model_type,
-            model.device_name(),
-            model.active_weight_bytes() as f64 / (1024.0 * 1024.0),
-            model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
-            model.has_vision(),
-            model.has_mtp(),
-            cache_desc,
-            t0.elapsed().as_secs_f64() * 1000.0
-        );
-        Ok((
-            LoadedServerModel::Qwen35 {
-                model,
-                working_state: None,
-                working_tokens: Vec::new(),
-                cache: PrefixCache::new(prefix_cache_bytes),
-            },
-            tokenizer,
-            eos_ids,
-            model_type,
-            summary,
-        ))
-    } else {
-        let model = MetalTransformerModel::load_from_dir(model_dir).map_err(|e| e.to_string())?;
-        let draft = if let Some(dd) = draft_dir {
-            Some(MetalTransformerModel::load_from_dir(dd).map_err(|e| e.to_string())?)
-        } else {
-            None
-        };
-        let eos_ids = collect_eos_ids(&model.config, &tokenizer);
-        let model_type = model.config.model_type.clone();
-        let spec_desc = if draft.is_some() {
-            format!("draft-model (k={draft_k})")
-        } else if ngram {
-            format!("n-gram (k={draft_k})")
-        } else {
-            "standard".to_string()
-        };
-        let summary = format!(
-            "{} on {} ({:.1} MB active weights, speculative: {}, prefix_cache: {}) loaded in {:.1} ms",
-            model.config.model_type,
-            model.device_name(),
-            model.active_weight_bytes() as f64 / (1024.0 * 1024.0),
-            spec_desc,
-            cache_desc,
-            t0.elapsed().as_secs_f64() * 1000.0
-        );
-        Ok((
-            LoadedServerModel::Dense {
-                model,
-                draft,
-                working_kv: None,
-                working_tokens: Vec::new(),
-                cache: PrefixCache::new(prefix_cache_bytes),
-            },
-            tokenizer,
-            eos_ids,
-            model_type,
-            summary,
-        ))
+    match backend.load(model_dir).map_err(|e| e.to_string())? {
+        MetalModel::Gemma(model) => {
+            let eos_ids = collect_eos_ids(&model.config, &tokenizer);
+            let model_type = model.config.model_type.clone();
+            let summary = format!(
+                "{} on {} ({:.1} MB active / {:.1} GB total weights, vision: {}, prefix_cache: {}) loaded in {:.1} ms",
+                model.config.model_type,
+                model.device_name(),
+                model.active_weight_bytes() as f64 / (1024.0 * 1024.0),
+                model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+                model.has_vision(),
+                cache_desc,
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+            Ok((
+                LoadedServerModel::Gemma4 {
+                    model,
+                    session: WorkingSession::new(prefix_cache_bytes),
+                },
+                tokenizer,
+                eos_ids,
+                model_type,
+                summary,
+            ))
+        }
+        MetalModel::Qwen(model) => {
+            let eos_ids = collect_eos_ids(&model.config, &tokenizer);
+            let model_type = model.config.model_type.clone();
+            let summary = format!(
+                "{} on {} ({:.1} MB active / {:.1} GB total weights, vision: {}, mtp: {}, prefix_cache: {}) loaded in {:.1} ms",
+                model.config.model_type,
+                model.device_name(),
+                model.active_weight_bytes() as f64 / (1024.0 * 1024.0),
+                model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+                model.has_vision(),
+                model.has_mtp(),
+                cache_desc,
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+            Ok((
+                LoadedServerModel::Qwen35 {
+                    model,
+                    session: WorkingSession::new(prefix_cache_bytes),
+                },
+                tokenizer,
+                eos_ids,
+                model_type,
+                summary,
+            ))
+        }
+        MetalModel::Dense(model) => {
+            let draft = if let Some(dd) = draft_dir {
+                Some(MetalTransformerModel::load_from_dir(dd).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+            let eos_ids = collect_eos_ids(&model.config, &tokenizer);
+            let model_type = model.config.model_type.clone();
+            let spec_desc = if draft.is_some() {
+                format!("draft-model (k={draft_k})")
+            } else if ngram {
+                format!("n-gram (k={draft_k})")
+            } else {
+                "standard".to_string()
+            };
+            let summary = format!(
+                "{} on {} ({:.1} MB active weights, speculative: {}, prefix_cache: {}) loaded in {:.1} ms",
+                model.config.model_type,
+                model.device_name(),
+                model.active_weight_bytes() as f64 / (1024.0 * 1024.0),
+                spec_desc,
+                cache_desc,
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+            Ok((
+                LoadedServerModel::Dense {
+                    model,
+                    draft,
+                    session: WorkingSession::new(prefix_cache_bytes),
+                },
+                tokenizer,
+                eos_ids,
+                model_type,
+                summary,
+            ))
+        }
     }
+}
+
+fn validate_output(
+    job: &EngineJob,
+    raw: &str,
+    model_type: &str,
+    initial_in_thought: bool,
+    json_output: bool,
+) -> Result<(), String> {
+    if let Some(schema) = &job.schema {
+        let value: serde_json::Value = serde_json::from_str(raw)
+            .map_err(|err| format!("model did not return complete JSON: {err}"))?;
+        if !schema.is_valid(&value) {
+            return Err("model output does not match the requested JSON schema".to_owned());
+        }
+    }
+    if !matches!(job.tool_choice, ToolChoice::Auto) {
+        let parsed = parse_completion(model_type, raw, 0, initial_in_thought, json_output);
+        job.tool_choice.validate(&parsed.tool_calls, &job.tools)?;
+    }
+    Ok(())
 }
 
 fn execute_engine_job(
     loaded: &mut LoadedServerModel,
     tokenizer: &BpeTokenizer,
+    model_type: &str,
     eos_ids: &[u32],
     ngram: bool,
     draft_k: usize,
@@ -420,7 +459,16 @@ fn execute_engine_job(
     let effective_thinking = !use_json_grammar && job.enable_thinking;
 
     let mut decoder = StreamDecoder::new_preserving_markers(tokenizer);
-    let tx_clone = job.tx.clone();
+    // Hold constrained completions until validation so SSE cannot emit invalid content.
+    let mut buffered = String::new();
+    let buffer_output = job.schema.is_some() || !matches!(job.tool_choice, ToolChoice::Auto);
+    let mut emit_delta = |text: &str| {
+        if buffer_output {
+            buffered.push_str(text);
+        } else {
+            let _ = job.tx.send(EngineEvent::Delta(text.to_owned()));
+        }
+    };
     let stops = job.stops.clone();
     let max_stop_hold = stops
         .iter()
@@ -455,14 +503,12 @@ fn execute_engine_job(
         let piece = decoder.push(tok);
         if !piece.is_empty() {
             if stops.is_empty() {
-                let _ = tx_clone.send(EngineEvent::Delta(piece));
+                emit_delta(&piece);
             } else {
                 accumulated.push_str(&piece);
                 if let Some(stop_pos) = find_stop_sequence(&accumulated, &stops) {
                     if stop_pos > emitted_len {
-                        let _ = tx_clone.send(EngineEvent::Delta(
-                            accumulated[emitted_len..stop_pos].to_string(),
-                        ));
+                        emit_delta(&accumulated[emitted_len..stop_pos]);
                     }
                     emitted_len = stop_pos;
                     stopped_by_seq = true;
@@ -473,9 +519,7 @@ fn execute_engine_job(
                     accumulated.len().saturating_sub(max_stop_hold),
                 );
                 if safe_end > emitted_len {
-                    let _ = tx_clone.send(EngineEvent::Delta(
-                        accumulated[emitted_len..safe_end].to_string(),
-                    ));
+                    emit_delta(&accumulated[emitted_len..safe_end]);
                     emitted_len = safe_end;
                 }
             }
@@ -492,9 +536,7 @@ fn execute_engine_job(
     let res: std::result::Result<TimeInfo, String> = match loaded {
         LoadedServerModel::Gemma4 {
             model,
-            working_state,
-            working_tokens,
-            cache,
+            session,
         } => (|| {
             let mut pre_imgs = Vec::with_capacity(job.image_urls.len());
             if !job.image_urls.is_empty() {
@@ -507,49 +549,26 @@ fn execute_engine_job(
                     pre_imgs.push(decode_gemma4_image_url(url, vcfg)?);
                 }
             }
-            let prompt_tokens = if pre_imgs.is_empty() {
-                let prompt_str = format_gemma4_chat(
-                    &job.messages,
-                    &job.tools,
-                    effective_thinking,
-                    job.response_format.as_ref(),
-                );
-                tokenizer.encode(&prompt_str)
-            } else {
-                let mut sys = job
-                    .messages
-                    .iter()
-                    .find(|m| m.role == "system" || m.role == "developer")
-                    .map(|m| m.content.clone())
-                    .unwrap_or_default();
-                if let Some(instr) = job
-                    .response_format
-                    .as_ref()
-                    .and_then(ResponseFormat::system_instruction)
-                {
-                    if !sys.is_empty() {
-                        sys.push('\n');
+            let mut prompt = format_gemma4_chat(
+                &job.messages,
+                &job.tools,
+                effective_thinking,
+                job.response_format.as_ref(),
+            );
+            if !pre_imgs.is_empty() {
+                let mut parts = image_prompt_parts(&prompt, pre_imgs.len())?;
+                let mut expanded = String::from(parts.next().unwrap_or_default());
+                for (image, suffix) in pre_imgs.iter().zip(parts) {
+                    expanded.push_str("<|image>");
+                    for _ in 0..image.num_soft_tokens {
+                        expanded.push_str("<|image|>");
                     }
-                    sys.push_str(&instr);
+                    expanded.push_str("<image|>");
+                    expanded.push_str(suffix);
                 }
-                let user_text = job
-                    .messages
-                    .iter()
-                    .filter(|m| m.role != "system" && m.role != "developer")
-                    .map(|m| m.content.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let sys_opt = (!sys.is_empty()).then_some(sys.as_str());
-                model
-                    .build_prompt_tokens(
-                        tokenizer,
-                        sys_opt,
-                        &user_text,
-                        &pre_imgs,
-                        effective_thinking,
-                    )
-                    .map_err(|e| e.to_string())?
-            };
+                prompt = expanded;
+            }
+            let prompt_tokens = tokenizer.encode(&prompt);
             if prompt_tokens.is_empty() {
                 return Err("encoded prompt is empty".into());
             }
@@ -557,9 +576,9 @@ fn execute_engine_job(
                 .generate_with_prefix_cache_controlled(
                     &prompt_tokens,
                     &pre_imgs,
-                    working_state,
-                    working_tokens,
-                    cache,
+                    &mut session.state,
+                    &mut session.tokens,
+                    &mut session.cache,
                     job.max_tokens,
                     job.temperature,
                     job.top_p,
@@ -573,9 +592,7 @@ fn execute_engine_job(
         })(),
         LoadedServerModel::Qwen35 {
             model,
-            working_state,
-            working_tokens,
-            cache,
+            session,
         } => (|| {
             let mut pre_imgs = Vec::with_capacity(job.image_urls.len());
             if !job.image_urls.is_empty() {
@@ -607,40 +624,26 @@ fn execute_engine_job(
                 }
                 (toks, cps)
             } else {
-                let mut sys = job
-                    .messages
-                    .iter()
-                    .find(|m| m.role == "system" || m.role == "developer")
-                    .map(|m| m.content.clone())
-                    .unwrap_or_default();
-                if let Some(instr) = job
-                    .response_format
-                    .as_ref()
-                    .and_then(ResponseFormat::system_instruction)
-                {
-                    if !sys.is_empty() {
-                        sys.push('\n');
-                    }
-                    sys.push_str(&instr);
+                let (prompt, _) = format_qwen_chat(
+                    &model.config.model_type,
+                    &job.messages,
+                    &job.tools,
+                    effective_thinking,
+                    job.response_format.as_ref(),
+                );
+                let mut parts = image_prompt_parts(&prompt, pre_imgs.len())?;
+                let mut tokens = tokenizer.encode(parts.next().unwrap_or_default());
+                let config = &model.config;
+                for (image, suffix) in pre_imgs.iter().zip(parts) {
+                    tokens.push(config.vision_start_token_id.unwrap_or(248053));
+                    tokens.resize(
+                        tokens.len() + image.num_merged_tokens,
+                        config.image_token_id.unwrap_or(248056),
+                    );
+                    tokens.push(config.vision_end_token_id.unwrap_or(248054));
+                    tokens.extend(tokenizer.encode(suffix));
                 }
-                let user_text = job
-                    .messages
-                    .iter()
-                    .filter(|m| m.role != "system" && m.role != "developer")
-                    .map(|m| m.content.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let sys_opt = (!sys.is_empty()).then_some(sys.as_str());
-                let (toks, _) = model
-                    .build_prompt_tokens(
-                        tokenizer,
-                        sys_opt,
-                        &user_text,
-                        &pre_imgs,
-                        effective_thinking,
-                    )
-                    .map_err(|e| e.to_string())?;
-                (toks, Vec::new())
+                (tokens, Vec::new())
             };
             if prompt_tokens.is_empty() {
                 return Err("encoded prompt is empty".into());
@@ -650,9 +653,9 @@ fn execute_engine_job(
                     &prompt_tokens,
                     &pre_imgs,
                     &checkpoint_lens,
-                    working_state,
-                    working_tokens,
-                    cache,
+                    &mut session.state,
+                    &mut session.tokens,
+                    &mut session.cache,
                     job.max_tokens,
                     job.temperature,
                     job.top_p,
@@ -667,9 +670,7 @@ fn execute_engine_job(
         LoadedServerModel::Dense {
             model,
             draft: draft_model,
-            working_kv,
-            working_tokens,
-            cache,
+            session,
         } => (|| {
             if !job.image_urls.is_empty() {
                 return Err("loaded dense model does not support image_url inputs".into());
@@ -684,11 +685,28 @@ fn execute_engine_job(
                 );
                 s
             } else {
-                let msg_refs: Vec<(&str, &str)> = job
-                    .messages
-                    .iter()
-                    .map(|m| (m.role.as_str(), m.content.as_str()))
-                    .collect();
+                let mut instruction = job
+                    .response_format
+                    .as_ref()
+                    .and_then(ResponseFormat::system_instruction)
+                    .unwrap_or_default();
+                if !job.tools.is_empty() {
+                    let tools = serde_json::to_string(&job.tools).map_err(|err| err.to_string())?;
+                    instruction.push_str("\nAvailable tools: ");
+                    instruction.push_str(&tools);
+                    instruction.push_str(
+                        "\nTo call a tool, use <tool_call>{\"name\":\"tool_name\",\"arguments\":{}}</tool_call>.",
+                    );
+                }
+                let mut msg_refs = Vec::with_capacity(job.messages.len() + 1);
+                if !instruction.is_empty() {
+                    msg_refs.push(("system", instruction.as_str()));
+                }
+                msg_refs.extend(
+                    job.messages
+                        .iter()
+                        .map(|m| (m.role.as_str(), m.content.as_str())),
+                );
                 tokenizer.format_messages(&model.config.model_type, &msg_refs)
             };
             let prompt_tokens = tokenizer.encode(&prompt_str);
@@ -728,9 +746,9 @@ fn execute_engine_job(
             } else {
                 model.generate_with_prefix_cache_controlled(
                     &prompt_tokens,
-                    working_kv,
-                    working_tokens,
-                    cache,
+                    &mut session.state,
+                    &mut session.tokens,
+                    &mut session.cache,
                     job.max_tokens,
                     job.temperature,
                     job.top_p,
@@ -748,7 +766,7 @@ fn execute_engine_job(
         let tail = decoder.flush();
         if stops.is_empty() {
             if !tail.is_empty() {
-                let _ = job.tx.send(EngineEvent::Delta(tail));
+                emit_delta(&tail);
             }
         } else {
             accumulated.push_str(&tail);
@@ -759,15 +777,30 @@ fn execute_engine_job(
                 accumulated.len()
             };
             if end_pos > emitted_len {
-                let _ = job.tx.send(EngineEvent::Delta(
-                    accumulated[emitted_len..end_pos].to_string(),
-                ));
+                emit_delta(&accumulated[emitted_len..end_pos]);
             }
         }
     }
 
     match res {
         Ok(info) => {
+            if buffer_output {
+                let initial_in_thought = model_type.starts_with("qwen4") && effective_thinking;
+                let validation = validate_output(
+                    &job,
+                    &buffered,
+                    model_type,
+                    initial_in_thought,
+                    use_json_grammar,
+                );
+                if let Err(error) = validation {
+                    let _ = job.tx.send(EngineEvent::Error(error));
+                    return;
+                }
+                if !buffered.is_empty() {
+                    let _ = job.tx.send(EngineEvent::Delta(buffered));
+                }
+            }
             let finish_reason = if stopped_by_seq || json_done.get() {
                 "stop"
             } else if info.completion_tokens >= job.max_tokens {
@@ -838,14 +871,37 @@ pub fn run_stdio(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
         };
 
         let (tx, mut rx) = mpsc::unbounded_channel::<EngineEvent>();
-        let job = build_engine_job(req, tx);
+        let job = match build_engine_job(req, tx) {
+            Ok(job) => job,
+            Err(error) => {
+                writeln!(
+                    stdout,
+                    "{}",
+                    serde_json::json!({ "ok": false, "error": error })
+                )?;
+                stdout.flush()?;
+                continue;
+            }
+        };
+        let json_output = job
+            .response_format
+            .as_ref()
+            .is_some_and(ResponseFormat::is_json);
         let initial_in_thought = model_type.starts_with("qwen4")
             && !job
                 .response_format
                 .as_ref()
                 .is_some_and(ResponseFormat::is_json)
             && job.enable_thinking;
-        execute_engine_job(&mut loaded, &tokenizer, &eos_ids, false, 5, job);
+        execute_engine_job(
+            &mut loaded,
+            &tokenizer,
+            &model_type,
+            &eos_ids,
+            false,
+            5,
+            job,
+        );
 
         let mut raw_text = String::new();
         let mut resp_json = None;
@@ -856,11 +912,12 @@ pub fn run_stdio(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
                     info,
                     mut finish_reason,
                 } => {
-                    let parsed = parse_model_output_with_thinking(
+                    let parsed = parse_completion(
                         &model_type,
                         &raw_text,
                         req_num,
                         initial_in_thought,
+                        json_output,
                     );
                     if !parsed.tool_calls.is_empty() {
                         finish_reason = "tool_calls";
@@ -946,12 +1003,20 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
                 return;
             }
         };
-        let _ = ready_tx.send(Ok((model_type, summary)));
+        let _ = ready_tx.send(Ok((model_type.clone(), summary)));
 
         while let Some(job) = job_rx.blocking_recv() {
             let err_tx = job.tx.clone();
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                execute_engine_job(&mut loaded, &tokenizer, &eos_ids, ngram, draft_k, job);
+                execute_engine_job(
+                    &mut loaded,
+                    &tokenizer,
+                    &model_type,
+                    &eos_ids,
+                    ngram,
+                    draft_k,
+                    job,
+                );
             }));
             if let Err(payload) = res {
                 let msg = if let Some(s) = payload.downcast_ref::<&str>() {
@@ -963,30 +1028,9 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
                 };
                 eprintln!("[mllm-serve] ERROR: engine worker caught panic (resetting working state): {msg}");
                 match &mut loaded {
-                    LoadedServerModel::Dense {
-                        working_kv,
-                        working_tokens,
-                        ..
-                    } => {
-                        *working_kv = None;
-                        working_tokens.clear();
-                    }
-                    LoadedServerModel::Qwen35 {
-                        working_state,
-                        working_tokens,
-                        ..
-                    } => {
-                        *working_state = None;
-                        working_tokens.clear();
-                    }
-                    LoadedServerModel::Gemma4 {
-                        working_state,
-                        working_tokens,
-                        ..
-                    } => {
-                        *working_state = None;
-                        working_tokens.clear();
-                    }
+                    LoadedServerModel::Dense { session, .. } => session.reset(),
+                    LoadedServerModel::Qwen35 { session, .. } => session.reset(),
+                    LoadedServerModel::Gemma4 { session, .. } => session.reset(),
                 }
                 let _ = err_tx.send(EngineEvent::Error(format!(
                     "internal engine error: {msg}"
@@ -1055,30 +1099,89 @@ async fn models_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse
     }))
 }
 
-fn filter_tools_by_choice(
-    tools: Vec<ToolDefinition>,
-    tool_choice: Option<&serde_json::Value>,
-) -> Vec<ToolDefinition> {
-    let Some(choice) = tool_choice else {
-        return tools;
-    };
-    if let Some(s) = choice.as_str() {
-        if s == "none" {
-            return Vec::new();
+enum ToolChoice {
+    Auto,
+    None,
+    Required,
+    Named(String),
+}
+
+impl ToolChoice {
+    fn parse(value: Option<serde_json::Value>) -> Result<Self, String> {
+        match value.as_ref() {
+            None => Ok(Self::Auto),
+            Some(value) => match value.as_str() {
+                Some("auto") => Ok(Self::Auto),
+                Some("none") => Ok(Self::None),
+                Some("required") => Ok(Self::Required),
+                _ if value.get("type").and_then(serde_json::Value::as_str) == Some("function") => {
+                    value
+                        .pointer("/function/name")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|name| !name.is_empty())
+                        .map(|name| Self::Named(name.to_owned()))
+                        .ok_or_else(|| "tool_choice requires a function name".to_owned())
+                }
+                _ => Err("invalid tool_choice".to_owned()),
+            },
         }
-        return tools;
     }
-    if let Some(fn_name) = choice
-        .get("function")
-        .and_then(|f| f.get("name"))
-        .and_then(|n| n.as_str())
-    {
-        return tools
-            .into_iter()
-            .filter(|t| t.function.name == fn_name)
-            .collect();
+
+    fn prepare(&self, tools: &mut Vec<ToolDefinition>) -> Result<(), String> {
+        match self {
+            Self::Auto => {}
+            Self::None => tools.clear(),
+            Self::Required if tools.is_empty() => {
+                return Err("tool_choice required needs at least one tool".to_owned());
+            }
+            Self::Required => {}
+            Self::Named(name) => {
+                tools.retain(|tool| tool.function.name == *name);
+                if tools.is_empty() {
+                    return Err(format!("tool_choice refers to an undefined tool: {name}"));
+                }
+            }
+        }
+        Ok(())
     }
-    tools
+
+    fn validate(&self, calls: &[ToolCall], tools: &[ToolDefinition]) -> Result<(), String> {
+        match self {
+            Self::Auto => Ok(()),
+            Self::None if calls.is_empty() => Ok(()),
+            Self::None => Err("model returned a tool call with tool_choice none".to_owned()),
+            Self::Required | Self::Named(_)
+                if !calls.is_empty()
+                    && calls.iter().all(|call| {
+                        tools
+                            .iter()
+                            .any(|tool| call.function.name == tool.function.name)
+                    }) =>
+            {
+                Ok(())
+            }
+            Self::Required | Self::Named(_) => {
+                Err("model did not satisfy the requested tool_choice".to_owned())
+            }
+        }
+    }
+}
+
+fn parse_completion(
+    model_type: &str,
+    raw: &str,
+    request_id: u64,
+    initial_in_thought: bool,
+    json_output: bool,
+) -> ParsedCompletion {
+    if json_output {
+        ParsedCompletion {
+            content: Some(raw.to_owned()),
+            ..ParsedCompletion::default()
+        }
+    } else {
+        parse_model_output_with_thinking(model_type, raw, request_id, initial_in_thought)
+    }
 }
 
 fn emit_stream_event(
@@ -1137,7 +1240,46 @@ fn emit_stream_event(
         .is_ok()
 }
 
-fn build_engine_job(req: ChatCompletionRequest, tx: mpsc::UnboundedSender<EngineEvent>) -> EngineJob {
+const IMAGE_PLACEHOLDER: &str = "<|mllm_image_slot|>";
+
+fn image_prompt_parts(
+    prompt: &str,
+    image_count: usize,
+) -> Result<std::str::Split<'_, &str>, String> {
+    let parts = prompt.split(IMAGE_PLACEHOLDER);
+    if parts.clone().count() != image_count + 1 {
+        return Err("image slots do not match the formatted chat prompt".to_owned());
+    }
+    Ok(parts)
+}
+
+fn build_engine_job(
+    req: ChatCompletionRequest,
+    tx: mpsc::UnboundedSender<EngineEvent>,
+) -> Result<EngineJob, String> {
+    let tool_choice = ToolChoice::parse(req.tool_choice)?;
+    let mut tools = req.tools;
+    tool_choice.prepare(&mut tools)?;
+    let json_output = req
+        .response_format
+        .as_ref()
+        .is_some_and(ResponseFormat::is_json);
+    if json_output && matches!(tool_choice, ToolChoice::Required | ToolChoice::Named(_)) {
+        return Err("required tool calls cannot be combined with JSON response_format".to_owned());
+    }
+    let schema = match &req.response_format {
+        Some(ResponseFormat::JsonSchema { json_schema }) => {
+            let schema = json_schema
+                .schema
+                .as_ref()
+                .ok_or_else(|| "json_schema.schema is required".to_owned())?;
+            Some(
+                jsonschema::validator_for(schema)
+                    .map_err(|err| format!("invalid JSON schema: {err}"))?,
+            )
+        }
+        _ => None,
+    };
     let mut messages = Vec::with_capacity(req.messages.len());
     let mut image_urls = Vec::new();
     for m in req.messages {
@@ -1146,16 +1288,20 @@ fn build_engine_job(req: ChatCompletionRequest, tx: mpsc::UnboundedSender<Engine
             Some(MessageContent::Text(s)) => s,
             Some(MessageContent::Parts(parts)) => {
                 let mut text_buf = String::new();
+                let mut previous_text = false;
                 for part in parts {
                     match part {
                         ContentPart::Text { text } => {
-                            if !text_buf.is_empty() {
+                            if previous_text {
                                 text_buf.push('\n');
                             }
                             text_buf.push_str(&text);
+                            previous_text = !text_buf.is_empty();
                         }
                         ContentPart::ImageUrl { image_url } => {
+                            text_buf.push_str(IMAGE_PLACEHOLDER);
                             image_urls.push(image_url.url);
+                            previous_text = false;
                         }
                     }
                 }
@@ -1179,14 +1325,34 @@ fn build_engine_job(req: ChatCompletionRequest, tx: mpsc::UnboundedSender<Engine
                 && !e.is_empty()
         }),
     };
-    let effective_tools = filter_tools_by_choice(req.tools, req.tool_choice.as_ref());
+    if matches!(tool_choice, ToolChoice::Required | ToolChoice::Named(_)) {
+        let instruction = "You must call one of the supplied tools in your response.";
+        match messages.first_mut() {
+            Some(message) if matches!(message.role.as_str(), "system" | "developer") => {
+                message.content.push('\n');
+                message.content.push_str(instruction);
+            }
+            _ => messages.insert(
+                0,
+                ChatMsg {
+                    role: "system".to_owned(),
+                    content: instruction.to_owned(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    name: None,
+                },
+            ),
+        }
+    }
     let stops = req.stop.map(StopSpec::into_vec).unwrap_or_default();
     let max_tokens = req.max_completion_tokens.unwrap_or(req.max_tokens);
 
-    EngineJob {
+    Ok(EngineJob {
         messages,
         image_urls,
-        tools: effective_tools,
+        tools,
+        tool_choice,
+        schema,
         response_format: req.response_format,
         stops,
         enable_thinking,
@@ -1195,7 +1361,7 @@ fn build_engine_job(req: ChatCompletionRequest, tx: mpsc::UnboundedSender<Engine
         top_p: req.top_p,
         seed: req.seed,
         tx,
-    }
+    })
 }
 
 async fn chat_completions_handler(
@@ -1211,7 +1377,20 @@ async fn chat_completions_handler(
     let enqueued_at = Instant::now();
 
     let (tx, mut rx) = mpsc::unbounded_channel::<EngineEvent>();
-    let job = build_engine_job(req, tx);
+    let job = match build_engine_job(req, tx) {
+        Ok(job) => job,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": { "message": error } })),
+            )
+                .into_response();
+        }
+    };
+    let json_output = job
+        .response_format
+        .as_ref()
+        .is_some_and(ResponseFormat::is_json);
     let initial_in_thought = model_type.starts_with("qwen4")
         && !job
             .response_format
@@ -1238,7 +1417,12 @@ async fn chat_completions_handler(
                 match ev {
                     EngineEvent::Delta(piece) => {
                         let mut alive = true;
-                        for sev in parser.push(&piece) {
+                        let events = if json_output {
+                            vec![StreamEvent::Content(piece)]
+                        } else {
+                            parser.push(&piece)
+                        };
+                        for sev in events {
                             if !emit_stream_event(
                                 sev,
                                 &req_id,
@@ -1340,11 +1524,12 @@ async fn chat_completions_handler(
                     info,
                     mut finish_reason,
                 } => {
-                    let parsed = parse_model_output_with_thinking(
+                    let parsed = parse_completion(
                         &model_type,
                         &raw_text,
                         req_num,
                         initial_in_thought,
+                        json_output,
                     );
                     if !parsed.tool_calls.is_empty() {
                         finish_reason = "tool_calls";
@@ -1405,5 +1590,93 @@ async fn chat_completions_handler(
             Json(serde_json::json!({ "error": { "message": "engine worker terminated unexpectedly" } })),
         )
             .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn job(request: Value) -> Result<EngineJob, String> {
+        let (tx, _) = mpsc::unbounded_channel();
+        build_engine_job(serde_json::from_value(request).unwrap(), tx)
+    }
+
+    #[test]
+    fn structured_output_rejects_missing_or_invalid_properties() {
+        let job = job(json!({
+            "messages": [],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "result",
+                    "schema": {
+                        "type": "object",
+                        "required": ["count"],
+                        "properties": {"count": {"type": "integer"}}
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let validate = |raw| validate_output(&job, raw, "qwen4_moe", false, true);
+        assert!(validate(r#"{"count": 1}"#).is_ok());
+        assert!(validate(r#"{"count":"one"}"#).is_err());
+        assert!(validate("{}").is_err());
+        assert!(validate(r#"{"count":1"#).is_err());
+    }
+
+    #[test]
+    fn required_and_named_tool_choices_validate_the_completion() {
+        let mut request = json!({
+            "messages": [],
+            "tools": [
+                {"type":"function", "function":{"name":"first"}},
+                {"type":"function", "function":{"name":"second"}}
+            ],
+            "tool_choice": "required"
+        });
+        let required = job(request.clone()).unwrap();
+        let first = r#"<tool_call>{"name":"first","arguments":{}}</tool_call>"#;
+        let second = r#"<tool_call>{"name":"second","arguments":{}}</tool_call>"#;
+        let validate = |job, raw| validate_output(job, raw, "qwen3_5", false, false);
+        assert!(validate(&required, "A plain answer.").is_err());
+        assert!(validate(&required, first).is_ok());
+
+        request["tool_choice"] = json!({"type":"function", "function":{"name":"second"}});
+        let named = job(request).unwrap();
+        assert_eq!(named.tools.len(), 1);
+        assert!(validate(&named, first).is_err());
+        assert!(validate(&named, second).is_ok());
+    }
+
+    #[test]
+    fn vision_slots_preserve_chat_roles_and_part_order() {
+        let job = job(json!({
+            "messages": [
+                {"role":"user","content":[
+                    {"type":"text","text":"before first"},
+                    {"type":"image_url","image_url":{"url":"first"}},
+                    {"type":"text","text":"after first"}
+                ]},
+                {"role":"assistant","content":"prior answer"},
+                {"role":"user","content":[
+                    {"type":"text","text":"before second"},
+                    {"type":"image_url","image_url":{"url":"second"}}
+                ]}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(job.image_urls, ["first", "second"]);
+        let gemma = format_gemma4_chat(&job.messages, &[], false, None);
+        let (qwen, _) = format_qwen_chat("qwen4_moe", &job.messages, &[], false, None);
+        for prompt in [gemma, qwen] {
+            let parts: Vec<_> = image_prompt_parts(&prompt, 2).unwrap().collect();
+            assert!(parts[0].ends_with("before first"));
+            assert!(parts[1].starts_with("after first"));
+            assert!(parts[1].contains("prior answer"));
+            assert!(parts[1].ends_with("before second"));
+        }
     }
 }

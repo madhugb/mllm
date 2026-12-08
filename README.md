@@ -92,7 +92,7 @@ All numbers below were measured on an **Apple Mac mini M5 Pro (20-core GPU, 64 G
 ## Requirements
 
 - **Apple Silicon Mac** (M1–M5; Metal 4 kernels are enabled automatically when built with the Metal 4 SDK, with standard Metal fallbacks for older chips/SDKs).
-- **Rust 1.85+** (Edition 2024).
+- **Rust 1.88+** (Edition 2024).
 - **Xcode Command Line Tools** (`xcrun metal` / `xcrun metallib` to compile `mllm.metal` into an embedded `.metallib` at build time).
 
 ---
@@ -153,6 +153,8 @@ Start the local HTTP/SSE server:
 - `POST /v1/chat/completions` — streaming SSE (`stream: true`) and non-streaming, supporting `tools`, `tool_choice`, `response_format` (`json_object` / `json_schema`), `stop`, `enable_thinking`, `reasoning_effort`, and multimodal `image_url`.
 - `GET /v1/models` — active model metadata.
 - `GET /health` — liveness & GPU worker health check (`503` if worker is unavailable).
+
+For `json_schema`, the server validates the generated JSON against the supplied schema. For required or named tool choices, it checks that the model called an allowed tool. These requests buffer generation before sending SSE content and return an error if validation fails.
 
 ### Quick `curl` Test
 
