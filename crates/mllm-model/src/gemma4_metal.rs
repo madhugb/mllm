@@ -439,6 +439,50 @@ impl PrefixSnapshot for Gemma4KvSnapshot {
     fn byte_len(&self) -> usize {
         self.bytes
     }
+
+    fn write_snapshot(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
+        use crate::prefix_cache::{write_u16_slice, write_u8, write_usize};
+        write_usize(w, self.seq_len)?;
+        write_usize(w, self.bytes)?;
+        write_usize(w, self.layers.len())?;
+        for layer in &self.layers {
+            match layer {
+                Some((k, v, n_kv_heads, head_dim)) => {
+                    write_u8(w, 1)?;
+                    write_usize(w, *n_kv_heads)?;
+                    write_usize(w, *head_dim)?;
+                    write_u16_slice(w, k)?;
+                    write_u16_slice(w, v)?;
+                }
+                None => write_u8(w, 0)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn read_snapshot(data: &[u8]) -> std::io::Result<Self> {
+        let mut r = crate::prefix_cache::BinReader::new(data);
+        let seq_len = r.read_usize()?;
+        let bytes = r.read_usize()?;
+        let n_layers = r.read_usize()?;
+        let mut layers = Vec::with_capacity(n_layers);
+        for _ in 0..n_layers {
+            if r.read_u8()? == 1 {
+                let n_kv_heads = r.read_usize()?;
+                let head_dim = r.read_usize()?;
+                let k = r.read_u16_vec()?;
+                let v = r.read_u16_vec()?;
+                layers.push(Some((k, v, n_kv_heads, head_dim)));
+            } else {
+                layers.push(None);
+            }
+        }
+        Ok(Self {
+            layers,
+            seq_len,
+            bytes,
+        })
+    }
 }
 
 pub struct Gemma4MetalState {
@@ -1172,6 +1216,10 @@ impl Gemma4MetalModel {
 
     pub fn recommended_max_working_set_gb(&self) -> f64 {
         crate::metal_common::recommended_max_working_set_gb(&self.ctx)
+    }
+
+    pub fn memory_budget(&self) -> mllm_core::MemoryBudgetSnapshot {
+        self.ctx.memory_budget()
     }
 
     pub fn has_vision(&self) -> bool {

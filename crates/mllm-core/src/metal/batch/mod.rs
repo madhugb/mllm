@@ -13,10 +13,13 @@ use super::context::{InFlightCmd, MetalContext, check_cmd_buf_status};
 mod attention;
 mod deltanet;
 mod gemma4_vis;
+mod kv_quant;
 mod linear;
 mod linear_fused;
 mod moe;
 mod norm_rope;
+
+pub use kv_quant::KvQuantMode;
 
 pub struct MetalBatch<'a> {
     pub(super) ctx: &'a MetalContext,

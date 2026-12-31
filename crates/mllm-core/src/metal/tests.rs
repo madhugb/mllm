@@ -2691,3 +2691,129 @@ fn bench_mtp_verify_breakdown() {
         println!();
     }
 }
+
+#[test]
+fn test_metal_vs_cpu_kv_quant_q8_and_q4_sdpa_parity() {
+    let ctx = MetalContext::new().expect("MetalContext::new");
+
+    let n_heads = 8usize;
+    let n_kv_heads = 2usize;
+    let head_dim = 128usize;
+    let max_seq_len = 64usize;
+    let seq_len = 41usize;
+    let groups_per_vec = head_dim / 32;
+
+    // Deterministic smooth K, V, and Q tensors.
+    let kv_elems = n_kv_heads * max_seq_len * head_dim;
+    let mut k_f32 = vec![0.0f32; kv_elems];
+    let mut v_f32 = vec![0.0f32; kv_elems];
+    for kh in 0..n_kv_heads {
+        for t in 0..seq_len {
+            for d in 0..head_dim {
+                let idx = (kh * max_seq_len + t) * head_dim + d;
+                k_f32[idx] = ((kh * 31 + t * 17 + d * 7) as f32 * 0.13).sin() * 0.75;
+                v_f32[idx] = ((kh * 19 + t * 23 + d * 11) as f32 * 0.11).cos() * 0.65;
+            }
+        }
+    }
+    let q_f32: Vec<f32> = (0..n_heads * head_dim)
+        .map(|i| (i as f32 * 0.19).sin() * 0.5)
+        .collect();
+
+    let k_buf = ctx.from_f16_of_f32_slice(&k_f32).unwrap();
+    let v_buf = ctx.from_f16_of_f32_slice(&v_f32).unwrap();
+    let q_buf = ctx.from_f16_of_f32_slice(&q_f32).unwrap();
+
+    // --- 1. Q8_0 quantize -> dequantize + fused sdpa_decode_kv_q8_0 ---
+    let k_q8 = ctx.alloc_tracked_bytes(kv_elems).unwrap();
+    let k_q8_s = ctx.alloc_f16(n_kv_heads * max_seq_len * groups_per_vec).unwrap();
+    let v_q8 = ctx.alloc_tracked_bytes(kv_elems).unwrap();
+    let v_q8_s = ctx.alloc_f16(n_kv_heads * max_seq_len * groups_per_vec).unwrap();
+    let k_dq8 = ctx.alloc_f16(kv_elems).unwrap();
+    let v_dq8 = ctx.alloc_f16(kv_elems).unwrap();
+    let out_q8 = ctx.alloc_f16(n_heads * head_dim).unwrap();
+
+    let batch = ctx.begin_batch().unwrap();
+    batch.encode_kv_quantize_q8(&k_buf, &k_q8, &k_q8_s, n_kv_heads, max_seq_len, head_dim, 0, seq_len);
+    batch.encode_kv_quantize_q8(&v_buf, &v_q8, &v_q8_s, n_kv_heads, max_seq_len, head_dim, 0, seq_len);
+    batch.barrier();
+    batch.encode_kv_dequantize_q8(&k_q8, &k_q8_s, &k_dq8, n_kv_heads, max_seq_len, head_dim, 0, seq_len);
+    batch.encode_kv_dequantize_q8(&v_q8, &v_q8_s, &v_dq8, n_kv_heads, max_seq_len, head_dim, 0, seq_len);
+    batch.encode_sdpa_decode_kv_q8(
+        &q_buf, &k_q8, &k_q8_s, &v_q8, &v_q8_s, &out_q8,
+        n_heads, n_kv_heads, head_dim, seq_len - 1, max_seq_len,
+    );
+    batch.commit_and_wait();
+
+    let k_dq8_f32: Vec<f32> = k_dq8.as_u16_slice().iter().map(|&b| f16::from_bits(b).to_f32()).collect();
+    let v_dq8_f32: Vec<f32> = v_dq8.as_u16_slice().iter().map(|&b| f16::from_bits(b).to_f32()).collect();
+    let mut max_q8_rt_err = 0.0f32;
+    for kh in 0..n_kv_heads {
+        for t in 0..seq_len {
+            for d in 0..head_dim {
+                let idx = (kh * max_seq_len + t) * head_dim + d;
+                max_q8_rt_err = max_q8_rt_err.max((k_dq8_f32[idx] - k_f32[idx]).abs());
+            }
+        }
+    }
+    assert!(max_q8_rt_err < 1e-2, "Q8 KV roundtrip error too high: {max_q8_rt_err}");
+
+    let mut cpu_q8_out = vec![0.0f32; n_heads * head_dim];
+    cpu_ops::sdpa_causal(
+        &q_f32, &k_dq8_f32, &v_dq8_f32,
+        n_heads, n_kv_heads, head_dim, seq_len - 1, 1, max_seq_len, &mut cpu_q8_out,
+    )
+    .unwrap();
+    let gpu_q8_out: Vec<f32> = out_q8.as_u16_slice().iter().map(|&b| f16::from_bits(b).to_f32()).collect();
+    let max_q8_sdpa_err = gpu_q8_out
+        .iter()
+        .zip(&cpu_q8_out)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_q8_sdpa_err < 1e-3,
+        "Q8 fused SDPA vs CPU dequant SDPA parity failed: {max_q8_sdpa_err}"
+    );
+
+    // --- 2. Q4_0 quantize -> dequantize + fused sdpa_decode_kv_q4_0 ---
+    let k_q4 = ctx.alloc_tracked_bytes(kv_elems / 2).unwrap();
+    let k_q4_s = ctx.alloc_f16(n_kv_heads * max_seq_len * groups_per_vec).unwrap();
+    let k_q4_b = ctx.alloc_f16(n_kv_heads * max_seq_len * groups_per_vec).unwrap();
+    let v_q4 = ctx.alloc_tracked_bytes(kv_elems / 2).unwrap();
+    let v_q4_s = ctx.alloc_f16(n_kv_heads * max_seq_len * groups_per_vec).unwrap();
+    let v_q4_b = ctx.alloc_f16(n_kv_heads * max_seq_len * groups_per_vec).unwrap();
+    let k_dq4 = ctx.alloc_f16(kv_elems).unwrap();
+    let v_dq4 = ctx.alloc_f16(kv_elems).unwrap();
+    let out_q4 = ctx.alloc_f16(n_heads * head_dim).unwrap();
+
+    let batch = ctx.begin_batch().unwrap();
+    batch.encode_kv_quantize_q4(&k_buf, &k_q4, &k_q4_s, &k_q4_b, n_kv_heads, max_seq_len, head_dim, 0, seq_len);
+    batch.encode_kv_quantize_q4(&v_buf, &v_q4, &v_q4_s, &v_q4_b, n_kv_heads, max_seq_len, head_dim, 0, seq_len);
+    batch.barrier();
+    batch.encode_kv_dequantize_q4(&k_q4, &k_q4_s, &k_q4_b, &k_dq4, n_kv_heads, max_seq_len, head_dim, 0, seq_len);
+    batch.encode_kv_dequantize_q4(&v_q4, &v_q4_s, &v_q4_b, &v_dq4, n_kv_heads, max_seq_len, head_dim, 0, seq_len);
+    batch.encode_sdpa_decode_kv_q4(
+        &q_buf, &k_q4, &k_q4_s, &k_q4_b, &v_q4, &v_q4_s, &v_q4_b, &out_q4,
+        n_heads, n_kv_heads, head_dim, seq_len - 1, max_seq_len,
+    );
+    batch.commit_and_wait();
+
+    let k_dq4_f32: Vec<f32> = k_dq4.as_u16_slice().iter().map(|&b| f16::from_bits(b).to_f32()).collect();
+    let v_dq4_f32: Vec<f32> = v_dq4.as_u16_slice().iter().map(|&b| f16::from_bits(b).to_f32()).collect();
+    let mut cpu_q4_out = vec![0.0f32; n_heads * head_dim];
+    cpu_ops::sdpa_causal(
+        &q_f32, &k_dq4_f32, &v_dq4_f32,
+        n_heads, n_kv_heads, head_dim, seq_len - 1, 1, max_seq_len, &mut cpu_q4_out,
+    )
+    .unwrap();
+    let gpu_q4_out: Vec<f32> = out_q4.as_u16_slice().iter().map(|&b| f16::from_bits(b).to_f32()).collect();
+    let max_q4_sdpa_err = gpu_q4_out
+        .iter()
+        .zip(&cpu_q4_out)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_q4_sdpa_err < 1e-3,
+        "Q4 fused SDPA vs CPU dequant SDPA parity failed: {max_q4_sdpa_err}"
+    );
+}

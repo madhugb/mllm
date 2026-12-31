@@ -208,11 +208,17 @@ struct WorkingSession<State, Snapshot: PrefixSnapshot> {
 }
 
 impl<State, Snapshot: PrefixSnapshot> WorkingSession<State, Snapshot> {
-    fn new(cache_bytes: usize) -> Self {
+    fn new(cache_bytes: usize, disk_dir: Option<&PathBuf>, model_key: &str) -> Self {
+        let cache = match disk_dir {
+            Some(dir) if cache_bytes > 0 => {
+                PrefixCache::with_disk_dir(cache_bytes, dir.clone(), model_key.to_string())
+            }
+            _ => PrefixCache::new(cache_bytes),
+        };
         Self {
             state: None,
             tokens: Vec::new(),
-            cache: PrefixCache::new(cache_bytes),
+            cache,
         }
     }
 
@@ -236,6 +242,92 @@ enum LoadedServerModel {
         model: Gemma4MetalModel,
         session: WorkingSession<Gemma4MetalState, Gemma4KvSnapshot>,
     },
+}
+
+impl LoadedServerModel {
+    fn memory_budget(&self) -> mllm_core::MemoryBudgetSnapshot {
+        match self {
+            Self::Dense { model, .. } => model.memory_budget(),
+            Self::Qwen35 { model, .. } => model.memory_budget(),
+            Self::Gemma4 { model, .. } => model.memory_budget(),
+        }
+    }
+
+    /// Proactively trims or clears the prefix cache when Apple unified memory pressure
+    /// rises above Warning/Critical thresholds.
+    fn enforce_memory_pressure(&mut self) -> mllm_core::MemoryBudgetSnapshot {
+        let budget = self.memory_budget();
+        let evict_target = match budget.pressure {
+            mllm_core::MemoryPressureLevel::Normal => return budget,
+            mllm_core::MemoryPressureLevel::Warning => Some(0.5_f64),
+            mllm_core::MemoryPressureLevel::Critical => Some(0.0_f64),
+        };
+        if let Some(frac) = evict_target {
+            let freed = match self {
+                Self::Dense { session, .. } => {
+                    let target = (session.cache.stats().max_bytes as f64 * frac) as usize;
+                    session.cache.evict_to_bytes(target)
+                }
+                Self::Qwen35 { session, .. } => {
+                    let target = (session.cache.stats().max_bytes as f64 * frac) as usize;
+                    session.cache.evict_to_bytes(target)
+                }
+                Self::Gemma4 { session, .. } => {
+                    let target = (session.cache.stats().max_bytes as f64 * frac) as usize;
+                    session.cache.evict_to_bytes(target)
+                }
+            };
+            if freed > 0 {
+                eprintln!(
+                    "[mllm-serve] memory pressure {:?} ({:.1}% Metal working set) — evicted {:.1} MB from prefix cache",
+                    budget.pressure,
+                    budget.metal_utilization_pct(),
+                    freed as f64 / (1024.0 * 1024.0)
+                );
+            }
+        }
+        budget
+    }
+
+    /// Snapshots the active working session into the prefix cache when `--prefix-cache-dir`
+    /// is enabled so restarts resume warm with zero race conditions.
+    fn persist_active_session_if_disk_backed(&mut self) {
+        match self {
+            Self::Dense { session, .. } => {
+                if session.cache.is_disk_backed()
+                    && !session.tokens.is_empty()
+                    && !session.cache.contains_exact(&session.tokens)
+                    && let Some(ref st) = session.state
+                {
+                    let snap = st.snapshot();
+                    let toks = session.tokens.clone();
+                    session.cache.insert(toks, snap);
+                }
+            }
+            Self::Gemma4 { session, .. } => {
+                if session.cache.is_disk_backed()
+                    && !session.tokens.is_empty()
+                    && !session.cache.contains_exact(&session.tokens)
+                    && let Some(ref st) = session.state
+                {
+                    let snap = st.snapshot();
+                    let toks = session.tokens.clone();
+                    session.cache.insert(toks, snap);
+                }
+            }
+            Self::Qwen35 { session, .. } => {
+                if session.cache.is_disk_backed()
+                    && !session.tokens.is_empty()
+                    && !session.cache.contains_exact(&session.tokens)
+                    && let Some(ref st) = session.state
+                {
+                    let snap = st.snapshot();
+                    let toks = session.tokens.clone();
+                    session.cache.insert(toks, snap);
+                }
+            }
+        }
+    }
 }
 
 fn decode_gemma4_image_url(
@@ -277,6 +369,7 @@ fn decode_image_url(
 
 pub(crate) struct AppState {
     pub(crate) active_model: Arc<std::sync::RwLock<(String, String)>>,
+    pub(crate) last_memory: Arc<std::sync::RwLock<Option<mllm_core::MemoryBudgetSnapshot>>>,
     pub(crate) job_tx: mpsc::UnboundedSender<EngineJob>,
 }
 
@@ -297,6 +390,7 @@ pub struct ServerConfig {
     pub host: String,
     pub port: u16,
     pub prefix_cache_mb: usize,
+    pub prefix_cache_dir: Option<PathBuf>,
 }
 
 pub(crate) fn unix_timestamp() -> u64 {
@@ -333,13 +427,28 @@ fn load_server_model(
     ngram: bool,
     draft_k: usize,
     prefix_cache_bytes: usize,
+    prefix_cache_dir: Option<&PathBuf>,
 ) -> std::result::Result<(LoadedServerModel, BpeTokenizer, Vec<u32>, String, String), String> {
     let t0 = Instant::now();
     let tokenizer = BpeTokenizer::from_dir(model_dir).map_err(|e| e.to_string())?;
     let config = ModelConfig::from_dir(model_dir).map_err(|e| e.to_string())?;
     let backend = MetalBackend::for_config(&config);
+    let model_key = format!(
+        "{}_{}_L{}_H{}",
+        model_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("model"),
+        config.model_type,
+        config.num_hidden_layers,
+        config.hidden_size
+    );
     let cache_desc = if prefix_cache_bytes > 0 {
-        format!("{} MB LRU", prefix_cache_bytes / (1024 * 1024))
+        if let Some(dir) = prefix_cache_dir {
+            format!("{} MB LRU + SSD({})", prefix_cache_bytes / (1024 * 1024), dir.display())
+        } else {
+            format!("{} MB LRU", prefix_cache_bytes / (1024 * 1024))
+        }
     } else {
         "off".to_string()
     };
@@ -360,7 +469,7 @@ fn load_server_model(
             Ok((
                 LoadedServerModel::Gemma4 {
                     model,
-                    session: WorkingSession::new(prefix_cache_bytes),
+                    session: WorkingSession::new(prefix_cache_bytes, prefix_cache_dir, &model_key),
                 },
                 tokenizer,
                 eos_ids,
@@ -385,7 +494,7 @@ fn load_server_model(
             Ok((
                 LoadedServerModel::Qwen35 {
                     model,
-                    session: WorkingSession::new(prefix_cache_bytes),
+                    session: WorkingSession::new(prefix_cache_bytes, prefix_cache_dir, &model_key),
                 },
                 tokenizer,
                 eos_ids,
@@ -421,7 +530,7 @@ fn load_server_model(
                 LoadedServerModel::Dense {
                     model,
                     draft,
-                    session: WorkingSession::new(prefix_cache_bytes),
+                    session: WorkingSession::new(prefix_cache_bytes, prefix_cache_dir, &model_key),
                 },
                 tokenizer,
                 eos_ids,
@@ -839,6 +948,7 @@ fn execute_engine_job(
                 use_json_grammar,
                 effective_thinking,
             );
+            loaded.persist_active_session_if_disk_backed();
             let _ = job.tx.send(EngineEvent::Done {
                 info,
                 finish_reason,
@@ -855,9 +965,15 @@ fn execute_engine_job(
 /// `ChatCompletionRequest` objects with prefix caching, and releases GPU memory on EOF.
 pub fn run_stdio(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
     let prefix_cache_bytes = cfg.prefix_cache_mb.saturating_mul(1024 * 1024);
-    let (mut loaded, tokenizer, eos_ids, model_type, summary) =
-        load_server_model(&cfg.model_dir, None, false, 5, prefix_cache_bytes)
-            .map_err(|e| format!("failed to load model: {e}"))?;
+    let (mut loaded, tokenizer, eos_ids, model_type, summary) = load_server_model(
+        &cfg.model_dir,
+        None,
+        false,
+        5,
+        prefix_cache_bytes,
+        cfg.prefix_cache_dir.as_ref(),
+    )
+    .map_err(|e| format!("failed to load model: {e}"))?;
     eprintln!("[mllm-stdio] {summary}");
 
     let stdin = std::io::stdin();
@@ -996,8 +1112,12 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
     let ngram = cfg.ngram;
     let draft_k = cfg.draft_k;
     let prefix_cache_bytes = cfg.prefix_cache_mb.saturating_mul(1024 * 1024);
+    let prefix_cache_dir = cfg.prefix_cache_dir.clone();
     let active_model_shared = Arc::new(std::sync::RwLock::new((model_id.clone(), String::new())));
     let active_model_worker = Arc::clone(&active_model_shared);
+    let last_memory_shared: Arc<std::sync::RwLock<Option<mllm_core::MemoryBudgetSnapshot>>> =
+        Arc::new(std::sync::RwLock::new(None));
+    let last_memory_worker = Arc::clone(&last_memory_shared);
 
     // Dedicated Metal GPU worker thread (keeps !Send Metal handles owned cleanly on one thread).
     std::thread::spawn(move || {
@@ -1007,6 +1127,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
             ngram,
             draft_k,
             prefix_cache_bytes,
+            prefix_cache_dir.as_ref(),
         );
 
         let (loaded_init, mut tokenizer, mut eos_ids, mut model_type, summary) = match init {
@@ -1021,6 +1142,11 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
         let mut active_id = model_id.clone();
         if let Ok(mut guard) = active_model_worker.write() {
             *guard = (active_id.clone(), model_type.clone());
+        }
+        if let Some(ref l) = loaded
+            && let Ok(mut mguard) = last_memory_worker.write()
+        {
+            *mguard = Some(l.memory_budget());
         }
         let _ = ready_tx.send(Ok((model_type.clone(), summary)));
 
@@ -1043,9 +1169,20 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
                         req_model,
                         target_dir.display()
                     );
+                    // Persist current session to SSD (if enabled) before freeing GPU memory.
+                    if let Some(ref mut prev) = loaded {
+                        prev.persist_active_session_if_disk_backed();
+                    }
                     // Drop the previous model first to free unified GPU memory before loading.
                     loaded = None;
-                    match load_server_model(&target_dir, None, ngram, draft_k, prefix_cache_bytes) {
+                    match load_server_model(
+                        &target_dir,
+                        None,
+                        ngram,
+                        draft_k,
+                        prefix_cache_bytes,
+                        prefix_cache_dir.as_ref(),
+                    ) {
                         Ok((new_loaded, new_tok, new_eos, new_type, new_summary)) => {
                             eprintln!("[mllm-serve] hot-swap ready: {new_summary}");
                             loaded = Some(new_loaded);
@@ -1066,7 +1203,14 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
                             )));
                             // Reload previous model so subsequent requests keep working.
                             if let Ok((old_loaded, old_tok, old_eos, old_type, _)) =
-                                load_server_model(&active_dir, None, ngram, draft_k, prefix_cache_bytes)
+                                load_server_model(
+                                    &active_dir,
+                                    None,
+                                    ngram,
+                                    draft_k,
+                                    prefix_cache_bytes,
+                                    prefix_cache_dir.as_ref(),
+                                )
                             {
                                 loaded = Some(old_loaded);
                                 tokenizer = old_tok;
@@ -1083,6 +1227,11 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
                 let _ = err_tx.send(EngineEvent::Error("no model loaded in worker".to_string()));
                 continue;
             };
+
+            let mem_snap = active_loaded.enforce_memory_pressure();
+            if let Ok(mut mguard) = last_memory_worker.write() {
+                *mguard = Some(mem_snap);
+            }
 
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 execute_engine_job(
@@ -1130,6 +1279,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
 
         let state = Arc::new(AppState {
             active_model: active_model_shared,
+            last_memory: last_memory_shared,
             job_tx,
         });
 
@@ -1171,6 +1321,25 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
             Json(serde_json::json!({ "status": "unhealthy", "error": "engine worker unavailable" })),
         )
             .into_response();
+    }
+    let mem = state.last_memory.read().ok().and_then(|g| *g);
+    if let Some(m) = mem {
+        let pressure = match m.pressure {
+            mllm_core::MemoryPressureLevel::Normal => "normal",
+            mllm_core::MemoryPressureLevel::Warning => "warning",
+            mllm_core::MemoryPressureLevel::Critical => "critical",
+        };
+        return Json(serde_json::json!({
+            "status": "ok",
+            "memory": {
+                "pressure": pressure,
+                "metal_allocated_gb": (m.metal_allocated_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+                "metal_recommended_max_gb": (m.metal_recommended_max_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+                "metal_utilization_pct": m.metal_utilization_pct(),
+                "proc_available_mb": (m.proc_available_bytes as f64) / (1024.0 * 1024.0),
+            }
+        }))
+        .into_response();
     }
     Json(serde_json::json!({ "status": "ok" })).into_response()
 }

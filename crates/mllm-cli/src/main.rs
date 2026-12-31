@@ -194,6 +194,10 @@ enum Commands {
         /// Automatic Prefix Cache memory budget in MB (0 disables prefix caching)
         #[arg(long, default_value_t = 2048)]
         prefix_cache_mb: usize,
+
+        /// Optional SSD directory to persist prefix cache snapshots across restarts (mmap reload)
+        #[arg(long)]
+        prefix_cache_dir: Option<PathBuf>,
     },
 
     /// Zero-socket offline JSON-lines stdin/stdout chat engine (Metal)
@@ -204,6 +208,10 @@ enum Commands {
         /// Automatic Prefix Cache memory budget in MB (0 disables prefix caching)
         #[arg(long, default_value_t = 1024)]
         prefix_cache_mb: usize,
+
+        /// Optional SSD directory to persist prefix cache snapshots across restarts (mmap reload)
+        #[arg(long)]
+        prefix_cache_dir: Option<PathBuf>,
     },
 
     /// Benchmark prefill & decode tok/s and achieved memory bandwidth (GB/s)
@@ -735,6 +743,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             host,
             port,
             prefix_cache_mb,
+            prefix_cache_dir,
         } => {
             #[cfg(not(target_os = "macos"))]
             return Err("mllm serve requires macOS Metal in v0.1".into());
@@ -754,6 +763,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     host,
                     port,
                     prefix_cache_mb,
+                    prefix_cache_dir,
                 })?;
             }
         }
@@ -761,6 +771,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Stdio {
             model,
             prefix_cache_mb,
+            prefix_cache_dir,
         } => {
             #[cfg(not(target_os = "macos"))]
             return Err("mllm stdio requires macOS Metal in v0.1".into());
@@ -776,6 +787,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     host: String::new(),
                     port: 0,
                     prefix_cache_mb,
+                    prefix_cache_dir,
                 })?;
             }
         }

@@ -158,8 +158,11 @@ Start the local HTTP/SSE server:
 ./target/release/mllm serve qwen4:35b \
   --host 127.0.0.1 \
   --port 8000 \
-  --prefix-cache-mb 2048
+  --prefix-cache-mb 2048 \
+  --prefix-cache-dir ~/.cache/mllm/prefix_cache
 ```
+
+Passing `--prefix-cache-dir` persists hybrid prefix cache snapshots (KV + DeltaNet SSM/conv + QSA + MTP) to SSD with content-addressed `mmap` reload so server restarts resume warm.
 
 **Endpoints:**
 - `POST /v1/chat/completions` — OpenAI Chat Completions (streaming SSE and non-streaming), supporting `tools`, `tool_choice`, `response_format` (`json_object` / `json_schema`), `stop`, `enable_thinking`, `reasoning_effort`, multimodal `image_url`, and `prompt_tokens_details.cached_tokens`.
@@ -278,7 +281,6 @@ For deep dives into kernel design, memory ceilings, and inference concepts, see 
 - **Apple Silicon / Metal only** for GPU acceleration (CPU backend exists primarily for small tests and parity checks).
 - **Single-stream GPU worker** (optimized for low-latency personal coding agents & local apps; no multi-tenant continuous batching yet).
 - **MLX Safetensors format** (no GGUF loader yet).
-- **In-RAM LRU prefix cache** (SSD-backed KV cache persistence is not implemented yet).
 
 ---
 

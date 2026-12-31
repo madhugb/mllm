@@ -8,7 +8,7 @@ mod pipelines;
 #[cfg(test)]
 mod tests;
 
-pub use batch::MetalBatch;
+pub use batch::{KvQuantMode, MetalBatch};
 pub use buffer::{
     MetalBuffer, MetalStackedMoeWeights, MetalWeightMatrix, packed_q4_g64_row_bytes,
 };

@@ -57,6 +57,158 @@ impl PrefixSnapshot for Qwen35StateSnapshot {
     fn byte_len(&self) -> usize {
         self.bytes
     }
+
+    fn write_snapshot(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
+        use crate::prefix_cache::{
+            write_f32_slice, write_i32, write_u16_slice, write_u32_slice, write_u8, write_usize,
+        };
+        write_usize(w, self.seq_len)?;
+        write_i32(w, self.rope_delta)?;
+        write_usize(w, self.mtp_seq_len)?;
+        write_usize(w, self.bytes)?;
+
+        write_usize(w, self.full_kv.len())?;
+        for slot in &self.full_kv {
+            match slot {
+                Some((k, v)) => {
+                    write_u8(w, 1)?;
+                    write_u16_slice(w, k)?;
+                    write_u16_slice(w, v)?;
+                }
+                None => write_u8(w, 0)?,
+            }
+        }
+        write_usize(w, self.idx_kv.len())?;
+        for slot in &self.idx_kv {
+            match slot {
+                Some((k, v)) => {
+                    write_u8(w, 1)?;
+                    write_u16_slice(w, k)?;
+                    write_u16_slice(w, v)?;
+                }
+                None => write_u8(w, 0)?,
+            }
+        }
+        write_usize(w, self.linear_state.len())?;
+        for slot in &self.linear_state {
+            match slot {
+                Some((conv, ssm)) => {
+                    write_u8(w, 1)?;
+                    write_u16_slice(w, conv)?;
+                    write_f32_slice(w, ssm)?;
+                }
+                None => write_u8(w, 0)?,
+            }
+        }
+        write_usize(w, self.ple_state.len())?;
+        for slot in &self.ple_state {
+            match slot {
+                Some((conv, prev)) => {
+                    write_u8(w, 1)?;
+                    write_u16_slice(w, conv)?;
+                    write_u32_slice(w, prev)?;
+                }
+                None => write_u8(w, 0)?,
+            }
+        }
+        match &self.mtp_kv {
+            Some((k, v)) => {
+                write_u8(w, 1)?;
+                write_u16_slice(w, k)?;
+                write_u16_slice(w, v)?;
+            }
+            None => write_u8(w, 0)?,
+        }
+        match &self.mtp_idx_kv {
+            Some((k, v)) => {
+                write_u8(w, 1)?;
+                write_u16_slice(w, k)?;
+                write_u16_slice(w, v)?;
+            }
+            None => write_u8(w, 0)?,
+        }
+        match &self.last_trunk_hyper {
+            Some(h) => {
+                write_u8(w, 1)?;
+                write_u16_slice(w, h)?;
+            }
+            None => write_u8(w, 0)?,
+        }
+        Ok(())
+    }
+
+    fn read_snapshot(data: &[u8]) -> std::io::Result<Self> {
+        let mut r = crate::prefix_cache::BinReader::new(data);
+        let seq_len = r.read_usize()?;
+        let rope_delta = r.read_i32()?;
+        let mtp_seq_len = r.read_usize()?;
+        let bytes = r.read_usize()?;
+
+        let n_full = r.read_usize()?;
+        let mut full_kv = Vec::with_capacity(n_full);
+        for _ in 0..n_full {
+            if r.read_u8()? == 1 {
+                full_kv.push(Some((r.read_u16_vec()?, r.read_u16_vec()?)));
+            } else {
+                full_kv.push(None);
+            }
+        }
+        let n_idx = r.read_usize()?;
+        let mut idx_kv = Vec::with_capacity(n_idx);
+        for _ in 0..n_idx {
+            if r.read_u8()? == 1 {
+                idx_kv.push(Some((r.read_u16_vec()?, r.read_u16_vec()?)));
+            } else {
+                idx_kv.push(None);
+            }
+        }
+        let n_lin = r.read_usize()?;
+        let mut linear_state = Vec::with_capacity(n_lin);
+        for _ in 0..n_lin {
+            if r.read_u8()? == 1 {
+                linear_state.push(Some((r.read_u16_vec()?, r.read_f32_vec()?)));
+            } else {
+                linear_state.push(None);
+            }
+        }
+        let n_ple = r.read_usize()?;
+        let mut ple_state = Vec::with_capacity(n_ple);
+        for _ in 0..n_ple {
+            if r.read_u8()? == 1 {
+                ple_state.push(Some((r.read_u16_vec()?, r.read_u32_vec()?)));
+            } else {
+                ple_state.push(None);
+            }
+        }
+        let mtp_kv = if r.read_u8()? == 1 {
+            Some((r.read_u16_vec()?, r.read_u16_vec()?))
+        } else {
+            None
+        };
+        let mtp_idx_kv = if r.read_u8()? == 1 {
+            Some((r.read_u16_vec()?, r.read_u16_vec()?))
+        } else {
+            None
+        };
+        let last_trunk_hyper = if r.read_u8()? == 1 {
+            Some(r.read_u16_vec()?)
+        } else {
+            None
+        };
+        Ok(Self {
+            full_kv,
+            idx_kv,
+            linear_state,
+            ple_state,
+            mtp_kv,
+            mtp_idx_kv,
+            mtp_seq_len,
+            last_trunk_hyper,
+            seq_len,
+            rope_delta,
+            bytes,
+        })
+    }
 }
 
 pub struct Qwen35MetalState {
@@ -1470,6 +1622,10 @@ impl Qwen35MetalModel {
 
     pub fn recommended_max_working_set_gb(&self) -> f64 {
         crate::metal_common::recommended_max_working_set_gb(&self.ctx)
+    }
+
+    pub fn memory_budget(&self) -> mllm_core::MemoryBudgetSnapshot {
+        self.ctx.memory_budget()
     }
 
     pub fn active_weight_bytes(&self) -> usize {

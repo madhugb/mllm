@@ -174,6 +174,39 @@ impl PrefixSnapshot for DenseKvSnapshot {
     fn byte_len(&self) -> usize {
         self.layers.len() * 2 * self.n_kv_heads * self.seq_len * self.head_dim * 2
     }
+
+    fn write_snapshot(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
+        use crate::prefix_cache::{write_u16_slice, write_usize};
+        write_usize(w, self.seq_len)?;
+        write_usize(w, self.n_kv_heads)?;
+        write_usize(w, self.head_dim)?;
+        write_usize(w, self.layers.len())?;
+        for (k, v) in &self.layers {
+            write_u16_slice(w, k)?;
+            write_u16_slice(w, v)?;
+        }
+        Ok(())
+    }
+
+    fn read_snapshot(data: &[u8]) -> std::io::Result<Self> {
+        let mut r = crate::prefix_cache::BinReader::new(data);
+        let seq_len = r.read_usize()?;
+        let n_kv_heads = r.read_usize()?;
+        let head_dim = r.read_usize()?;
+        let n_layers = r.read_usize()?;
+        let mut layers = Vec::with_capacity(n_layers);
+        for _ in 0..n_layers {
+            let k = r.read_u16_vec()?;
+            let v = r.read_u16_vec()?;
+            layers.push((k, v));
+        }
+        Ok(Self {
+            layers,
+            seq_len,
+            n_kv_heads,
+            head_dim,
+        })
+    }
 }
 
 /// Static pre-allocated Metal activation arena (0 allocations per decode token).
@@ -539,6 +572,10 @@ impl MetalTransformerModel {
 
     pub fn recommended_max_working_set_gb(&self) -> f64 {
         crate::metal_common::recommended_max_working_set_gb(&self.ctx)
+    }
+
+    pub fn memory_budget(&self) -> mllm_core::MemoryBudgetSnapshot {
+        self.ctx.memory_budget()
     }
 
     pub fn active_weight_bytes(&self) -> usize {

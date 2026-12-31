@@ -13,6 +13,7 @@ const SHADER_MODULES: &[&str] = &[
     "moe_m4",
     "vision_gemma4",
     "qwen4",
+    "kv_quant",
 ];
 
 fn compile_air(std_flag: &str, shader_src: &Path, air_path: &Path) -> bool {

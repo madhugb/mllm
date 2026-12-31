@@ -711,6 +711,22 @@ impl MetalContext {
         self.device.recommendedMaxWorkingSetSize()
     }
 
+    pub fn current_allocated_bytes(&self) -> u64 {
+        self.device.currentAllocatedSize() as u64
+    }
+
+    pub fn memory_budget(&self) -> crate::memory::MemoryBudgetSnapshot {
+        let alloc = self.current_allocated_bytes();
+        let max_ws = self.recommended_max_working_set_bytes();
+        let avail = crate::memory::proc_available_memory_bytes();
+        crate::memory::MemoryBudgetSnapshot {
+            metal_allocated_bytes: alloc,
+            metal_recommended_max_bytes: max_ws,
+            proc_available_bytes: avail,
+            pressure: crate::memory::classify_memory_pressure(alloc, max_ws, avail),
+        }
+    }
+
     pub fn alloc_bytes(&self, len: usize) -> Result<MetalBuffer> {
         let alloc_len = len.max(16);
         let raw = self
