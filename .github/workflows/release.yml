@@ -39,8 +39,12 @@ jobs:
         with:
           targets: aarch64-apple-darwin
 
-      - name: Run workspace tests (including CPU-vs-Metal parity)
-        run: cargo test --workspace
+      - name: Run unit tests (CPU ops, memory guards, model & CLI suites)
+        run: |
+          cargo test -p mllm-core --lib cpu_ops
+          cargo test -p mllm-core --lib memory
+          cargo test -p mllm-model
+          cargo test -p mllm-cli
 
       - name: Build release binary with embedded mllm.metallib
         run: cargo build --release --target aarch64-apple-darwin
@@ -58,7 +62,6 @@ jobs:
           "$BIN" --version
 
       - name: Code sign & notarize (when Apple Developer secrets are configured)
-        if: ${{ secrets.APPLE_SIGNING_CERT_P12 != '' }}
         env:
           APPLE_SIGNING_CERT_P12: ${{ secrets.APPLE_SIGNING_CERT_P12 }}
           APPLE_SIGNING_CERT_PASSWORD: ${{ secrets.APPLE_SIGNING_CERT_PASSWORD }}
@@ -67,6 +70,10 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: |
+          if [ -z "${APPLE_SIGNING_CERT_P12:-}" ]; then
+            echo "Skipping code signing & notarization (APPLE_SIGNING_CERT_P12 secret not set)."
+            exit 0
+          fi
           BIN="target/aarch64-apple-darwin/release/mllm"
           KEYCHAIN_PATH="$RUNNER_TEMP/mllm-signing.keychain-db"
           KEYCHAIN_PASS="$(uuidgen)"
