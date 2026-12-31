@@ -4,6 +4,8 @@ pub mod kv_cache;
 #[cfg(target_os = "macos")]
 pub mod gemma4_metal;
 #[cfg(target_os = "macos")]
+pub mod metal_common;
+#[cfg(target_os = "macos")]
 pub mod metal_transformer;
 pub mod prefix_cache;
 #[cfg(target_os = "macos")]

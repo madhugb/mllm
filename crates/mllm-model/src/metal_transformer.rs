@@ -236,13 +236,7 @@ impl MetalScratchPad {
     }
 
     fn ensure_dequant_scratch(&mut self, ctx: &MetalContext, _cfg: &ModelConfig) -> Result<()> {
-        if self.dequant_scratch.is_some() {
-            return Ok(());
-        }
-        // 40 MB (20M FP16 elems) partitioned for double-buffered One-Shot INT8 Metal 4 Neural Accelerator QMM:
-        // [0..8MB) xq, [8..9MB) scales, [9..24MB) wi0, [24..39MB) wi1!
-        self.dequant_scratch = Some(ctx.alloc_f16(20 * 1024 * 1024)?);
-        Ok(())
+        crate::metal_common::ensure_dequant_scratch(&mut self.dequant_scratch, ctx)
     }
 
     fn ensure_logits_capacity(&mut self, ctx: &MetalContext, cfg: &ModelConfig, rows: usize) -> Result<()> {
@@ -544,7 +538,7 @@ impl MetalTransformerModel {
     }
 
     pub fn recommended_max_working_set_gb(&self) -> f64 {
-        self.ctx.recommended_max_working_set_bytes() as f64 / (1024.0 * 1024.0 * 1024.0)
+        crate::metal_common::recommended_max_working_set_gb(&self.ctx)
     }
 
     pub fn active_weight_bytes(&self) -> usize {
@@ -1632,14 +1626,4 @@ impl MetalTransformerModel {
     }
 }
 
-fn load_optional_metal_vec(
-    ctx: &MetalContext,
-    store: &SafetensorsStore,
-    name: &str,
-) -> Result<Option<MetalBuffer>> {
-    if store.contains(name) {
-        Ok(Some(ctx.from_f32_slice(&store.load_f32_vec(name)?)?))
-    } else {
-        Ok(None)
-    }
-}
+use crate::metal_common::load_optional_metal_vec;

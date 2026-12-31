@@ -721,18 +721,16 @@ impl Gemma4Scratch {
     }
 
     fn ensure_dequant_scratch(&mut self, ctx: &MetalContext) -> Result<()> {
-        if self.dequant_scratch.is_none() {
-            self.dequant_scratch = Some(ctx.alloc_f16(20 * 1024 * 1024)?);
-        }
-        Ok(())
+        crate::metal_common::ensure_dequant_scratch(&mut self.dequant_scratch, ctx)
     }
 
     fn ensure_moe_down_slots(&mut self, ctx: &MetalContext, needed_elems: usize) -> Result<()> {
-        if self.moe_down_slots.is_none() || self.moe_down_slots_cap < needed_elems {
-            self.moe_down_slots = Some(ctx.alloc_f16(needed_elems)?);
-            self.moe_down_slots_cap = needed_elems;
-        }
-        Ok(())
+        crate::metal_common::ensure_moe_down_slots(
+            &mut self.moe_down_slots,
+            &mut self.moe_down_slots_cap,
+            ctx,
+            needed_elems,
+        )
     }
 }
 
@@ -1173,7 +1171,7 @@ impl Gemma4MetalModel {
     }
 
     pub fn recommended_max_working_set_gb(&self) -> f64 {
-        self.ctx.recommended_max_working_set_bytes() as f64 / (1024.0 * 1024.0 * 1024.0)
+        crate::metal_common::recommended_max_working_set_gb(&self.ctx)
     }
 
     pub fn has_vision(&self) -> bool {

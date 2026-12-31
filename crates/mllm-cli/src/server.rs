@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
-static REQ_COUNTER: AtomicU64 = AtomicU64::new(1);
+pub(crate) static REQ_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Deserialize)]
 pub struct ImageUrlField {
@@ -174,7 +174,8 @@ struct UsageJson {
     prompt_tokens_details: PromptTokensDetailsJson,
 }
 
-enum EngineEvent {
+pub(crate) enum EngineEvent {
+    ModelSwitched(String),
     Delta(String),
     Done {
         info: TimeInfo,
@@ -183,20 +184,21 @@ enum EngineEvent {
     Error(String),
 }
 
-struct EngineJob {
-    messages: Vec<ChatMsg>,
-    image_urls: Vec<String>,
-    tools: Vec<ToolDefinition>,
-    tool_choice: ToolChoice,
-    schema: Option<jsonschema::Validator>,
-    response_format: Option<ResponseFormat>,
-    stops: Vec<String>,
-    enable_thinking: bool,
-    max_tokens: usize,
-    temperature: f32,
-    top_p: f32,
-    seed: u64,
-    tx: mpsc::UnboundedSender<EngineEvent>,
+pub(crate) struct EngineJob {
+    pub(crate) requested_model: Option<String>,
+    pub(crate) messages: Vec<ChatMsg>,
+    pub(crate) image_urls: Vec<String>,
+    pub(crate) tools: Vec<ToolDefinition>,
+    pub(crate) tool_choice: ToolChoice,
+    pub(crate) schema: Option<jsonschema::Validator>,
+    pub(crate) response_format: Option<ResponseFormat>,
+    pub(crate) stops: Vec<String>,
+    pub(crate) enable_thinking: bool,
+    pub(crate) max_tokens: usize,
+    pub(crate) temperature: f32,
+    pub(crate) top_p: f32,
+    pub(crate) seed: u64,
+    pub(crate) tx: mpsc::UnboundedSender<EngineEvent>,
 }
 
 struct WorkingSession<State, Snapshot: PrefixSnapshot> {
@@ -273,10 +275,18 @@ fn decode_image_url(
     }
 }
 
-struct AppState {
-    model_id: String,
-    model_type: String,
-    job_tx: mpsc::UnboundedSender<EngineJob>,
+pub(crate) struct AppState {
+    pub(crate) active_model: Arc<std::sync::RwLock<(String, String)>>,
+    pub(crate) job_tx: mpsc::UnboundedSender<EngineJob>,
+}
+
+impl AppState {
+    pub(crate) fn active_model_info(&self) -> (String, String) {
+        self.active_model
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| ("mllm-local".to_string(), String::new()))
+    }
 }
 
 pub struct ServerConfig {
@@ -289,7 +299,7 @@ pub struct ServerConfig {
     pub prefix_cache_mb: usize,
 }
 
-fn unix_timestamp() -> u64 {
+pub(crate) fn unix_timestamp() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -871,7 +881,7 @@ pub fn run_stdio(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
         };
 
         let (tx, mut rx) = mpsc::unbounded_channel::<EngineEvent>();
-        let job = match build_engine_job(req, tx) {
+        let job = match build_engine_job(req, None, tx) {
             Ok(job) => job,
             Err(error) => {
                 writeln!(
@@ -907,6 +917,7 @@ pub fn run_stdio(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
         let mut resp_json = None;
         while let Ok(ev) = rx.try_recv() {
             match ev {
+                EngineEvent::ModelSwitched(_) => {}
                 EngineEvent::Delta(piece) => raw_text.push_str(&piece),
                 EngineEvent::Done {
                     info,
@@ -985,6 +996,8 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
     let ngram = cfg.ngram;
     let draft_k = cfg.draft_k;
     let prefix_cache_bytes = cfg.prefix_cache_mb.saturating_mul(1024 * 1024);
+    let active_model_shared = Arc::new(std::sync::RwLock::new((model_id.clone(), String::new())));
+    let active_model_worker = Arc::clone(&active_model_shared);
 
     // Dedicated Metal GPU worker thread (keeps !Send Metal handles owned cleanly on one thread).
     std::thread::spawn(move || {
@@ -996,20 +1009,84 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
             prefix_cache_bytes,
         );
 
-        let (mut loaded, tokenizer, eos_ids, model_type, summary) = match init {
+        let (loaded_init, mut tokenizer, mut eos_ids, mut model_type, summary) = match init {
             Ok(v) => v,
             Err(e) => {
                 let _ = ready_tx.send(Err(e));
                 return;
             }
         };
+        let mut loaded = Some(loaded_init);
+        let mut active_dir = std::fs::canonicalize(&model_dir).unwrap_or_else(|_| model_dir.clone());
+        let mut active_id = model_id.clone();
+        if let Ok(mut guard) = active_model_worker.write() {
+            *guard = (active_id.clone(), model_type.clone());
+        }
         let _ = ready_tx.send(Ok((model_type.clone(), summary)));
 
         while let Some(job) = job_rx.blocking_recv() {
             let err_tx = job.tx.clone();
+
+            // Lazy multi-model routing / hot-swap: if the request explicitly names a different
+            // locally cached model (by alias, repo id, or local path), release the current GPU
+            // model first and load the requested model on the Metal worker thread.
+            if let Some(ref req_model) = job.requested_model
+                && req_model != &active_id
+                && let Ok(target_dir) = crate::registry::resolve_model_path(req_model, false)
+            {
+                let target_canon =
+                    std::fs::canonicalize(&target_dir).unwrap_or_else(|_| target_dir.clone());
+                if target_canon != active_dir {
+                    eprintln!(
+                        "[mllm-serve] hot-swapping model: {} -> {} ({})",
+                        active_id,
+                        req_model,
+                        target_dir.display()
+                    );
+                    // Drop the previous model first to free unified GPU memory before loading.
+                    loaded = None;
+                    match load_server_model(&target_dir, None, ngram, draft_k, prefix_cache_bytes) {
+                        Ok((new_loaded, new_tok, new_eos, new_type, new_summary)) => {
+                            eprintln!("[mllm-serve] hot-swap ready: {new_summary}");
+                            loaded = Some(new_loaded);
+                            tokenizer = new_tok;
+                            eos_ids = new_eos;
+                            model_type = new_type;
+                            active_dir = target_canon;
+                            active_id = req_model.clone();
+                            if let Ok(mut guard) = active_model_worker.write() {
+                                *guard = (active_id.clone(), model_type.clone());
+                            }
+                            let _ = job.tx.send(EngineEvent::ModelSwitched(model_type.clone()));
+                        }
+                        Err(e) => {
+                            eprintln!("[mllm-serve] hot-swap failed: {e}");
+                            let _ = err_tx.send(EngineEvent::Error(format!(
+                                "failed to hot-swap to model '{req_model}': {e}"
+                            )));
+                            // Reload previous model so subsequent requests keep working.
+                            if let Ok((old_loaded, old_tok, old_eos, old_type, _)) =
+                                load_server_model(&active_dir, None, ngram, draft_k, prefix_cache_bytes)
+                            {
+                                loaded = Some(old_loaded);
+                                tokenizer = old_tok;
+                                eos_ids = old_eos;
+                                model_type = old_type;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            let Some(ref mut active_loaded) = loaded else {
+                let _ = err_tx.send(EngineEvent::Error("no model loaded in worker".to_string()));
+                continue;
+            };
+
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 execute_engine_job(
-                    &mut loaded,
+                    active_loaded,
                     &tokenizer,
                     &model_type,
                     &eos_ids,
@@ -1027,10 +1104,12 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
                     "unknown panic".to_string()
                 };
                 eprintln!("[mllm-serve] ERROR: engine worker caught panic (resetting working state): {msg}");
-                match &mut loaded {
-                    LoadedServerModel::Dense { session, .. } => session.reset(),
-                    LoadedServerModel::Qwen35 { session, .. } => session.reset(),
-                    LoadedServerModel::Gemma4 { session, .. } => session.reset(),
+                if let Some(ref mut l) = loaded {
+                    match l {
+                        LoadedServerModel::Dense { session, .. } => session.reset(),
+                        LoadedServerModel::Qwen35 { session, .. } => session.reset(),
+                        LoadedServerModel::Gemma4 { session, .. } => session.reset(),
+                    }
                 }
                 let _ = err_tx.send(EngineEvent::Error(format!(
                     "internal engine error: {msg}"
@@ -1044,14 +1123,13 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
 
     rt.block_on(async move {
-        let (model_type, summary) = ready_rx
+        let (_model_type, summary) = ready_rx
             .await
             .map_err(|_| "engine worker exited before ready")?
             .map_err(|e| format!("failed to load model: {e}"))?;
 
         let state = Arc::new(AppState {
-            model_id: model_id.clone(),
-            model_type,
+            active_model: active_model_shared,
             job_tx,
         });
 
@@ -1059,13 +1137,23 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
             .route("/health", get(health_handler))
             .route("/v1/models", get(models_handler))
             .route("/v1/chat/completions", post(chat_completions_handler))
+            .route("/v1/messages", post(crate::anthropic::messages_handler))
+            .route("/v1/responses", post(crate::responses::responses_handler))
             .with_state(state);
 
         let addr = format!("{}:{}", cfg.host, cfg.port);
         let listener = tokio::net::TcpListener::bind(&addr).await?;
+        let (active_id, _) = {
+            // Read initial model id for startup banner.
+            (cfg.model_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("mllm-local")
+                .to_string(), ())
+        };
         eprintln!("[mllm-serve] {summary}");
-        eprintln!("[mllm-serve] listening on http://{addr} (model: {model_id})");
-        eprintln!("[mllm-serve] endpoints: POST /v1/chat/completions | GET /v1/models | GET /health");
+        eprintln!("[mllm-serve] listening on http://{addr} (model: {active_id})");
+        eprintln!("[mllm-serve] endpoints: POST /v1/chat/completions | POST /v1/messages | POST /v1/responses | GET /v1/models | GET /health");
 
         axum::serve(listener, app)
             .with_graceful_shutdown(async {
@@ -1088,18 +1176,33 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
 }
 
 async fn models_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let (active_id, _) = state.active_model_info();
+    let created = unix_timestamp();
+    let mut data = vec![serde_json::json!({
+        "id": active_id,
+        "object": "model",
+        "created": created,
+        "owned_by": "mllm-local",
+        "active": true
+    })];
+    for local in crate::registry::list_local_models() {
+        if local.repo_id != active_id {
+            data.push(serde_json::json!({
+                "id": local.repo_id,
+                "object": "model",
+                "created": created,
+                "owned_by": "mllm-local",
+                "active": false
+            }));
+        }
+    }
     Json(serde_json::json!({
         "object": "list",
-        "data": [{
-            "id": state.model_id,
-            "object": "model",
-            "created": unix_timestamp(),
-            "owned_by": "mllm-local"
-        }]
+        "data": data
     }))
 }
 
-enum ToolChoice {
+pub(crate) enum ToolChoice {
     Auto,
     None,
     Required,
@@ -1167,7 +1270,7 @@ impl ToolChoice {
     }
 }
 
-fn parse_completion(
+pub(crate) fn parse_completion(
     model_type: &str,
     raw: &str,
     request_id: u64,
@@ -1253,8 +1356,9 @@ fn image_prompt_parts(
     Ok(parts)
 }
 
-fn build_engine_job(
+pub(crate) fn build_engine_job(
     req: ChatCompletionRequest,
+    requested_model: Option<String>,
     tx: mpsc::UnboundedSender<EngineEvent>,
 ) -> Result<EngineJob, String> {
     let tool_choice = ToolChoice::parse(req.tool_choice)?;
@@ -1348,6 +1452,7 @@ fn build_engine_job(
     let max_tokens = req.max_completion_tokens.unwrap_or(req.max_tokens);
 
     Ok(EngineJob {
+        requested_model,
         messages,
         image_urls,
         tools,
@@ -1371,13 +1476,14 @@ async fn chat_completions_handler(
     let req_num = REQ_COUNTER.fetch_add(1, Ordering::Relaxed);
     let req_id = format!("chatcmpl-mllm-{req_num}");
     let created = unix_timestamp();
-    let model_name = req.model.clone().unwrap_or_else(|| state.model_id.clone());
-    let model_type = state.model_type.clone();
+    let requested_model = req.model.clone();
+    let (active_id, active_type) = state.active_model_info();
+    let model_name = requested_model.clone().unwrap_or(active_id);
     let stream = req.stream;
     let enqueued_at = Instant::now();
 
     let (tx, mut rx) = mpsc::unbounded_channel::<EngineEvent>();
-    let job = match build_engine_job(req, tx) {
+    let job = match build_engine_job(req, requested_model, tx) {
         Ok(job) => job,
         Err(error) => {
             return (
@@ -1391,12 +1497,7 @@ async fn chat_completions_handler(
         .response_format
         .as_ref()
         .is_some_and(ResponseFormat::is_json);
-    let initial_in_thought = model_type.starts_with("qwen4")
-        && !job
-            .response_format
-            .as_ref()
-            .is_some_and(ResponseFormat::is_json)
-        && job.enable_thinking;
+    let enable_thinking = job.enable_thinking;
 
     if state.job_tx.send(job).is_err() {
         return (
@@ -1409,12 +1510,25 @@ async fn chat_completions_handler(
     if stream {
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<std::result::Result<Event, Infallible>>();
         tokio::spawn(async move {
+            let mut model_type = active_type;
+            let mut initial_in_thought =
+                model_type.starts_with("qwen4") && !json_output && enable_thinking;
             let mut parser =
                 StreamOutputParser::new_with_thinking(&model_type, req_num, initial_in_thought);
             let mut sent_role = false;
             let mut finished = false;
             while let Some(ev) = rx.recv().await {
                 match ev {
+                    EngineEvent::ModelSwitched(new_type) => {
+                        model_type = new_type;
+                        initial_in_thought =
+                            model_type.starts_with("qwen4") && !json_output && enable_thinking;
+                        parser = StreamOutputParser::new_with_thinking(
+                            &model_type,
+                            req_num,
+                            initial_in_thought,
+                        );
+                    }
                     EngineEvent::Delta(piece) => {
                         let mut alive = true;
                         let events = if json_output {
@@ -1517,13 +1631,19 @@ async fn chat_completions_handler(
             .into_response()
     } else {
         let mut raw_text = String::new();
+        let mut model_type = active_type;
         while let Some(ev) = rx.recv().await {
             match ev {
+                EngineEvent::ModelSwitched(new_type) => {
+                    model_type = new_type;
+                }
                 EngineEvent::Delta(piece) => raw_text.push_str(&piece),
                 EngineEvent::Done {
                     info,
                     mut finish_reason,
                 } => {
+                    let initial_in_thought =
+                        model_type.starts_with("qwen4") && !json_output && enable_thinking;
                     let parsed = parse_completion(
                         &model_type,
                         &raw_text,
@@ -1600,7 +1720,7 @@ mod tests {
 
     fn job(request: Value) -> Result<EngineJob, String> {
         let (tx, _) = mpsc::unbounded_channel();
-        build_engine_job(serde_json::from_value(request).unwrap(), tx)
+        build_engine_job(serde_json::from_value(request).unwrap(), None, tx)
     }
 
     #[test]

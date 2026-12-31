@@ -109,10 +109,19 @@ cargo build --release
 
 This produces a single optimized binary at `target/release/mllm`.
 
-### Interactive CLI (`mllm run`)
+### Pull & Run Models (`mllm pull` / `mllm run` / `mllm list`)
+
+`mllm` includes a built-in resumable HuggingFace Hub downloader with SHA-256 verification, short model aliases (`qwen4:35b`, `qwen3:8b`, `gemma4:26b`, `llama3.1:8b`, ...), and automatic reuse of existing `~/.cache/huggingface/hub` snapshots:
 
 ```bash
-./target/release/mllm run /path/to/Qwen4-35B-A3B-6bit \
+# Download (resumable, SHA-256 verified) into $MLLM_HOME (~/.cache/mllm)
+./target/release/mllm pull qwen4:35b
+
+# List locally cached models & aliases
+./target/release/mllm list
+
+# Run directly by alias, HuggingFace org/repo, or local directory path
+./target/release/mllm run qwen4:35b \
   --prompt "Write a lock-free SPSC ring buffer in Rust." \
   --max-tokens 512
 ```
@@ -130,31 +139,44 @@ With vision or reasoning enabled:
 
 ```bash
 # Measure synthetic prefill, decode tok/s, and achieved memory bandwidth (GB/s)
-./target/release/mllm bench /path/to/model --prompt-len 2048 --gen-len 128
+./target/release/mllm bench qwen4:35b --prompt-len 2048 --gen-len 128
+
+# Reproduce full quality parity + roofline + 4-turn agentic benchmarks
+./benchmarks/run.sh qwen4:35b
 
 # Inspect config, quantization group sizes, and zero-copy Safetensors shard layout
-./target/release/mllm inspect /path/to/model
+./target/release/mllm inspect qwen4:35b
 ```
 
 ---
 
-## OpenAI-Compatible Server & OpenCode
+## OpenAI & Anthropic Server (Claude Code / OpenCode)
 
 Start the local HTTP/SSE server:
 
 ```bash
-./target/release/mllm serve /path/to/Qwen4-35B-A3B-6bit \
+./target/release/mllm serve qwen4:35b \
   --host 127.0.0.1 \
   --port 8000 \
   --prefix-cache-mb 2048
 ```
 
 **Endpoints:**
-- `POST /v1/chat/completions` — streaming SSE (`stream: true`) and non-streaming, supporting `tools`, `tool_choice`, `response_format` (`json_object` / `json_schema`), `stop`, `enable_thinking`, `reasoning_effort`, and multimodal `image_url`.
-- `GET /v1/models` — active model metadata.
+- `POST /v1/chat/completions` — OpenAI Chat Completions (streaming SSE and non-streaming), supporting `tools`, `tool_choice`, `response_format` (`json_object` / `json_schema`), `stop`, `enable_thinking`, `reasoning_effort`, multimodal `image_url`, and `prompt_tokens_details.cached_tokens`.
+- `POST /v1/messages` — Anthropic Messages API (streaming SSE and non-streaming), supporting `system` blocks, `tools`, `tool_choice`, `tool_use`/`tool_result`, `thinking` blocks, `image` blocks, and `usage.cache_read_input_tokens` for Claude Code and Anthropic SDKs.
+- `POST /v1/responses` — OpenAI Responses API (streaming SSE and non-streaming) with `instructions`, `input` items, `function_call`/`function_call_output`, `reasoning`, and `input_tokens_details.cached_tokens`.
+- `GET /v1/models` — active model plus locally cached models available for lazy hot-swap.
 - `GET /health` — liveness & GPU worker health check (`503` if worker is unavailable).
 
 For `json_schema`, the server validates the generated JSON against the supplied schema. For required or named tool choices, it checks that the model called an allowed tool. These requests buffer generation before sending SSE content and return an error if validation fails.
+
+### Using with Claude Code
+
+Point Claude Code directly at `mllm serve`:
+
+```bash
+ANTHROPIC_BASE_URL=http://127.0.0.1:8000 ANTHROPIC_API_KEY=local claude
+```
 
 ### Quick `curl` Test
 
@@ -241,11 +263,11 @@ flowchart LR
 
 | Crate | Responsibilities |
 |---|---|
-| [`crates/mllm-core`](crates/mllm-core) | Metal 4 context & buffer pool, build-time `.metallib` compilation (`build.rs`), custom MSL kernels (`shaders/mllm.metal`), and CPU reference parity ops |
-| [`crates/mllm-model`](crates/mllm-model) | Model engines (`qwen3_5_metal`, `gemma4_metal`, `metal_transformer`), `mmap` Safetensors & Qwen 4 PLE reader, pure-Rust BPE/SentencePiece tokenizer, streaming tool/reasoning parsers, constrained JSON automaton, speculative decoding, and LRU prefix cache |
-| [`crates/mllm-cli`](crates/mllm-cli) | `run`, `serve`, `stdio`, `bench`, and `inspect` commands plus the Axum OpenAI HTTP/SSE server |
+| [`crates/mllm-core`](crates/mllm-core) | Modular Metal 4 runtime (`src/metal/`), parallel build-time `.metallib` compilation (`build.rs`), 10 focused MSL shader modules (`shaders/*.metal`), and CPU reference parity ops |
+| [`crates/mllm-model`](crates/mllm-model) | Model engines (`qwen3_5_metal`, `gemma4_metal`, `metal_transformer`) + shared plumbing (`metal_common`), `mmap` Safetensors & Qwen 4 PLE reader, pure-Rust BPE/SentencePiece tokenizer, streaming tool/reasoning parsers, constrained JSON automaton, speculative decoding, and LRU prefix cache |
+| [`crates/mllm-cli`](crates/mllm-cli) | `pull`, `list`, `rm`, `run`, `serve`, `stdio`, `bench`, and `inspect` commands plus the Axum OpenAI + Anthropic HTTP/SSE server |
 
-For deep dives into kernel design and inference concepts, see [SPEC.md](SPEC.md) and [References.md](References.md).
+For deep dives into kernel design, memory ceilings, and inference concepts, see [docs/ARCHITECTURE_DEEP_DIVE.md](docs/ARCHITECTURE_DEEP_DIVE.md), [SPEC.md](SPEC.md), and [References.md](References.md).
 
 ---
 

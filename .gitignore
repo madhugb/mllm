@@ -1,5 +1,7 @@
 /target
 /models
+/dist
+/benchmarks/results
 *.safetensors
 *.gguf
 *.metallib

@@ -1,4 +1,9 @@
 #[cfg(target_os = "macos")]
+mod anthropic;
+mod registry;
+#[cfg(target_os = "macos")]
+mod responses;
+#[cfg(target_os = "macos")]
 mod server;
 
 use std::io::{self, Write};
@@ -71,7 +76,7 @@ fn default_device() -> CliDevice {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "mllm", about = "Minimal blazing-fast local LLM engine in Rust")]
+#[command(name = "mllm", version, about = "Minimal blazing-fast local LLM engine in Rust")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -79,14 +84,38 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Run streaming text generation from a local MLX Safetensors model directory
-    Run {
-        /// Path to model directory (containing config.json, tokenizer.json, *.safetensors)
-        model_dir: PathBuf,
+    /// Download a model from HuggingFace Hub (resumable, SHA-256 verified)
+    Pull {
+        /// Model alias (e.g. `qwen4:35b`, `qwen3:8b`, `gemma4:26b`) or HuggingFace `org/repo`
+        model: String,
 
-        /// User prompt text
+        /// Git revision / branch / tag on HuggingFace Hub
+        #[arg(long, default_value = "main")]
+        revision: String,
+
+        /// Force re-download even if already cached and verified
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+
+    /// List locally cached models (`MLLM_HOME` and detected HuggingFace cache)
+    #[command(alias = "ls")]
+    List,
+
+    /// Remove a cached model from `MLLM_HOME`
+    Rm {
+        /// Model alias or HuggingFace `org/repo` to remove
+        model: String,
+    },
+
+    /// Run streaming text generation from a local directory, alias, or HuggingFace repo
+    Run {
+        /// Local model directory, alias (e.g. `qwen4:35b`, `qwen3:8b`), or HuggingFace `org/repo`
+        model: String,
+
+        /// User prompt text (reads from stdin if omitted)
         #[arg(short, long)]
-        prompt: String,
+        prompt: Option<String>,
 
         /// Optional image file path(s) for multimodal VLM prompts (e.g. Qwen 3.5)
         #[arg(short = 'i', long = "image")]
@@ -120,9 +149,9 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         raw: bool,
 
-        /// Optional smaller draft model directory for speculative decoding (Metal)
+        /// Optional smaller draft model (path, alias, or `org/repo`) for speculative decoding (Metal)
         #[arg(long)]
-        draft: Option<PathBuf>,
+        draft: Option<String>,
 
         /// Enable zero-VRAM N-gram prompt-lookup speculative decoding (Metal)
         #[arg(long, default_value_t = false)]
@@ -139,12 +168,12 @@ enum Commands {
 
     /// Start minimal OpenAI & Cerebras-compatible HTTP/SSE server (Metal)
     Serve {
-        /// Path to model directory
-        model_dir: PathBuf,
+        /// Local model directory, alias (e.g. `qwen4:35b`), or HuggingFace `org/repo`
+        model: String,
 
-        /// Optional smaller draft model directory for speculative decoding
+        /// Optional smaller draft model (path, alias, or `org/repo`) for speculative decoding
         #[arg(long)]
-        draft: Option<PathBuf>,
+        draft: Option<String>,
 
         /// Enable zero-VRAM N-gram prompt-lookup speculative decoding
         #[arg(long, default_value_t = false)]
@@ -169,8 +198,8 @@ enum Commands {
 
     /// Zero-socket offline JSON-lines stdin/stdout chat engine (Metal)
     Stdio {
-        /// Path to model directory
-        model_dir: PathBuf,
+        /// Local model directory, alias, or HuggingFace `org/repo`
+        model: String,
 
         /// Automatic Prefix Cache memory budget in MB (0 disables prefix caching)
         #[arg(long, default_value_t = 1024)]
@@ -179,8 +208,8 @@ enum Commands {
 
     /// Benchmark prefill & decode tok/s and achieved memory bandwidth (GB/s)
     Bench {
-        /// Path to model directory
-        model_dir: PathBuf,
+        /// Local model directory, alias, or HuggingFace `org/repo`
+        model: String,
 
         /// Number of prompt tokens to prefill
         #[arg(long, default_value_t = 128)]
@@ -190,9 +219,9 @@ enum Commands {
         #[arg(long, default_value_t = 128)]
         gen_len: usize,
 
-        /// Optional smaller draft model directory for speculative decoding benchmark
+        /// Optional smaller draft model (path, alias, or `org/repo`) for speculative decoding benchmark
         #[arg(long)]
-        draft: Option<PathBuf>,
+        draft: Option<String>,
 
         /// Enable N-gram prompt-lookup speculative decoding in benchmark
         #[arg(long, default_value_t = false)]
@@ -209,8 +238,8 @@ enum Commands {
 
     /// Inspect model config, quantization, and zero-copy Safetensors layout
     Inspect {
-        /// Path to model directory
-        model_dir: PathBuf,
+        /// Local model directory, alias, or HuggingFace `org/repo`
+        model: String,
     },
 }
 
@@ -250,8 +279,47 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Pull {
+            model,
+            revision,
+            force,
+        } => {
+            let path = registry::pull_model(&model, &revision, force)?;
+            println!("{}", path.display());
+        }
+
+        Commands::List => {
+            let models = registry::list_local_models();
+            println!("MLLM_HOME: {}", registry::mllm_home().display());
+            if models.is_empty() {
+                println!("No local models cached yet. Try: mllm pull qwen3:8b");
+            } else {
+                println!(
+                    "{:<44} {:<16} {:<10} {:>10}",
+                    "MODEL", "ALIASES", "SOURCE", "SIZE"
+                );
+                for m in &models {
+                    let aliases = if m.aliases.is_empty() {
+                        "-".to_string()
+                    } else {
+                        m.aliases.join(",")
+                    };
+                    let size_gb = m.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                    println!(
+                        "{:<44} {:<16} {:<10} {:>7.2} GB",
+                        m.repo_id, aliases, m.source, size_gb
+                    );
+                }
+            }
+        }
+
+        Commands::Rm { model } => {
+            let removed = registry::remove_local_model(&model)?;
+            println!("Removed {}", removed.display());
+        }
+
         Commands::Run {
-            model_dir,
+            model,
             prompt,
             images,
             think,
@@ -266,6 +334,26 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             draft_k,
             device,
         } => {
+            let model_dir = registry::resolve_model_path(&model, true)?;
+            let draft = draft
+                .as_deref()
+                .map(|d| registry::resolve_model_path(d, true))
+                .transpose()?;
+            let prompt = match prompt {
+                Some(p) => p,
+                None => {
+                    let mut buf = String::new();
+                    eprint!("> ");
+                    let _ = io::stderr().flush();
+                    let _ = io::stdin().read_line(&mut buf);
+                    let trimmed = buf.trim().to_string();
+                    if trimmed.is_empty() {
+                        "Hello! Introduce yourself in one sentence.".to_string()
+                    } else {
+                        trimmed
+                    }
+                }
+            };
             let t0 = Instant::now();
             let tokenizer = BpeTokenizer::from_dir(&model_dir)?;
 
@@ -640,7 +728,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         Commands::Serve {
-            model_dir,
+            model,
             draft,
             ngram,
             draft_k,
@@ -652,38 +740,48 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             return Err("mllm serve requires macOS Metal in v0.1".into());
 
             #[cfg(target_os = "macos")]
-            server::run_server(server::ServerConfig {
-                model_dir,
-                draft_dir: draft,
-                ngram,
-                draft_k,
-                host,
-                port,
-                prefix_cache_mb,
-            })?;
+            {
+                let model_dir = registry::resolve_model_path(&model, true)?;
+                let draft_dir = draft
+                    .as_deref()
+                    .map(|d| registry::resolve_model_path(d, true))
+                    .transpose()?;
+                server::run_server(server::ServerConfig {
+                    model_dir,
+                    draft_dir,
+                    ngram,
+                    draft_k,
+                    host,
+                    port,
+                    prefix_cache_mb,
+                })?;
+            }
         }
 
         Commands::Stdio {
-            model_dir,
+            model,
             prefix_cache_mb,
         } => {
             #[cfg(not(target_os = "macos"))]
             return Err("mllm stdio requires macOS Metal in v0.1".into());
 
             #[cfg(target_os = "macos")]
-            server::run_stdio(server::ServerConfig {
-                model_dir,
-                draft_dir: None,
-                ngram: false,
-                draft_k: 5,
-                host: String::new(),
-                port: 0,
-                prefix_cache_mb,
-            })?;
+            {
+                let model_dir = registry::resolve_model_path(&model, true)?;
+                server::run_stdio(server::ServerConfig {
+                    model_dir,
+                    draft_dir: None,
+                    ngram: false,
+                    draft_k: 5,
+                    host: String::new(),
+                    port: 0,
+                    prefix_cache_mb,
+                })?;
+            }
         }
 
         Commands::Bench {
-            model_dir,
+            model,
             prompt_len,
             gen_len,
             draft,
@@ -691,6 +789,11 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             draft_k,
             device,
         } => {
+            let model_dir = registry::resolve_model_path(&model, true)?;
+            let draft = draft
+                .as_deref()
+                .map(|d| registry::resolve_model_path(d, true))
+                .transpose()?;
             let t0 = Instant::now();
             match device {
                 CliDevice::Metal => {
@@ -877,7 +980,8 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        Commands::Inspect { model_dir } => {
+        Commands::Inspect { model } => {
+            let model_dir = registry::resolve_model_path(&model, true)?;
             let t0 = Instant::now();
             let cfg = ModelConfig::from_dir(&model_dir)?;
             let store = SafetensorsStore::open_dir(&model_dir)?;

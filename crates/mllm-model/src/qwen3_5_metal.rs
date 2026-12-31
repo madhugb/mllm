@@ -809,19 +809,16 @@ impl Qwen35Scratch {
     }
 
     fn ensure_dequant_scratch(&mut self, ctx: &MetalContext) -> Result<()> {
-        if self.dequant_scratch.is_none() {
-            // 40 MB (20M FP16 elems) for double-buffered One-Shot INT8 Metal 4 Neural Accelerator QMM
-            self.dequant_scratch = Some(ctx.alloc_f16(20 * 1024 * 1024)?);
-        }
-        Ok(())
+        crate::metal_common::ensure_dequant_scratch(&mut self.dequant_scratch, ctx)
     }
 
     fn ensure_moe_down_slots(&mut self, ctx: &MetalContext, needed_elems: usize) -> Result<()> {
-        if self.moe_down_slots.is_none() || self.moe_down_slots_cap < needed_elems {
-            self.moe_down_slots = Some(ctx.alloc_f16(needed_elems)?);
-            self.moe_down_slots_cap = needed_elems;
-        }
-        Ok(())
+        crate::metal_common::ensure_moe_down_slots(
+            &mut self.moe_down_slots,
+            &mut self.moe_down_slots_cap,
+            ctx,
+            needed_elems,
+        )
     }
 
     fn ensure_wy_scratch(&mut self, ctx: &MetalContext, seq: usize, hv: usize, dk: usize, dv: usize) -> Result<()> {
@@ -1472,7 +1469,7 @@ impl Qwen35MetalModel {
     }
 
     pub fn recommended_max_working_set_gb(&self) -> f64 {
-        self.ctx.recommended_max_working_set_bytes() as f64 / (1024.0 * 1024.0 * 1024.0)
+        crate::metal_common::recommended_max_working_set_gb(&self.ctx)
     }
 
     pub fn active_weight_bytes(&self) -> usize {
@@ -4291,79 +4288,7 @@ impl Qwen35MetalModel {
     }
 }
 
-fn argmax_slice(logits: &[f32]) -> u32 {
-    let mut best_i = 0usize;
-    let mut best_v = f32::NEG_INFINITY;
-    for (i, &v) in logits.iter().enumerate() {
-        if v > best_v {
-            best_v = v;
-            best_i = i;
-        }
-    }
-    best_i as u32
-}
-
-fn logits_to_probs(logits: &[f32], temperature: f32, top_p: f32) -> Vec<f32> {
-    let inv_t = 1.0f32 / temperature.max(1e-6);
-    let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut probs: Vec<f32> = logits.iter().map(|&l| ((l - max_l) * inv_t).exp()).collect();
-    let sum: f32 = probs.iter().sum();
-    if sum > 0.0 {
-        let inv = 1.0 / sum;
-        for p in &mut probs {
-            *p *= inv;
-        }
-    }
-    if top_p > 0.0 && top_p < 1.0 {
-        let mut idx: Vec<(usize, f32)> = probs
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|&(_, p)| p > 1e-7)
-            .collect();
-        idx.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let mut cum = 0.0f32;
-        let mut keep = vec![false; probs.len()];
-        for &(i, p) in &idx {
-            keep[i] = true;
-            cum += p;
-            if cum >= top_p {
-                break;
-            }
-        }
-        let mut kept_sum = 0.0f32;
-        for (i, p) in probs.iter_mut().enumerate() {
-            if !keep[i] {
-                *p = 0.0;
-            } else {
-                kept_sum += *p;
-            }
-        }
-        if kept_sum > 0.0 {
-            let inv = 1.0 / kept_sum;
-            for p in &mut probs {
-                *p *= inv;
-            }
-        }
-    }
-    probs
-}
-
-fn sample_from_probs(probs: &[f32], rng: &mut ChaCha8Rng) -> u32 {
-    let r: f32 = rng.random();
-    let mut cum = 0.0f32;
-    let mut last_nz = 0usize;
-    for (i, &p) in probs.iter().enumerate() {
-        if p > 0.0 {
-            last_nz = i;
-            cum += p;
-            if r < cum {
-                return i as u32;
-            }
-        }
-    }
-    last_nz as u32
-}
+use crate::metal_common::{argmax_slice, logits_to_probs, sample_from_probs};
 
 #[allow(clippy::too_many_arguments)]
 fn encode_q4_hc_mix(
