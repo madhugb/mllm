@@ -898,6 +898,7 @@ impl<'a> MetalBatch<'a> {
                     bias,
                     out,
                     out_f32,
+                    dequant_scratch,
                 );
             }
         }

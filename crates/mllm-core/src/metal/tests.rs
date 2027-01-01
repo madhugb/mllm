@@ -3010,4 +3010,36 @@ fn test_metal_vs_cpu_gguf_q8_0_q4_k_q6_k_parity() {
         }
     }
     assert!(max_err_q6k < 1e-3, "GGUF Q6_K parity failed: {max_err_q6k}");
+
+    // --- 4. Metal 4 Neural Accelerator two-stage GGUF prefill (seq_len=32 with dequant_scratch) ---
+    let prefill_seq = 32usize;
+    let xp_f32: Vec<f32> = (0..prefill_seq * in_f)
+        .map(|i| ((i as f32 * 0.09).cos()) * 0.4)
+        .collect();
+    let xp_buf = ctx.from_f16_of_f32_slice(&xp_f32).unwrap();
+    let xp_f16_f32: Vec<f32> = xp_f32.iter().map(|&v| f16::from_f32(v).to_f32()).collect();
+    let scratch = ctx.alloc_f16(10 * 1024 * 1024).unwrap(); // 20 MB (>= 16 MB triggers M4 path)
+
+    for (label, w_mat, ref_w) in [
+        ("Q8_0 M4 prefill", &w_q8, &ref_w_q8),
+        ("Q4_K M4 prefill", &w_q4k, &ref_w_q4k),
+        ("Q6_K M4 prefill", &w_q6k, &ref_w_q6k),
+    ] {
+        let out_p = ctx.alloc_f32(prefill_seq * out_f).unwrap();
+        let batch = ctx.begin_batch().unwrap();
+        batch.encode_linear_f32out_with_scratch(&xp_buf, prefill_seq, w_mat, None, &out_p, Some(&scratch));
+        batch.commit_and_wait();
+
+        let mut max_err = 0.0f32;
+        for t in 0..prefill_seq {
+            for r in 0..out_f {
+                let mut acc = 0.0f32;
+                for k in 0..in_f {
+                    acc += xp_f16_f32[t * in_f + k] * ref_w[r * in_f + k];
+                }
+                max_err = max_err.max((out_p.as_f32_slice()[t * out_f + r] - acc).abs());
+            }
+        }
+        assert!(max_err < 2e-2, "GGUF {label} parity failed: {max_err}");
+    }
 }

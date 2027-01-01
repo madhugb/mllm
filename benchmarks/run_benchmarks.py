@@ -243,6 +243,35 @@ def run_agentic_session(engine_name, cmd, port, model_name, gen_tokens=48, healt
             proc.wait()
 
 
+def run_llama_bench_roofline(gguf_path, prompt_lens, gen_len):
+    llama_bench = shutil.which("llama-bench")
+    if not llama_bench:
+        return None
+    p_arg = ",".join(str(p) for p in prompt_lens)
+    print(f"  [llama-bench] -p {p_arg} -n {gen_len} on {gguf_path}...", flush=True)
+    rc, out, err = run_cmd(
+        [llama_bench, "-m", gguf_path, "-p", p_arg, "-n", str(gen_len), "-o", "json"],
+        timeout=600,
+    )
+    if rc != 0:
+        print(f"  [llama-bench] warning: failed ({err.strip()[:200]})", flush=True)
+        return None
+    try:
+        rows = json.loads(out)
+    except Exception:
+        return None
+    parsed = {"prefill": {}, "decode_tok_s": None}
+    for row in rows:
+        np = int(row.get("n_prompt", 0))
+        ng = int(row.get("n_gen", 0))
+        ts = float(row.get("avg_ts", 0.0))
+        if np > 0 and ng == 0:
+            parsed["prefill"][np] = round(ts, 1)
+        elif ng > 0 and np == 0:
+            parsed["decode_tok_s"] = round(ts, 1)
+    return parsed
+
+
 def render_markdown(report):
     hw = report["hardware"]
     lines = [
@@ -251,9 +280,9 @@ def render_markdown(report):
         f"- **Model:** `{report['model']}`",
         f"- **Timestamp (UTC):** `{report['timestamp_utc']}`",
         "",
-        "### 1. Synthetic Roofline (`mllm bench`)",
+        "### 1. Synthetic Roofline (`mllm bench` across short & long prefill)",
         "",
-        "| Prompt Len | Prefill (tok/s) | Prefill (ms) | Decode (tok/s) | Effective BW (GB/s) |",
+        "| Prompt Len | `mllm` Prefill (tok/s) | Prefill (ms) | `mllm` Decode (tok/s) | Effective BW (GB/s) |",
         "|---:|---:|---:|---:|---:|",
     ]
     for r in report["roofline"]:
@@ -264,6 +293,30 @@ def render_markdown(report):
             f"| **`{r.get('decode_tok_s', 0):.1f}`** "
             f"| `{r.get('effective_bw_gbps', 0):.1f}` |"
         )
+
+    if report.get("llama_bench"):
+        lb = report["llama_bench"]
+        lines.extend(
+            [
+                "",
+                "### 1b. Head-to-Head vs `llama.cpp` (`llama-bench` on same GGUF)",
+                "",
+                "| Metric | `mllm` (tok/s) | `llama-bench` (tok/s) | Delta |",
+                "|---|---:|---:|---:|",
+            ]
+        )
+        for r in report["roofline"]:
+            plen = r["requested_prompt_len"]
+            m_pp = r.get("prefill_tok_s", 0.0)
+            l_pp = lb["prefill"].get(plen)
+            if l_pp:
+                delta = ((m_pp - l_pp) / l_pp) * 100.0
+                lines.append(f"| `PP{plen}` | `{m_pp:.1f}` | `{l_pp:.1f}` | `{delta:+.1f}%` |")
+        if lb.get("decode_tok_s") and report["roofline"]:
+            m_tg = report["roofline"][0].get("decode_tok_s", 0.0)
+            l_tg = lb["decode_tok_s"]
+            delta = ((m_tg - l_tg) / l_tg) * 100.0
+            lines.append(f"| `TG{report['roofline'][0].get('gen_tokens', 128)}` | **`{m_tg:.1f}`** | `{l_tg:.1f}` | **`{delta:+.1f}%`** |")
 
     if report["agentic"]:
         lines.extend(
@@ -298,7 +351,7 @@ def main():
     parser.add_argument("--binary", default="./target/release/mllm", help="Path to mllm binary")
     parser.add_argument("--model", required=True, help="Local model path or mllm alias (e.g. qwen4:35b)")
     parser.add_argument("--gguf", default=None, help="Optional GGUF model path for llama.cpp comparison")
-    parser.add_argument("--prompt-lens", default="512,2048", help="Comma-separated prompt lengths for roofline")
+    parser.add_argument("--prompt-lens", default="512,2048,4096,8192", help="Comma-separated prompt lengths for roofline")
     parser.add_argument("--gen-len", type=int, default=128, help="Decode tokens for roofline")
     parser.add_argument("--agentic-gen", type=int, default=48, help="Decode tokens per agentic turn")
     parser.add_argument("--engines", default="mllm,mlx-lm,llama.cpp", help="Comma-separated engines to evaluate")
@@ -316,6 +369,11 @@ def main():
 
     print(f"Hardware: {hw['chip']} ({hw['ram_gb']} GB RAM, {hw['gpu_cores']}-core GPU)")
     roofline = run_mllm_roofline(args.binary, args.model, prompt_lens, args.gen_len)
+
+    gguf_target = args.gguf or (args.model if args.model.lower().endswith(".gguf") else None)
+    llama_bench_res = None
+    if "llama.cpp" in requested_engines and gguf_target:
+        llama_bench_res = run_llama_bench_roofline(gguf_target, prompt_lens, args.gen_len)
 
     agentic_results = []
     skipped = {}
@@ -382,6 +440,7 @@ def main():
         "hardware": hw,
         "model": args.model,
         "roofline": roofline,
+        "llama_bench": llama_bench_res,
         "agentic": agentic_results,
         "skipped_engines": skipped,
     }
