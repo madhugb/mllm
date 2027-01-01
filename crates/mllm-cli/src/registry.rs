@@ -218,7 +218,13 @@ pub fn resolve_model_path(
     auto_pull: bool,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let as_path = PathBuf::from(spec);
-    if as_path.is_dir() {
+    if as_path.is_dir()
+        || (as_path.is_file()
+            && as_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gguf")))
+    {
         return Ok(as_path);
     }
 

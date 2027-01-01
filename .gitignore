@@ -2,6 +2,8 @@
 /models
 /dist
 /benchmarks/results
+/sdk/swift/MLLMKit/MLLMFFI.xcframework
+/sdk/swift/MLLMKit/.build
 *.safetensors
 *.gguf
 *.metallib

@@ -42,6 +42,12 @@ impl MetalBuffer {
     }
 
     #[inline]
+    pub fn as_bytes_mut(&mut self) -> &mut [u8] {
+        let base = self.raw.contents().as_ptr() as *mut u8;
+        unsafe { std::slice::from_raw_parts_mut(base.add(self.offset), self.len) }
+    }
+
+    #[inline]
     pub fn as_f32_slice(&self) -> &[f32] {
         let base = self.raw.contents().as_ptr() as *const u8;
         unsafe {
@@ -164,6 +170,17 @@ pub struct MetalStackedMoeWeights {
     pub byte_len: usize,
 }
 
+/// GGUF quantized tensor formats supported directly on Apple Silicon Metal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GgmlQuantType {
+    /// GGML Q8_0 (32 weights / 34 bytes)
+    Q8_0,
+    /// GGML Q4_K (256 weights / 144 bytes)
+    Q4K,
+    /// GGML Q6_K (256 weights / 210 bytes)
+    Q6K,
+}
+
 pub enum MetalWeightMatrix {
     Dense {
         weight: MetalBuffer,
@@ -182,6 +199,13 @@ pub enum MetalWeightMatrix {
         in_features: usize,
         scale_is_bf16: u32,
         bias_is_bf16: u32,
+        byte_len: usize,
+    },
+    Gguf {
+        weight: MetalBuffer,
+        quant_type: GgmlQuantType,
+        out_features: usize,
+        in_features: usize,
         byte_len: usize,
     },
 }
@@ -210,8 +234,9 @@ impl MetalWeightMatrix {
 
     pub fn byte_len(&self) -> usize {
         match self {
-            MetalWeightMatrix::Dense { byte_len, .. } => *byte_len,
-            MetalWeightMatrix::Quantized { byte_len, .. } => *byte_len,
+            MetalWeightMatrix::Dense { byte_len, .. }
+            | MetalWeightMatrix::Quantized { byte_len, .. }
+            | MetalWeightMatrix::Gguf { byte_len, .. } => *byte_len,
         }
     }
 
@@ -223,6 +248,11 @@ impl MetalWeightMatrix {
                 ..
             }
             | MetalWeightMatrix::Quantized {
+                out_features,
+                in_features,
+                ..
+            }
+            | MetalWeightMatrix::Gguf {
                 out_features,
                 in_features,
                 ..

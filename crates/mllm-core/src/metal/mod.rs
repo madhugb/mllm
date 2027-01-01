@@ -10,7 +10,7 @@ mod tests;
 
 pub use batch::{KvQuantMode, MetalBatch};
 pub use buffer::{
-    MetalBuffer, MetalStackedMoeWeights, MetalWeightMatrix, packed_q4_g64_row_bytes,
+    GgmlQuantType, MetalBuffer, MetalStackedMoeWeights, MetalWeightMatrix, packed_q4_g64_row_bytes,
 };
 pub use context::{InFlightCmd, MetalContext};
 

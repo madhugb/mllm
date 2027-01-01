@@ -881,6 +881,25 @@ impl<'a> MetalBatch<'a> {
                     },
                 );
             }
+            MetalWeightMatrix::Gguf {
+                weight,
+                quant_type,
+                out_features,
+                in_features,
+                ..
+            } => {
+                self.encode_gguf_linear(
+                    x,
+                    seq_len,
+                    weight,
+                    *quant_type,
+                    *out_features,
+                    *in_features,
+                    bias,
+                    out,
+                    out_f32,
+                );
+            }
         }
     }
 

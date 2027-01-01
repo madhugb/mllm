@@ -14,6 +14,7 @@ const SHADER_MODULES: &[&str] = &[
     "vision_gemma4",
     "qwen4",
     "kv_quant",
+    "gguf_quant",
 ];
 
 fn compile_air(std_flag: &str, shader_src: &Path, air_path: &Path) -> bool {

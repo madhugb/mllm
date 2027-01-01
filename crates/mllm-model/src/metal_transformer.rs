@@ -326,11 +326,118 @@ pub struct MetalTransformerModel {
 
 impl MetalTransformerModel {
     pub fn load_from_dir(model_dir: &Path) -> Result<Self> {
+        if model_dir.is_file()
+            && model_dir
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+        {
+            return Self::load_from_gguf(model_dir);
+        }
         let config = ModelConfig::from_dir(model_dir)?;
         let store = SafetensorsStore::open_dir(model_dir)?;
         let mut shard_cache: HashMap<usize, MetalBuffer> = HashMap::new();
         let ctx = MetalContext::new_with_prewarm(store.shards(), &mut shard_cache)?;
         Self::from_store_with_cache(ctx, config, &store, shard_cache)
+    }
+
+    /// Loads a zero-copy `mmap` GGUF v2/v3 checkpoint (`Q8_0`, `Q4_K`, `Q6_K`, `F16`, `BF16`, `F32`)
+    /// directly onto Apple Silicon Metal unified memory.
+    pub fn load_from_gguf(gguf_path: &Path) -> Result<Self> {
+        let store = crate::gguf::GgufStore::open(gguf_path)?;
+        let config = store.to_model_config()?;
+        let ctx = MetalContext::new()?;
+        let mut shard_cache: HashMap<usize, MetalBuffer> = HashMap::new();
+
+        let embed_tokens = store.bind_metal_weight(&ctx, "token_embd.weight", &mut shard_cache)?;
+        let mut active_weight_bytes = embed_tokens.byte_len();
+
+        let mut layers = Vec::with_capacity(config.num_hidden_layers);
+        for i in 0..config.num_hidden_layers {
+            let p = format!("blk.{i}");
+            let input_layernorm = ctx.from_f32_slice(&store.load_f32_vec(&format!("{p}.attn_norm.weight"))?)?;
+            let q_proj = store.bind_metal_weight(&ctx, &format!("{p}.attn_q.weight"), &mut shard_cache)?;
+            let k_proj = store.bind_metal_weight(&ctx, &format!("{p}.attn_k.weight"), &mut shard_cache)?;
+            let v_proj = store.bind_metal_weight(&ctx, &format!("{p}.attn_v.weight"), &mut shard_cache)?;
+            let o_proj = store.bind_metal_weight(&ctx, &format!("{p}.attn_output.weight"), &mut shard_cache)?;
+
+            let load_opt = |name: String| -> Result<Option<MetalBuffer>> {
+                if store.contains(&name) {
+                    Ok(Some(ctx.from_f32_slice(&store.load_f32_vec(&name)?)?))
+                } else {
+                    Ok(None)
+                }
+            };
+            let q_bias = load_opt(format!("{p}.attn_q.bias"))?;
+            let k_bias = load_opt(format!("{p}.attn_k.bias"))?;
+            let v_bias = load_opt(format!("{p}.attn_v.bias"))?;
+            let o_bias = load_opt(format!("{p}.attn_output.bias"))?;
+            let q_norm = load_opt(format!("{p}.attn_q_norm.weight"))?;
+            let k_norm = load_opt(format!("{p}.attn_k_norm.weight"))?;
+
+            let post_attention_layernorm = ctx.from_f32_slice(&store.load_f32_vec(&format!("{p}.ffn_norm.weight"))?)?;
+            let gate_proj = store.bind_metal_weight(&ctx, &format!("{p}.ffn_gate.weight"), &mut shard_cache)?;
+            let up_proj = store.bind_metal_weight(&ctx, &format!("{p}.ffn_up.weight"), &mut shard_cache)?;
+            let down_proj = store.bind_metal_weight(&ctx, &format!("{p}.ffn_down.weight"), &mut shard_cache)?;
+
+            active_weight_bytes += q_proj.byte_len()
+                + k_proj.byte_len()
+                + v_proj.byte_len()
+                + o_proj.byte_len()
+                + gate_proj.byte_len()
+                + up_proj.byte_len()
+                + down_proj.byte_len();
+
+            layers.push(MetalLayer {
+                input_layernorm,
+                q_proj,
+                k_proj,
+                v_proj,
+                o_proj,
+                q_bias,
+                k_bias,
+                v_bias,
+                o_bias,
+                q_norm,
+                k_norm,
+                post_attention_layernorm,
+                gate_proj,
+                up_proj,
+                down_proj,
+                packed: None,
+            });
+        }
+
+        let final_norm = ctx.from_f32_slice(&store.load_f32_vec("output_norm.weight")?)?;
+        let lm_head = if !config.tie_word_embeddings && store.contains("output.weight") {
+            let w = store.bind_metal_weight(&ctx, "output.weight", &mut shard_cache)?;
+            active_weight_bytes += w.byte_len();
+            Some(w)
+        } else {
+            None
+        };
+
+        let inv_freq_cpu = compute_rope_inv_freq(
+            config.head_dim(),
+            config.rope_theta,
+            config.rope_scaling_spec().as_ref(),
+        );
+        let inv_freq = ctx.from_f32_slice(&inv_freq_cpu)?;
+        let scratch = MetalScratchPad::new(&ctx, &config, 128)?;
+
+        Ok(Self {
+            ctx,
+            config,
+            embed_tokens,
+            layers,
+            final_norm,
+            lm_head,
+            packed_lm_head: None,
+            inv_freq,
+            inv_freq_cpu,
+            active_weight_bytes,
+            scratch,
+        })
     }
 
     pub fn from_store(

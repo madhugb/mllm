@@ -104,6 +104,24 @@ impl<'a> MetalBatch<'a> {
                 self.encoder
                     .dispatchThreadgroups_threadsPerThreadgroup(grid, tg);
             }
+            MetalWeightMatrix::Gguf {
+                weight,
+                quant_type,
+                out_features,
+                in_features,
+                ..
+            } => {
+                self.encode_gguf_embedding_at_offset(
+                    weight,
+                    *quant_type,
+                    *out_features,
+                    *in_features,
+                    token_ids,
+                    token_id_byte_offset,
+                    seq_len,
+                    out,
+                );
+            }
         }
     }
 

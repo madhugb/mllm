@@ -13,6 +13,7 @@ use super::context::{InFlightCmd, MetalContext, check_cmd_buf_status};
 mod attention;
 mod deltanet;
 mod gemma4_vis;
+mod gguf;
 mod kv_quant;
 mod linear;
 mod linear_fused;

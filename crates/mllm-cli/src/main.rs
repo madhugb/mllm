@@ -995,6 +995,47 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Inspect { model } => {
             let model_dir = registry::resolve_model_path(&model, true)?;
             let t0 = Instant::now();
+            if model_dir.is_file()
+                && model_dir
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+            {
+                let gguf = mllm_model::GgufStore::open(&model_dir)?;
+                let cfg = gguf.to_model_config()?;
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                println!("=== mllm inspect (GGUF v{}) ===", gguf.version);
+                println!("path           : {}", model_dir.display());
+                println!("architecture   : {}", gguf.architecture());
+                println!("layers         : {}", cfg.num_hidden_layers);
+                println!("hidden_size    : {}", cfg.hidden_size);
+                println!("intermediate   : {}", cfg.intermediate_size);
+                println!(
+                    "heads (Q / KV) : {} / {} (head_dim={})",
+                    cfg.num_attention_heads,
+                    cfg.num_kv_heads(),
+                    cfg.head_dim()
+                );
+                println!("vocab_size     : {}", cfg.vocab_size);
+                println!("tie_embeddings : {}", cfg.tie_word_embeddings);
+                println!(
+                    "gguf tensors   : {} tensors, {:.2} MB (zero-copy mmap in {:.1} ms)",
+                    gguf.tensors.len(),
+                    gguf.total_tensor_bytes() as f64 / (1024.0 * 1024.0),
+                    elapsed_ms
+                );
+                println!("sample tensors :");
+                let mut names: Vec<&str> = gguf.tensors.keys().map(String::as_str).collect();
+                names.sort();
+                for name in names.into_iter().take(12) {
+                    let info = &gguf.tensors[name];
+                    println!(
+                        "  - {name:<52} {:?} {:?} ({} B)",
+                        info.gguf_type, info.shape, info.byte_len
+                    );
+                }
+                return Ok(());
+            }
             let cfg = ModelConfig::from_dir(&model_dir)?;
             let store = SafetensorsStore::open_dir(&model_dir)?;
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;

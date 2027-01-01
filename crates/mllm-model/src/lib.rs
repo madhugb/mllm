@@ -1,5 +1,6 @@
 pub mod config;
 pub mod error;
+pub mod gguf;
 pub mod kv_cache;
 #[cfg(target_os = "macos")]
 pub mod gemma4_metal;
@@ -22,6 +23,7 @@ pub mod vision;
 
 pub use config::ModelConfig;
 pub use error::{ModelError, Result};
+pub use gguf::{GgufStore, GgufTensorInfo, GgufType};
 #[cfg(target_os = "macos")]
 pub use gemma4_metal::{
     Gemma4KvSnapshot, Gemma4MetalModel, Gemma4MetalState, Gemma4PreprocessedImage,

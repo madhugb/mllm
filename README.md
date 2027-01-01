@@ -78,7 +78,7 @@ All numbers below were measured on an **Apple Mac mini M5 Pro (20-core GPU, 64 G
 
 ## Supported Models
 
-`mllm` loads standard HuggingFace / MLX Safetensors directories (`config.json`, `tokenizer.json`, `*.safetensors`) in **4-bit, 6-bit, and 8-bit MLX affine quantization** (FP16 & BF16 scales/biases) as well as dense **FP16/BF16**.
+`mllm` loads standard HuggingFace / MLX Safetensors directories (`config.json`, `tokenizer.json`, `*.safetensors`) in **4-bit, 6-bit, and 8-bit MLX affine quantization** (FP16 & BF16 scales/biases), dense **FP16/BF16**, and **zero-copy `mmap` GGUF v2/v3** checkpoints (`Q4_K_M`, `Q6_K`, `Q8_0`, `F16`, `BF16`, `F32`) directly with no conversion step.
 
 | Family | `model_type` | MoE | Vision | Prefix Cache | Native Tools & Reasoning | Speculative Decoding |
 |---|---|:---:|:---:|:---:|:---:|:---:|
@@ -120,10 +120,14 @@ This produces a single optimized binary at `target/release/mllm`.
 # List locally cached models & aliases
 ./target/release/mllm list
 
-# Run directly by alias, HuggingFace org/repo, or local directory path
+# Run directly by alias, HuggingFace org/repo, local directory, or .gguf file
 ./target/release/mllm run qwen4:35b \
   --prompt "Write a lock-free SPSC ring buffer in Rust." \
   --max-tokens 512
+
+# Point directly at an existing Ollama / LM Studio / HuggingFace GGUF file (zero-copy mmap)
+./target/release/mllm run /path/to/model-Q4_K_M.gguf \
+  --prompt "Explain Metal simdgroups in 3 bullets."
 ```
 
 With vision or reasoning enabled:
@@ -262,12 +266,28 @@ flowchart LR
     Core --> GPU["Apple Silicon GPU<br/>Unified Memory + Neural Accelerators"]
 ```
 
+### Embedding in macOS / iOS / iPadOS Apps (`MLLMKit` SwiftPM SDK)
+
+Build the `XCFramework` (`./scripts/build-xcframework.sh`) and embed `MLLMKit` (`sdk/swift/MLLMKit`) in any Swift or SwiftUI app with `< 10` lines of Swift and zero Python/C++ setup:
+
+```swift
+import MLLMKit
+
+let engine = try MLLMEngine(modelPath: "/path/to/model")
+for try await token in engine.stream("Explain Apple Silicon unified memory in one sentence.") {
+    print(token, terminator: "")
+}
+```
+
+Use `.mllmBackgroundLifecycle(engine)` on SwiftUI views to automatically pause Metal GPU submissions when an iOS/iPadOS app moves to the background.
+
 ### Workspace Layout
 
 | Crate | Responsibilities |
 |---|---|
-| [`crates/mllm-core`](crates/mllm-core) | Modular Metal 4 runtime (`src/metal/`), parallel build-time `.metallib` compilation (`build.rs`), 10 focused MSL shader modules (`shaders/*.metal`), and CPU reference parity ops |
-| [`crates/mllm-model`](crates/mllm-model) | Model engines (`qwen3_5_metal`, `gemma4_metal`, `metal_transformer`) + shared plumbing (`metal_common`), `mmap` Safetensors & Qwen 4 PLE reader, pure-Rust BPE/SentencePiece tokenizer, streaming tool/reasoning parsers, constrained JSON automaton, speculative decoding, and LRU prefix cache |
+| [`crates/mllm-core`](crates/mllm-core) | Modular Metal 4 runtime (`src/metal/`), parallel build-time `.metallib` compilation (`build.rs`), focused MSL shader modules (`shaders/*.metal`, including Q8/Q4 KV cache and GGUF `Q8_0`/`Q4_K`/`Q6_K`), Apple memory-pressure guards, and CPU reference parity ops |
+| [`crates/mllm-model`](crates/mllm-model) | Model engines (`qwen3_5_metal`, `gemma4_metal`, `metal_transformer`) + shared plumbing (`metal_common`), zero-copy `mmap` Safetensors, GGUF v2/v3, and Qwen 4 PLE readers, pure-Rust BPE/SentencePiece tokenizer, streaming tool/reasoning parsers, constrained JSON automaton, speculative decoding, and RAM + SSD `mmap` prefix cache |
+| [`crates/mllm-ffi`](crates/mllm-ffi) | Panic-safe, thread-safe C-ABI (`include/mllm.h`) powering the SwiftPM [`MLLMKit`](sdk/swift/MLLMKit) `XCFramework` for macOS, iOS, and iPadOS |
 | [`crates/mllm-cli`](crates/mllm-cli) | `pull`, `list`, `rm`, `run`, `serve`, `stdio`, `bench`, and `inspect` commands plus the Axum OpenAI + Anthropic HTTP/SSE server |
 
 For deep dives into kernel design, memory ceilings, and inference concepts, see [docs/ARCHITECTURE_DEEP_DIVE.md](docs/ARCHITECTURE_DEEP_DIVE.md), [SPEC.md](SPEC.md), and [References.md](References.md).
@@ -280,7 +300,6 @@ For deep dives into kernel design, memory ceilings, and inference concepts, see 
 
 - **Apple Silicon / Metal only** for GPU acceleration (CPU backend exists primarily for small tests and parity checks).
 - **Single-stream GPU worker** (optimized for low-latency personal coding agents & local apps; no multi-tenant continuous batching yet).
-- **MLX Safetensors format** (no GGUF loader yet).
 
 ---
 

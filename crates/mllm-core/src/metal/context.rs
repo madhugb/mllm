@@ -838,6 +838,38 @@ impl MetalContext {
         Ok(buf)
     }
 
+    /// Zero-copy binds a `[offset .. offset + len]` byte range from an `Arc<Mmap>` (e.g. a
+    /// GGUF file) directly into unified Metal memory using page-aligned `newBufferWithBytesNoCopy`.
+    pub fn bind_mmap_slice(
+        &self,
+        mmap: &Arc<Mmap>,
+        offset: usize,
+        len: usize,
+        shard_cache: &mut HashMap<usize, MetalBuffer>,
+    ) -> Result<MetalBuffer> {
+        if offset.saturating_add(len) > mmap.len() {
+            return Err(CoreError::OutOfBounds(format!(
+                "mmap slice [{offset}..{}] exceeds file length {}",
+                offset.saturating_add(len),
+                mmap.len()
+            )));
+        }
+        let base_addr = mmap.as_ptr() as usize;
+        if let Some(base_buf) = shard_cache.get(&base_addr) {
+            return Ok(base_buf.slice(offset, len));
+        }
+        if let Ok(base_buf) = self.wrap_mmap_shard(Arc::clone(mmap)) {
+            let view = base_buf.slice(offset, len);
+            shard_cache.insert(base_addr, base_buf);
+            return Ok(view);
+        }
+        // Fallback copy if file is not page-aligned/mappable.
+        let mut buf = self.alloc_bytes(len)?;
+        buf.as_bytes_mut()
+            .copy_from_slice(&mmap[offset..offset + len]);
+        Ok(buf)
+    }
+
     /// Wraps a `Tensor` into a `MetalBuffer`.
     /// When backed by a memory-mapped Safetensors file and 8-byte aligned (required for
     /// `uint` / `uint2` / `float2` Metal shader loads), wraps the entire shard ONCE via

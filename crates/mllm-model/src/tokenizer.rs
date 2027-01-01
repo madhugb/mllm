@@ -60,6 +60,14 @@ pub struct BpeTokenizer {
 
 impl BpeTokenizer {
     pub fn from_dir(model_dir: &Path) -> Result<Self> {
+        if model_dir.is_file()
+            && model_dir
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+        {
+            return crate::gguf::GgufStore::open(model_dir)?.to_tokenizer();
+        }
         let path = model_dir.join("tokenizer.json");
         let text = fs::read_to_string(&path).map_err(|e| {
             ModelError::Tokenizer(format!("failed to read {}: {e}", path.display()))
