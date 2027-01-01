@@ -22,6 +22,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Determine release tag
         id: tag
@@ -119,7 +121,7 @@ jobs:
         id: notes
         run: |
           TAG="${{ steps.tag.outputs.tag }}"
-          BODY=$(git tag -l --format='%(contents)' "$TAG" || true)
+          BODY=$(git tag -l --format='%(contents:subject)%0a%0a%(contents:body)' "$TAG" | sed '/^-----BEGIN /,$d' || true)
           {
             echo "body<<EOF"
             echo "$BODY"
