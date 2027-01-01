@@ -37,7 +37,7 @@ pub use gemma4_metal::{
 };
 pub use kv_cache::KvCache;
 #[cfg(target_os = "macos")]
-pub use metal_transformer::{DenseKvSnapshot, MetalKvCache, MetalTransformerModel};
+pub use metal_transformer::{DenseKvSnapshot, LayerShardSpec, MetalKvCache, MetalTransformerModel};
 pub use paged_kv::{KV_BLOCK_SIZE, PagedKvStats, RadixBlockAllocator};
 #[cfg(target_os = "macos")]
 pub use paged_kv::{MetalPagedKvPool, MetalPagedLayerKv};

@@ -1,6 +1,8 @@
 #[cfg(target_os = "macos")]
 mod anthropic;
 #[cfg(target_os = "macos")]
+mod cluster;
+#[cfg(target_os = "macos")]
 mod embeddings;
 mod registry;
 #[cfg(target_os = "macos")]
@@ -165,9 +167,24 @@ enum Commands {
         #[arg(long, default_value_t = 5)]
         draft_k: usize,
 
+        /// Enable multi-Mac pipeline-parallel cluster inference (auto-discovers peers via Bonjour/LAN)
+        #[arg(long, default_value_t = false)]
+        cluster: bool,
+
+        /// Explicit cluster worker addresses (e.g. `192.168.1.20:9001,192.168.1.21:9001`)
+        #[arg(long, value_delimiter = ',')]
+        peers: Vec<String>,
+
         /// Execution device (defaults to metal on macOS)
         #[arg(long, value_enum, default_value_t = default_device())]
         device: CliDevice,
+    },
+
+    /// Start a secondary Mac cluster worker node (Bonjour `_mllm-worker._tcp` + TCP pipeline)
+    Worker {
+        /// TCP port to listen on for coordinator shard connections
+        #[arg(short, long, default_value_t = 9001)]
+        port: u16,
     },
 
     /// Start minimal OpenAI & Cerebras-compatible HTTP/SSE server (Metal)
@@ -344,6 +361,8 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             draft,
             ngram,
             draft_k,
+            cluster: use_cluster,
+            peers,
             device,
         } => {
             let model_dir = registry::resolve_model_path(&model, true)?;
@@ -373,6 +392,80 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 CliDevice::Metal => {
                     #[cfg(not(target_os = "macos"))]
                     return Err("Metal backend is only available on macOS".into());
+
+                    #[cfg(target_os = "macos")]
+                    if use_cluster || !peers.is_empty() {
+                        let resolved_peers = if peers.is_empty() {
+                            eprintln!("[mllm-cluster] scanning LAN / Thunderbolt for `_mllm-worker._tcp` peers...");
+                            cluster::discover_peers(1500)
+                        } else {
+                            peers
+                        };
+                        let cfg = ModelConfig::from_dir(&model_dir)?;
+                        let prompt_str = if raw {
+                            prompt.clone()
+                        } else {
+                            let mut msgs = Vec::new();
+                            if let Some(sys) = system.as_deref() {
+                                msgs.push(("system", sys));
+                            }
+                            msgs.push(("user", prompt.as_str()));
+                            tokenizer.format_messages(&cfg.model_type, &msgs)
+                        };
+                        let prompt_tokens = tokenizer.encode(&prompt_str);
+                        if prompt_tokens.is_empty() {
+                            return Err("encoded prompt is empty".into());
+                        }
+                        let eos_ids = collect_eos_ids(&cfg, &tokenizer);
+                        let max_seq = (prompt_tokens.len() + max_tokens + 64).max(512);
+                        let mut pipe = cluster::ClusterPipeline::connect(
+                            &model_dir,
+                            &resolved_peers,
+                            max_seq,
+                        )?;
+                        let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        eprintln!(
+                            "[mllm-cluster] loaded {} ({}) in {:.1} ms | prompt: {} tokens",
+                            cfg.model_type,
+                            pipe.summary(),
+                            load_ms,
+                            prompt_tokens.len()
+                        );
+                        let mut stdout = io::stdout().lock();
+                        let mut decoder = StreamDecoder::new(&tokenizer, true);
+                        let time_info = pipe.generate(
+                            &prompt_tokens,
+                            max_tokens,
+                            temperature,
+                            top_p,
+                            seed,
+                            &eos_ids,
+                            |tok| {
+                                let piece = decoder.push(tok);
+                                if !piece.is_empty() {
+                                    let _ = write!(stdout, "{piece}");
+                                    let _ = stdout.flush();
+                                }
+                                true
+                            },
+                        )?;
+                        let tail = decoder.flush();
+                        if !tail.is_empty() {
+                            let _ = write!(stdout, "{tail}");
+                        }
+                        let _ = writeln!(stdout);
+                        let _ = stdout.flush();
+                        eprintln!(
+                            "[mllm-cluster] prefill: {} tok in {:.1} ms ({:.1} tok/s) | decode: {} tok in {:.1} ms ({:.1} tok/s)",
+                            time_info.prompt_tokens,
+                            time_info.prompt_ms,
+                            time_info.prefill_tok_per_sec,
+                            time_info.completion_tokens,
+                            time_info.decode_ms,
+                            time_info.decode_tok_per_sec,
+                        );
+                        return Ok(());
+                    }
 
                     #[cfg(target_os = "macos")]
                     let loaded = {
@@ -739,6 +832,17 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
+        Commands::Worker { port } => {
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = port;
+                return Err("`mllm worker` requires macOS Metal".into());
+            }
+            #[cfg(target_os = "macos")]
+            {
+                cluster::run_worker(port)?;
+            }
+        }
         Commands::Serve {
             model,
             draft,

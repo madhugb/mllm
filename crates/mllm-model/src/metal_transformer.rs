@@ -332,6 +332,27 @@ impl MetalScratchPad {
     }
 }
 
+/// Describes a contiguous subset of transformer layers assigned to one Mac in a
+/// pipeline-parallel cluster (`start_layer..end_layer`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayerShardSpec {
+    pub start_layer: usize,
+    pub end_layer: usize,
+    pub has_embed: bool,
+    pub has_head: bool,
+}
+
+impl LayerShardSpec {
+    pub fn full(num_layers: usize) -> Self {
+        Self {
+            start_layer: 0,
+            end_layer: num_layers,
+            has_embed: true,
+            has_head: true,
+        }
+    }
+}
+
 /// Apple Silicon Metal-accelerated Transformer (Llama 3 / Qwen 2.5 / Qwen 3).
 pub struct MetalTransformerModel {
     ctx: MetalContext,
@@ -349,34 +370,59 @@ pub struct MetalTransformerModel {
 
 impl MetalTransformerModel {
     pub fn load_from_dir(model_dir: &Path) -> Result<Self> {
+        Self::load_from_dir_sharded(model_dir, None)
+    }
+
+    /// Loads either the full model (`shard = None`) or a contiguous layer shard
+    /// (`shard = Some(LayerShardSpec)`) for multi-Mac pipeline-parallel inference.
+    pub fn load_from_dir_sharded(
+        model_dir: &Path,
+        shard: Option<LayerShardSpec>,
+    ) -> Result<Self> {
         if model_dir.is_file()
             && model_dir
                 .extension()
                 .and_then(|s| s.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
         {
-            return Self::load_from_gguf(model_dir);
+            return Self::load_from_gguf_sharded(model_dir, shard);
         }
         let config = ModelConfig::from_dir(model_dir)?;
+        let spec = shard.unwrap_or_else(|| LayerShardSpec::full(config.num_hidden_layers));
         let store = SafetensorsStore::open_dir(model_dir)?;
         let mut shard_cache: HashMap<usize, MetalBuffer> = HashMap::new();
-        let ctx = MetalContext::new_with_prewarm(store.shards(), &mut shard_cache)?;
-        Self::from_store_with_cache(ctx, config, &store, shard_cache)
+        let ctx = if shard.is_none() {
+            MetalContext::new_with_prewarm(store.shards(), &mut shard_cache)?
+        } else {
+            MetalContext::new()?
+        };
+        Self::from_store_with_cache_sharded(ctx, config, &store, shard_cache, spec)
     }
 
     /// Loads a zero-copy `mmap` GGUF v2/v3 checkpoint (`Q8_0`, `Q4_K`, `Q6_K`, `F16`, `BF16`, `F32`)
     /// directly onto Apple Silicon Metal unified memory.
     pub fn load_from_gguf(gguf_path: &Path) -> Result<Self> {
+        Self::load_from_gguf_sharded(gguf_path, None)
+    }
+
+    fn load_from_gguf_sharded(gguf_path: &Path, shard: Option<LayerShardSpec>) -> Result<Self> {
         let store = crate::gguf::GgufStore::open(gguf_path)?;
         let config = store.to_model_config()?;
+        let spec = shard.unwrap_or_else(|| LayerShardSpec::full(config.num_hidden_layers));
+        if spec.start_layer > spec.end_layer || spec.end_layer > config.num_hidden_layers {
+            return Err(ModelError::InvalidConfig(format!(
+                "invalid layer shard {}..{} for {}-layer model",
+                spec.start_layer, spec.end_layer, config.num_hidden_layers
+            )));
+        }
         let ctx = MetalContext::new()?;
         let mut shard_cache: HashMap<usize, MetalBuffer> = HashMap::new();
 
         let embed_tokens = store.bind_metal_weight(&ctx, "token_embd.weight", &mut shard_cache)?;
         let mut active_weight_bytes = 0usize;
 
-        let mut layers = Vec::with_capacity(config.num_hidden_layers);
-        for i in 0..config.num_hidden_layers {
+        let mut layers = Vec::with_capacity(spec.end_layer - spec.start_layer);
+        for i in spec.start_layer..spec.end_layer {
             let p = format!("blk.{i}");
             let input_layernorm = ctx.from_f32_slice(&store.load_f32_vec(&format!("{p}.attn_norm.weight"))?)?;
             let q_proj = store.bind_metal_weight(&ctx, &format!("{p}.attn_q.weight"), &mut shard_cache)?;
@@ -432,12 +478,14 @@ impl MetalTransformerModel {
         }
 
         let final_norm = ctx.from_f32_slice(&store.load_f32_vec("output_norm.weight")?)?;
-        let lm_head = if !config.tie_word_embeddings && store.contains("output.weight") {
+        let lm_head = if spec.has_head && !config.tie_word_embeddings && store.contains("output.weight") {
             let w = store.bind_metal_weight(&ctx, "output.weight", &mut shard_cache)?;
             active_weight_bytes += w.byte_len();
             Some(w)
         } else {
-            active_weight_bytes += embed_tokens.byte_len();
+            if spec.has_head {
+                active_weight_bytes += embed_tokens.byte_len();
+            }
             None
         };
 
@@ -469,15 +517,23 @@ impl MetalTransformerModel {
         config: ModelConfig,
         store: &SafetensorsStore,
     ) -> Result<Self> {
-        Self::from_store_with_cache(ctx, config, store, HashMap::new())
+        let spec = LayerShardSpec::full(config.num_hidden_layers);
+        Self::from_store_with_cache_sharded(ctx, config, store, HashMap::new(), spec)
     }
 
-    fn from_store_with_cache(
+    fn from_store_with_cache_sharded(
         ctx: MetalContext,
         config: ModelConfig,
         store: &SafetensorsStore,
         mut shard_cache: HashMap<usize, MetalBuffer>,
+        spec: LayerShardSpec,
     ) -> Result<Self> {
+        if spec.start_layer > spec.end_layer || spec.end_layer > config.num_hidden_layers {
+            return Err(ModelError::InvalidConfig(format!(
+                "invalid layer shard {}..{} for {}-layer model",
+                spec.start_layer, spec.end_layer, config.num_hidden_layers
+            )));
+        }
         let (default_bits, default_group) = config
             .quantization
             .as_ref()
@@ -491,10 +547,10 @@ impl MetalTransformerModel {
             store.load_weight_matrix("model.embed_tokens", h, default_bits, default_group)?;
         let embed_tokens = ctx.bind_weight_matrix(&embed_wm, &mut shard_cache)?;
 
-        let mut layers = Vec::with_capacity(config.num_hidden_layers);
+        let mut layers = Vec::with_capacity(spec.end_layer - spec.start_layer);
         let mut active_weight_bytes = 0usize;
 
-        for l in 0..config.num_hidden_layers {
+        for l in spec.start_layer..spec.end_layer {
             let p = format!("model.layers.{l}");
             let input_layernorm =
                 ctx.from_f32_slice(&store.load_f32_vec(&format!("{p}.input_layernorm.weight"))?)?;
@@ -572,13 +628,15 @@ impl MetalTransformerModel {
         }
 
         let final_norm = ctx.from_f32_slice(&store.load_f32_vec("model.norm.weight")?)?;
-        let lm_head = if store.contains("lm_head.weight") {
+        let lm_head = if spec.has_head && store.contains("lm_head.weight") {
             let wm = store.load_weight_matrix("lm_head", h, default_bits, default_group)?;
             let m_wm = ctx.bind_weight_matrix(&wm, &mut shard_cache)?;
             active_weight_bytes += m_wm.byte_len();
             Some(m_wm)
         } else {
-            active_weight_bytes += embed_tokens.byte_len();
+            if spec.has_head {
+                active_weight_bytes += embed_tokens.byte_len();
+            }
             None
         };
 
@@ -586,7 +644,9 @@ impl MetalTransformerModel {
         // (e.g. Qwen2.5-3B: eliminates 6-buffer DRAM bank thrashing -> 265-287 GB/s on M5 Pro!).
         let kv_dim = config.num_kv_heads() * config.head_dim();
         let lm_ref = lm_head.as_ref().unwrap_or(&embed_tokens);
-        let can_pack = h == 2048
+        let can_pack = spec.has_embed
+            && spec.has_head
+            && h == 2048
             && q_dim == 2048
             && ff.is_multiple_of(64)
             && kv_dim.is_multiple_of(2)
@@ -716,11 +776,15 @@ impl MetalTransformerModel {
     pub fn create_kv_cache(&self, max_seq_len: usize) -> Result<MetalKvCache> {
         MetalKvCache::new(
             &self.ctx,
-            self.config.num_hidden_layers,
+            self.layers.len(),
             self.config.num_kv_heads(),
             max_seq_len,
             self.config.head_dim(),
         )
+    }
+
+    pub fn num_loaded_layers(&self) -> usize {
+        self.layers.len()
     }
 
     /// Core single-command-buffer forward pass encoder.
@@ -2712,6 +2776,540 @@ impl MetalTransformerModel {
             results.push(emb);
         }
         Ok(results)
+    }
+
+    /// Runs `self.layers` for a pipeline-parallel stage (shared by embed, middle, and head stages).
+    #[allow(clippy::too_many_arguments)]
+    fn encode_stage_layers(
+        &self,
+        batch: &mllm_core::metal::MetalBatch<'_>,
+        seq_len: usize,
+        start_pos: usize,
+        max_seq_len: usize,
+        kv_cache: &MetalKvCache,
+        dq_scratch: Option<&MetalBuffer>,
+    ) -> bool {
+        let h = self.config.hidden_size;
+        let n_heads = self.config.num_attention_heads;
+        let n_kv_heads = self.config.num_kv_heads();
+        let head_dim = self.config.head_dim();
+        let eps = self.config.rms_norm_eps;
+
+        let mut pending_residual = false;
+        for (l_idx, layer) in self.layers.iter().enumerate() {
+            if !pending_residual {
+                batch.encode_rms_norm(
+                    &self.scratch.hidden,
+                    0,
+                    &layer.input_layernorm,
+                    &self.scratch.normed,
+                    seq_len,
+                    h,
+                    eps,
+                );
+            } else {
+                batch.encode_rms_norm_residual(
+                    &self.scratch.hidden,
+                    &self.scratch.proj_out,
+                    &layer.input_layernorm,
+                    &self.scratch.normed,
+                    seq_len,
+                    h,
+                    eps,
+                );
+            }
+            batch.barrier();
+
+            if !(seq_len == 1
+                && batch.try_encode_qmv_qkv(
+                    &self.scratch.normed,
+                    &layer.q_proj,
+                    layer.q_bias.as_ref(),
+                    &layer.k_proj,
+                    layer.k_bias.as_ref(),
+                    &layer.v_proj,
+                    layer.v_bias.as_ref(),
+                    &self.scratch.q,
+                    &self.scratch.k,
+                    &self.scratch.v,
+                ))
+            {
+                batch.encode_linear_with_scratch(
+                    &self.scratch.normed,
+                    seq_len,
+                    &layer.q_proj,
+                    layer.q_bias.as_ref(),
+                    &self.scratch.q,
+                    dq_scratch,
+                );
+                batch.encode_linear_with_scratch(
+                    &self.scratch.normed,
+                    seq_len,
+                    &layer.k_proj,
+                    layer.k_bias.as_ref(),
+                    &self.scratch.k,
+                    dq_scratch,
+                );
+                batch.encode_linear_with_scratch(
+                    &self.scratch.normed,
+                    seq_len,
+                    &layer.v_proj,
+                    layer.v_bias.as_ref(),
+                    &self.scratch.v,
+                    dq_scratch,
+                );
+            }
+            batch.barrier();
+
+            let kv_layer = &kv_cache.layers[l_idx];
+            let has_qk_norm = layer.q_norm.is_some() || layer.k_norm.is_some();
+            let fused_qk_norm =
+                head_dim == 128 && layer.q_norm.is_some() && layer.k_norm.is_some();
+
+            if seq_len == 1 && fused_qk_norm && start_pos + 1 <= 1024 {
+                batch.encode_sdpa_decode_1pass_qk_norm_rope_d128(
+                    &self.scratch.q,
+                    &self.scratch.k,
+                    &self.scratch.v,
+                    layer.q_norm.as_ref().unwrap(),
+                    layer.k_norm.as_ref().unwrap(),
+                    &kv_layer.k,
+                    &kv_layer.v,
+                    &self.inv_freq,
+                    &self.scratch.attn_out,
+                    n_heads,
+                    n_kv_heads,
+                    start_pos,
+                    max_seq_len,
+                    eps,
+                );
+                batch.barrier();
+            } else if seq_len == 1
+                && !has_qk_norm
+                && start_pos + 1 <= 1024
+                && head_dim <= 128
+                && head_dim.is_multiple_of(4)
+            {
+                batch.encode_sdpa_decode_1pass_rope(
+                    &self.scratch.q,
+                    &self.scratch.k,
+                    &self.scratch.v,
+                    &kv_layer.k,
+                    &kv_layer.v,
+                    &self.inv_freq,
+                    &self.scratch.attn_out,
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    start_pos,
+                    max_seq_len,
+                );
+                batch.barrier();
+            } else {
+                if fused_qk_norm {
+                    batch.encode_qk_norm_rope_kv_write_d128(
+                        &self.scratch.q,
+                        &self.scratch.k,
+                        &self.scratch.v,
+                        layer.q_norm.as_ref().unwrap(),
+                        layer.k_norm.as_ref().unwrap(),
+                        &kv_layer.k,
+                        &kv_layer.v,
+                        &self.inv_freq,
+                        n_heads,
+                        n_kv_heads,
+                        start_pos,
+                        seq_len,
+                        max_seq_len,
+                        eps,
+                    );
+                } else {
+                    if let Some(qn) = &layer.q_norm {
+                        batch.encode_rms_norm_inplace(
+                            &self.scratch.q,
+                            qn,
+                            seq_len * n_heads,
+                            head_dim,
+                            eps,
+                        );
+                    }
+                    if let Some(kn) = &layer.k_norm {
+                        batch.encode_rms_norm_inplace(
+                            &self.scratch.k,
+                            kn,
+                            seq_len * n_kv_heads,
+                            head_dim,
+                            eps,
+                        );
+                    }
+                    if has_qk_norm {
+                        batch.barrier();
+                    }
+                    batch.encode_rope_qk_and_kv_write(
+                        &self.scratch.q,
+                        &self.scratch.k,
+                        &self.scratch.v,
+                        &kv_layer.k,
+                        &kv_layer.v,
+                        &self.inv_freq,
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        start_pos,
+                        seq_len,
+                        max_seq_len,
+                    );
+                }
+                batch.barrier();
+
+                if seq_len == 1 && start_pos + 1 > 64 {
+                    batch.encode_sdpa_decode_splitkv(
+                        &self.scratch.q,
+                        &kv_layer.k,
+                        &kv_layer.v,
+                        &self.scratch.sdpa_m,
+                        &self.scratch.sdpa_l,
+                        &self.scratch.sdpa_o,
+                        &self.scratch.attn_out,
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        start_pos,
+                        max_seq_len,
+                    );
+                } else {
+                    batch.encode_sdpa_causal(
+                        &self.scratch.q,
+                        &kv_layer.k,
+                        &kv_layer.v,
+                        &self.scratch.attn_out,
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        start_pos,
+                        seq_len,
+                        max_seq_len,
+                    );
+                }
+                batch.barrier();
+            }
+
+            if seq_len == 1
+                && batch.try_encode_linear_residual_add(
+                    &self.scratch.attn_out,
+                    &layer.o_proj,
+                    layer.o_bias.as_ref(),
+                    &self.scratch.hidden,
+                )
+            {
+                pending_residual = false;
+            } else {
+                batch.encode_linear_with_scratch(
+                    &self.scratch.attn_out,
+                    seq_len,
+                    &layer.o_proj,
+                    layer.o_bias.as_ref(),
+                    &self.scratch.proj_out,
+                    dq_scratch,
+                );
+                pending_residual = true;
+            }
+            batch.barrier();
+
+            if pending_residual {
+                batch.encode_rms_norm_residual(
+                    &self.scratch.hidden,
+                    &self.scratch.proj_out,
+                    &layer.post_attention_layernorm,
+                    &self.scratch.normed,
+                    seq_len,
+                    h,
+                    eps,
+                );
+            } else {
+                batch.encode_rms_norm(
+                    &self.scratch.hidden,
+                    0,
+                    &layer.post_attention_layernorm,
+                    &self.scratch.normed,
+                    seq_len,
+                    h,
+                    eps,
+                );
+            }
+            batch.barrier();
+
+            if !(seq_len == 1
+                && batch.try_encode_qmv_swiglu(
+                    &self.scratch.normed,
+                    &layer.gate_proj,
+                    &layer.up_proj,
+                    &self.scratch.gate,
+                ))
+            {
+                batch.encode_linear_with_scratch(
+                    &self.scratch.normed,
+                    seq_len,
+                    &layer.gate_proj,
+                    None,
+                    &self.scratch.gate,
+                    dq_scratch,
+                );
+                batch.encode_linear_with_scratch(
+                    &self.scratch.normed,
+                    seq_len,
+                    &layer.up_proj,
+                    None,
+                    &self.scratch.up,
+                    dq_scratch,
+                );
+                batch.barrier();
+                batch.encode_swiglu_inplace(
+                    &self.scratch.gate,
+                    &self.scratch.up,
+                    seq_len * self.config.intermediate_size,
+                );
+            }
+            batch.barrier();
+
+            if seq_len == 1
+                && batch.try_encode_linear_residual_add(
+                    &self.scratch.gate,
+                    &layer.down_proj,
+                    None,
+                    &self.scratch.hidden,
+                )
+            {
+                pending_residual = false;
+            } else {
+                batch.encode_linear_with_scratch(
+                    &self.scratch.gate,
+                    seq_len,
+                    &layer.down_proj,
+                    None,
+                    &self.scratch.proj_out,
+                    dq_scratch,
+                );
+                pending_residual = true;
+            }
+            batch.barrier();
+        }
+        pending_residual
+    }
+
+    /// Pipeline Stage 0 (Coordinator): embeds `tokens`, runs layers `0..split`, and returns
+    /// raw FP16 hidden activations `[seq_len * hidden_size]` ready to stream to Rank 1.
+    pub fn forward_stage_embed(
+        &mut self,
+        tokens: &[u32],
+        kv_cache: &mut MetalKvCache,
+    ) -> Result<Vec<u16>> {
+        let seq_len = tokens.len();
+        let start_pos = kv_cache.seq_len();
+        let max_seq_len = kv_cache.max_seq_len();
+        if start_pos + seq_len > max_seq_len {
+            return Err(ModelError::InvalidConfig("KV cache overflow in stage_embed".into()));
+        }
+        let h = self.config.hidden_size;
+        self.scratch.ensure_capacity(&self.ctx, &self.config, seq_len)?;
+        if seq_len >= 16 {
+            self.scratch.ensure_dequant_scratch(&self.ctx, &self.config)?;
+        }
+        let dq_scratch = if seq_len >= 16 {
+            self.scratch.dequant_scratch.as_ref()
+        } else {
+            None
+        };
+        self.scratch.token_ids.as_u32_slice_mut()[..seq_len].copy_from_slice(tokens);
+
+        let batch = if seq_len == 1 {
+            self.ctx.begin_serial_batch_with_event(false)?
+        } else {
+            self.ctx.begin_batch()?
+        };
+        batch.encode_embedding(
+            &self.embed_tokens,
+            &self.scratch.token_ids,
+            seq_len,
+            &self.scratch.hidden,
+        );
+        batch.barrier();
+
+        let pending_residual =
+            self.encode_stage_layers(&batch, seq_len, start_pos, max_seq_len, kv_cache, dq_scratch);
+        if pending_residual {
+            batch.encode_add_inplace(&self.scratch.hidden, &self.scratch.proj_out, seq_len * h);
+        }
+        batch.commit_and_wait();
+        kv_cache.seq_len += seq_len;
+        Ok(self.scratch.hidden.as_u16_slice()[..seq_len * h].to_vec())
+    }
+
+    /// Pipeline Middle Stage: takes FP16 hidden activations from previous Mac, runs local layers,
+    /// and returns FP16 hidden activations for the next Mac.
+    pub fn forward_stage_middle(
+        &mut self,
+        hidden_f16: &[u16],
+        seq_len: usize,
+        kv_cache: &mut MetalKvCache,
+    ) -> Result<Vec<u16>> {
+        let h = self.config.hidden_size;
+        if hidden_f16.len() != seq_len * h {
+            return Err(ModelError::InvalidConfig("stage_middle hidden size mismatch".into()));
+        }
+        let start_pos = kv_cache.seq_len();
+        let max_seq_len = kv_cache.max_seq_len();
+        if start_pos + seq_len > max_seq_len {
+            return Err(ModelError::InvalidConfig("KV cache overflow in stage_middle".into()));
+        }
+        self.scratch.ensure_capacity(&self.ctx, &self.config, seq_len)?;
+        if seq_len >= 16 {
+            self.scratch.ensure_dequant_scratch(&self.ctx, &self.config)?;
+        }
+        let dq_scratch = if seq_len >= 16 {
+            self.scratch.dequant_scratch.as_ref()
+        } else {
+            None
+        };
+        self.scratch.hidden.as_u16_slice_mut()[..seq_len * h].copy_from_slice(hidden_f16);
+
+        let batch = if seq_len == 1 {
+            self.ctx.begin_serial_batch_with_event(false)?
+        } else {
+            self.ctx.begin_batch()?
+        };
+        let pending_residual =
+            self.encode_stage_layers(&batch, seq_len, start_pos, max_seq_len, kv_cache, dq_scratch);
+        if pending_residual {
+            batch.encode_add_inplace(&self.scratch.hidden, &self.scratch.proj_out, seq_len * h);
+        }
+        batch.commit_and_wait();
+        kv_cache.seq_len += seq_len;
+        Ok(self.scratch.hidden.as_u16_slice()[..seq_len * h].to_vec())
+    }
+
+    /// Pipeline Final Stage: takes FP16 hidden activations, runs final layers + `final_norm` + `lm_head`,
+    /// and returns the last token's FP32 logits (or winning argmax token ID if `greedy_argmax == true`).
+    pub fn forward_stage_head(
+        &mut self,
+        hidden_f16: &[u16],
+        seq_len: usize,
+        kv_cache: &mut MetalKvCache,
+        greedy_argmax: bool,
+    ) -> Result<(Option<u32>, Vec<f32>)> {
+        let h = self.config.hidden_size;
+        let eps = self.config.rms_norm_eps;
+        let vocab = self.config.vocab_size;
+        if hidden_f16.len() != seq_len * h {
+            return Err(ModelError::InvalidConfig("stage_head hidden size mismatch".into()));
+        }
+        let start_pos = kv_cache.seq_len();
+        let max_seq_len = kv_cache.max_seq_len();
+        if start_pos + seq_len > max_seq_len {
+            return Err(ModelError::InvalidConfig("KV cache overflow in stage_head".into()));
+        }
+        self.scratch.ensure_capacity(&self.ctx, &self.config, seq_len)?;
+        self.scratch.ensure_logits_capacity(&self.ctx, &self.config, 1)?;
+        if seq_len >= 16 {
+            self.scratch.ensure_dequant_scratch(&self.ctx, &self.config)?;
+        }
+        let dq_scratch = if seq_len >= 16 {
+            self.scratch.dequant_scratch.as_ref()
+        } else {
+            None
+        };
+        self.scratch.hidden.as_u16_slice_mut()[..seq_len * h].copy_from_slice(hidden_f16);
+
+        let batch = if seq_len == 1 {
+            self.ctx.begin_serial_batch_with_event(false)?
+        } else {
+            self.ctx.begin_batch()?
+        };
+        let pending_residual =
+            self.encode_stage_layers(&batch, seq_len, start_pos, max_seq_len, kv_cache, dq_scratch);
+
+        if pending_residual {
+            if seq_len == 1 {
+                batch.encode_rms_norm_residual(
+                    &self.scratch.hidden,
+                    &self.scratch.proj_out,
+                    &self.final_norm,
+                    &self.scratch.normed,
+                    1,
+                    h,
+                    eps,
+                );
+            } else {
+                batch.encode_add_inplace(&self.scratch.hidden, &self.scratch.proj_out, seq_len * h);
+                batch.barrier();
+                let last_off = (seq_len - 1) * h * 2;
+                batch.encode_rms_norm(
+                    &self.scratch.hidden,
+                    last_off,
+                    &self.final_norm,
+                    &self.scratch.normed,
+                    1,
+                    h,
+                    eps,
+                );
+            }
+        } else {
+            let last_off = (seq_len - 1) * h * 2;
+            batch.encode_rms_norm(
+                &self.scratch.hidden,
+                last_off,
+                &self.final_norm,
+                &self.scratch.normed,
+                1,
+                h,
+                eps,
+            );
+        }
+        batch.barrier();
+
+        let lm_weight = self.lm_head.as_ref().unwrap_or(&self.embed_tokens);
+        if greedy_argmax {
+            if !batch.try_encode_qmv_lm_head_argmax(
+                &self.scratch.normed,
+                lm_weight,
+                &self.scratch.argmax_vals,
+                &self.scratch.argmax_idxs,
+                &self.scratch.argmax_out,
+                0,
+            ) {
+                batch.encode_linear_f32out(
+                    &self.scratch.normed,
+                    1,
+                    lm_weight,
+                    None,
+                    &self.scratch.logits,
+                );
+                batch.barrier();
+                batch.encode_argmax_at_offset(
+                    &self.scratch.logits,
+                    &self.scratch.argmax_vals,
+                    &self.scratch.argmax_idxs,
+                    &self.scratch.argmax_out,
+                    0,
+                    1,
+                    vocab,
+                );
+            }
+            batch.commit_and_wait();
+            kv_cache.seq_len += seq_len;
+            Ok((Some(self.scratch.argmax_out.as_u32_slice()[0]), Vec::new()))
+        } else {
+            batch.encode_linear_f32out(
+                &self.scratch.normed,
+                1,
+                lm_weight,
+                None,
+                &self.scratch.logits,
+            );
+            batch.commit_and_wait();
+            kv_cache.seq_len += seq_len;
+            Ok((None, self.scratch.logits.as_f32_slice()[..vocab].to_vec()))
+        }
     }
 }
 
