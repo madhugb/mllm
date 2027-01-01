@@ -918,7 +918,8 @@ impl MetalTransformerModel {
 
             // Optional Qwen 3 per-head QK-Norm
             let has_qk_norm = layer.q_norm.is_some() || layer.k_norm.is_some();
-            if has_qk_norm {
+            let fused_qk_norm_rope = head_dim == 128 && layer.q_norm.is_some() && layer.k_norm.is_some();
+            if has_qk_norm && !fused_qk_norm_rope {
                 if let Some(qn) = &layer.q_norm {
                     batch.encode_rms_norm_inplace(
                         &self.scratch.q,
@@ -1009,22 +1010,62 @@ impl MetalTransformerModel {
                     max_seq_len,
                 );
                 batch.barrier();
-            } else {
-                // Fused RoPE(Q) + RoPE(K) + F16 KV Cache Write in ONE dispatch!
-                batch.encode_rope_qk_and_kv_write(
+            } else if seq_len == 1
+                && fused_qk_norm_rope
+                && start_pos + 1 <= 1024
+            {
+                batch.encode_sdpa_decode_1pass_qk_norm_rope_d128(
                     &self.scratch.q,
                     &self.scratch.k,
                     &self.scratch.v,
+                    layer.q_norm.as_ref().unwrap(),
+                    layer.k_norm.as_ref().unwrap(),
                     &kv_layer.k,
                     &kv_layer.v,
                     &self.inv_freq,
+                    &self.scratch.attn_out,
                     n_heads,
                     n_kv_heads,
-                    head_dim,
                     start_pos,
-                    seq_len,
                     max_seq_len,
+                    eps,
                 );
+                batch.barrier();
+            } else {
+                // Fused QK-Norm + RoPE + KV Write (Qwen3 d=128) OR Fused RoPE(Q) + RoPE(K) + F16 KV Cache Write!
+                if fused_qk_norm_rope {
+                    batch.encode_qk_norm_rope_kv_write_d128(
+                        &self.scratch.q,
+                        &self.scratch.k,
+                        &self.scratch.v,
+                        layer.q_norm.as_ref().unwrap(),
+                        layer.k_norm.as_ref().unwrap(),
+                        &kv_layer.k,
+                        &kv_layer.v,
+                        &self.inv_freq,
+                        n_heads,
+                        n_kv_heads,
+                        start_pos,
+                        seq_len,
+                        max_seq_len,
+                        eps,
+                    );
+                } else {
+                    batch.encode_rope_qk_and_kv_write(
+                        &self.scratch.q,
+                        &self.scratch.k,
+                        &self.scratch.v,
+                        &kv_layer.k,
+                        &kv_layer.v,
+                        &self.inv_freq,
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        start_pos,
+                        seq_len,
+                        max_seq_len,
+                    );
+                }
                 batch.barrier();
 
                 // Causal GQA Attention: Multi-Threadgroup Split-KV FlashDecoding on decode when ctx > 64!

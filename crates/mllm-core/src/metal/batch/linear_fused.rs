@@ -577,6 +577,25 @@ impl<'a> MetalBatch<'a> {
         bias: Option<&MetalBuffer>,
         hidden: &MetalBuffer,
     ) -> bool {
+        if let MetalWeightMatrix::Gguf {
+            weight: w,
+            quant_type,
+            out_features,
+            in_features,
+            ..
+        } = weight
+        {
+            self.encode_gguf_linear_residual_add(
+                x,
+                w,
+                *quant_type,
+                *out_features,
+                *in_features,
+                bias,
+                hidden,
+            );
+            return true;
+        }
         if let MetalWeightMatrix::Quantized {
             weight: w,
             scales,

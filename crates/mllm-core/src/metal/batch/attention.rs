@@ -276,6 +276,62 @@ impl<'a> MetalBatch<'a> {
         );
     }
 
+    /// Fused Per-Head QK-RMSNorm + RoPE + KV Cache Write + Single-Pass Decode SDPA (`head_dim == 128`, `ctx <= 1024`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_sdpa_decode_1pass_qk_norm_rope_d128(
+        &self,
+        q_in: &MetalBuffer,
+        k_in: &MetalBuffer,
+        v_in: &MetalBuffer,
+        q_norm_w: &MetalBuffer,
+        k_norm_w: &MetalBuffer,
+        k_cache: &MetalBuffer,
+        v_cache: &MetalBuffer,
+        inv_freq: &MetalBuffer,
+        out: &MetalBuffer,
+        n_heads: usize,
+        n_kv_heads: usize,
+        start_pos: usize,
+        max_seq_len: usize,
+        eps: f32,
+    ) {
+        let params = SdpaParams {
+            n_heads: n_heads as u32,
+            n_kv_heads: n_kv_heads as u32,
+            head_dim: 128,
+            start_pos: start_pos as u32,
+            seq_len: 1,
+            max_seq_len: max_seq_len as u32,
+            scale: 1.0f32 / (128.0f32).sqrt(),
+            num_splits: 1,
+        };
+        let pipe = self.ctx.lazy_pso("sdpa_decode_1pass_qk_norm_rope_d128");
+        self.encoder.setComputePipelineState(&pipe);
+        self.set_buf(q_in, 0);
+        self.set_buf(k_in, 1);
+        self.set_buf(v_in, 2);
+        self.set_buf(q_norm_w, 3);
+        self.set_buf(k_norm_w, 4);
+        self.set_buf(k_cache, 5);
+        self.set_buf(v_cache, 6);
+        self.set_buf(inv_freq, 7);
+        self.set_buf(out, 8);
+        self.set_bytes(&params, 9);
+        self.set_bytes(&eps, 10);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: n_heads,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
     /// Fused RoPE(Q,K) + KV Cache Write + GQA Split-KV FlashDecoding for `head_dim == 128`, `gqa <= 8`.
     /// Cuts redundant KV cache reads by `gqa` (8x on Qwen2.5-3B) while saturating all GPU cores!
     /// Zero-SRAM Register-RoPE + GQA Split-KV FlashDecoding (`head_dim == 128`, `n_heads <= 32`)

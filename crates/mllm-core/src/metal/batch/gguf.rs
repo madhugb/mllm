@@ -152,10 +152,18 @@ impl<'a> MetalBatch<'a> {
         self.set_buf(bias_buf, 2);
         self.set_buf(out, 3);
         self.set_bytes(&params, 4);
-        let (rows_per_tg, tg_threads) = match quant_type {
-            GgmlQuantType::Q8_0 => (8usize, 128usize),
-            GgmlQuantType::Q4K | GgmlQuantType::Q6K => (4usize, 64usize),
+        let simds_per_tg = match quant_type {
+            GgmlQuantType::Q8_0 => 4usize,
+            GgmlQuantType::Q4K | GgmlQuantType::Q6K => {
+                if in_features > out_features {
+                    8usize
+                } else {
+                    4usize
+                }
+            }
         };
+        let rows_per_tg = simds_per_tg * 2;
+        let tg_threads = simds_per_tg * 32;
         self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
             MTLSize {
                 width: out_features.div_ceil(rows_per_tg),
@@ -206,6 +214,250 @@ impl<'a> MetalBatch<'a> {
             },
             MTLSize {
                 width: 32,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_gguf_linear_residual_add(
+        &self,
+        x: &MetalBuffer,
+        weight: &MetalBuffer,
+        quant_type: GgmlQuantType,
+        out_features: usize,
+        in_features: usize,
+        bias: Option<&MetalBuffer>,
+        hidden: &MetalBuffer,
+    ) {
+        let bias_buf = bias.unwrap_or(&self.ctx.dummy_buf);
+        let params = GgufLinearParams {
+            seq_len: 1,
+            out_features: out_features as u32,
+            in_features: in_features as u32,
+            has_linear_bias: u32::from(bias.is_some()) | 2u32, // bit 1 = in-place residual add
+        };
+        let pso_name = match quant_type {
+            GgmlQuantType::Q8_0 => "qmv_gguf_q8_0",
+            GgmlQuantType::Q4K => "qmv_gguf_q4_k",
+            GgmlQuantType::Q6K => "qmv_gguf_q6_k",
+        };
+        let simds_per_tg = match quant_type {
+            GgmlQuantType::Q8_0 => 4usize,
+            GgmlQuantType::Q4K | GgmlQuantType::Q6K => {
+                if in_features > out_features {
+                    8usize
+                } else {
+                    4usize
+                }
+            }
+        };
+        let rows_per_tg = simds_per_tg * 2;
+        let tg_threads = simds_per_tg * 32;
+        let pipe = self.ctx.lazy_pso(pso_name);
+        self.encoder.setComputePipelineState(&pipe);
+        self.set_buf(x, 0);
+        self.set_buf(weight, 1);
+        self.set_buf(bias_buf, 2);
+        self.set_buf(hidden, 3);
+        self.set_bytes(&params, 4);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: out_features.div_ceil(rows_per_tg),
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: tg_threads,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_gguf_qkv(
+        &self,
+        x: &MetalBuffer,
+        wq: &MetalBuffer,
+        q_type: GgmlQuantType,
+        q_out: usize,
+        q_bias: Option<&MetalBuffer>,
+        wk: &MetalBuffer,
+        k_type: GgmlQuantType,
+        k_out: usize,
+        k_bias: Option<&MetalBuffer>,
+        wv: &MetalBuffer,
+        v_type: GgmlQuantType,
+        v_out: usize,
+        v_bias: Option<&MetalBuffer>,
+        in_features: usize,
+        out_q: &MetalBuffer,
+        out_k: &MetalBuffer,
+        out_v: &MetalBuffer,
+    ) {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct GgufQkvParams {
+            q_out: u32,
+            k_out: u32,
+            v_out: u32,
+            in_features: u32,
+            q_type: u32,
+            k_type: u32,
+            v_type: u32,
+            bias_mask: u32,
+        }
+        let qcode = |qt: GgmlQuantType| match qt {
+            GgmlQuantType::Q8_0 => 0u32,
+            GgmlQuantType::Q4K => 1u32,
+            GgmlQuantType::Q6K => 2u32,
+        };
+        let params = GgufQkvParams {
+            q_out: q_out as u32,
+            k_out: k_out as u32,
+            v_out: v_out as u32,
+            in_features: in_features as u32,
+            q_type: qcode(q_type),
+            k_type: qcode(k_type),
+            v_type: qcode(v_type),
+            bias_mask: u32::from(q_bias.is_some())
+                | (u32::from(k_bias.is_some()) << 1)
+                | (u32::from(v_bias.is_some()) << 2),
+        };
+        let pipe = self.ctx.lazy_pso("qmv_gguf_qkv");
+        self.encoder.setComputePipelineState(&pipe);
+        self.set_buf(x, 0);
+        self.set_buf(wq, 1);
+        self.set_buf(q_bias.unwrap_or(&self.ctx.dummy_buf), 2);
+        self.set_buf(wk, 3);
+        self.set_buf(k_bias.unwrap_or(&self.ctx.dummy_buf), 4);
+        self.set_buf(wv, 5);
+        self.set_buf(v_bias.unwrap_or(&self.ctx.dummy_buf), 6);
+        self.set_buf(out_q, 7);
+        self.set_buf(out_k, 8);
+        self.set_buf(out_v, 9);
+        self.set_bytes(&params, 10);
+        let total_rows = q_out + k_out + v_out;
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: total_rows.div_ceil(8),
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_gguf_swiglu(
+        &self,
+        x: &MetalBuffer,
+        w_gate: &MetalBuffer,
+        w_up: &MetalBuffer,
+        quant_type: GgmlQuantType,
+        out_features: usize,
+        in_features: usize,
+        out: &MetalBuffer,
+    ) {
+        let pso_name = match quant_type {
+            GgmlQuantType::Q8_0 => "qmv_gguf_q8_0_swiglu",
+            GgmlQuantType::Q4K => "qmv_gguf_q4_k_swiglu",
+            GgmlQuantType::Q6K => "qmv_gguf_q6_k_swiglu",
+        };
+        let params = GgufLinearParams {
+            seq_len: 1,
+            out_features: out_features as u32,
+            in_features: in_features as u32,
+            has_linear_bias: 0,
+        };
+        let pipe = self.ctx.lazy_pso(pso_name);
+        self.encoder.setComputePipelineState(&pipe);
+        self.set_buf(x, 0);
+        self.set_buf(w_gate, 1);
+        self.set_buf(w_up, 2);
+        self.set_buf(out, 3);
+        self.set_bytes(&params, 4);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: out_features.div_ceil(8),
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_gguf_lm_head_argmax(
+        &self,
+        x: &MetalBuffer,
+        weight: &MetalBuffer,
+        quant_type: GgmlQuantType,
+        out_features: usize,
+        in_features: usize,
+        partial_vals: &MetalBuffer,
+        partial_idxs: &MetalBuffer,
+        out_tokens: &MetalBuffer,
+        out_byte_offset: usize,
+    ) {
+        let pso_name = match quant_type {
+            GgmlQuantType::Q8_0 => "qmv_gguf_q8_0_argmax",
+            GgmlQuantType::Q4K => "qmv_gguf_q4_k_argmax",
+            GgmlQuantType::Q6K => "qmv_gguf_q6_k_argmax",
+        };
+        let params = GgufLinearParams {
+            seq_len: 1,
+            out_features: out_features as u32,
+            in_features: in_features as u32,
+            has_linear_bias: 0,
+        };
+        let num_tgs = 256usize;
+        let pipe = self.ctx.lazy_pso(pso_name);
+        self.encoder.setComputePipelineState(&pipe);
+        self.set_buf(x, 0);
+        self.set_buf(weight, 1);
+        self.set_buf(partial_vals, 2);
+        self.set_buf(partial_idxs, 3);
+        self.set_bytes(&params, 4);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: num_tgs,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+        self.barrier();
+
+        let num_partials = num_tgs as u32;
+        self.encoder
+            .setComputePipelineState(&self.ctx.p_argmax_stage2);
+        self.set_buf(partial_vals, 0);
+        self.set_buf(partial_idxs, 1);
+        self.set_buf_with_extra_offset(out_tokens, out_byte_offset, 2);
+        self.set_bytes(&num_partials, 3);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: 1,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
                 height: 1,
                 depth: 1,
             },

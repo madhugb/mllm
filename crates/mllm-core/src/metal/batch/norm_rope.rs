@@ -398,6 +398,69 @@ impl<'a> MetalBatch<'a> {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_qk_norm_rope_kv_write_d128(
+        &self,
+        q_io: &MetalBuffer,
+        k_in: &MetalBuffer,
+        v_in: &MetalBuffer,
+        q_norm_w: &MetalBuffer,
+        k_norm_w: &MetalBuffer,
+        k_cache: &MetalBuffer,
+        v_cache: &MetalBuffer,
+        inv_freq: &MetalBuffer,
+        n_heads: usize,
+        n_kv_heads: usize,
+        start_pos: usize,
+        seq_len: usize,
+        max_seq_len: usize,
+        eps: f32,
+    ) {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct FusedQkNormRopeParams {
+            n_heads: u32,
+            n_kv_heads: u32,
+            head_dim: u32,
+            start_pos: u32,
+            seq_len: u32,
+            max_seq_len: u32,
+            eps: f32,
+        }
+        let params = FusedQkNormRopeParams {
+            n_heads: n_heads as u32,
+            n_kv_heads: n_kv_heads as u32,
+            head_dim: 128,
+            start_pos: start_pos as u32,
+            seq_len: seq_len as u32,
+            max_seq_len: max_seq_len as u32,
+            eps,
+        };
+        let pipe = self.ctx.lazy_pso("qk_norm_rope_kv_write_d128");
+        self.encoder.setComputePipelineState(&pipe);
+        self.set_buf(q_io, 0);
+        self.set_buf(k_in, 1);
+        self.set_buf(v_in, 2);
+        self.set_buf(q_norm_w, 3);
+        self.set_buf(k_norm_w, 4);
+        self.set_buf(k_cache, 5);
+        self.set_buf(v_cache, 6);
+        self.set_buf(inv_freq, 7);
+        self.set_bytes(&params, 8);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: n_heads + n_kv_heads,
+                height: seq_len,
+                depth: 1,
+            },
+            MTLSize {
+                width: 32,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
 
     pub fn encode_swiglu_inplace(&self, gate: &MetalBuffer, up: &MetalBuffer, count: usize) {
         let count_u32 = count as u32;

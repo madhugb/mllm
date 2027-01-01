@@ -82,11 +82,15 @@ inline void gguf_q8_0_matvec_impl(
     float s0 = simd_sum(acc0);
     float s1 = simd_sum(acc1);
     if (simd_lane == 0u) {
-        if (p.has_linear_bias != 0u) s0 += bias[row0];
-        out[tok * p.out_features + row0] = OutT(s0);
+        bool has_bias = (p.has_linear_bias & 1u) != 0u;
+        bool add_res  = (p.has_linear_bias & 2u) != 0u;
+        if (has_bias) s0 += bias[row0];
+        uint o0 = tok * p.out_features + row0;
+        out[o0] = add_res ? OutT(float(out[o0]) + s0) : OutT(s0);
         if (has_r1) {
-            if (p.has_linear_bias != 0u) s1 += bias[row1];
-            out[tok * p.out_features + row1] = OutT(s1);
+            if (has_bias) s1 += bias[row1];
+            uint o1 = tok * p.out_features + row1;
+            out[o1] = add_res ? OutT(float(out[o1]) + s1) : OutT(s1);
         }
     }
 }
@@ -119,31 +123,62 @@ kernel void qmv_gguf_q8_0_f32out(
 
 // ----------------------------------------------------------------------------
 // 2. Q4_K: 256 weights per 144-byte super-block (f16 d, f16 dmin, u8[12] scales, u8[128] qs)
-//    Coalesced 128-byte uchar4 qs load (32 lanes x 4 bytes = full qs in 1 cache line!),
-//    half4 activation loads reused across 2 rows per simdgroup (8 rows/TG), factored dmin.
-// Grid: (ceil(out_features / 8), seq_len, 1), Threads: (128, 1, 1)
+//    4 lanes per super-block (1 full 64-weight chunk/lane via two 16-byte uint4 loads!)
+//    => 8 super-blocks (2,048 weights) in parallel per simdgroup!
+//    2 rows per simdgroup, dynamic simds_per_tg (4 for square/tall, 8 for wide-K).
 // ----------------------------------------------------------------------------
-inline float gguf_q4_k_block_dot(
+inline float gguf_q4_k_chunk64_dot(
     const device uchar* blk,
     uint chunk,
-    uint lane_qs_off,
-    float4 xlo,
-    float4 xhi,
+    half4 xl0, half4 xl1, half4 xl2, half4 xl3,
+    half4 xl4, half4 xl5, half4 xl6, half4 xl7,
+    half4 xh0, half4 xh1, half4 xh2, half4 xh3,
+    half4 xh4, half4 xh5, half4 xh6, half4 xh7,
     float sum_xlo,
     float sum_xhi
 ) {
     half2 dm = *(const device half2*)(blk);
-    const device uchar* scales = blk + 4u;
+    uint sc0, m0, sc1, m1;
+    if (chunk < 2u) {
+        ushort sc_p = *(const device ushort*)(blk + 4u + (chunk << 1u));
+        ushort mn_p = *(const device ushort*)(blk + 8u + (chunk << 1u));
+        sc0 = sc_p & 63u;
+        sc1 = (sc_p >> 8u) & 63u;
+        m0  = mn_p & 63u;
+        m1  = (mn_p >> 8u) & 63u;
+    } else {
+        uint off2 = (chunk - 2u) << 1u;
+        ushort hi_sc = *(const device ushort*)(blk + 4u + off2);
+        ushort hi_mn = *(const device ushort*)(blk + 8u + off2);
+        ushort lo_sm = *(const device ushort*)(blk + 12u + off2);
+        sc0 = (lo_sm & 0xFu) | ((hi_sc & 0xC0u) >> 2u);
+        m0  = ((lo_sm >> 4u) & 0xFu) | ((hi_mn & 0xC0u) >> 2u);
+        sc1 = ((lo_sm >> 8u) & 0xFu) | (((hi_sc >> 8u) & 0xC0u) >> 2u);
+        m1  = ((lo_sm >> 12u) & 0xFu) | (((hi_mn >> 8u) & 0xC0u) >> 2u);
+    }
 
-    uchar sc0, m0, sc1, m1;
-    gguf_get_scale_min_k4(chunk * 2u, scales, sc0, m0);
-    gguf_get_scale_min_k4(chunk * 2u + 1u, scales, sc1, m1);
+    const device uint4* qp = (const device uint4*)(blk + 16u + (chunk << 5u));
+    uint4 qa = qp[0];
+    uint4 qb = qp[1];
 
-    uchar4 qb = *(const device uchar4*)(blk + 16u + lane_qs_off);
-    float4 qlo = float4(float(qb.x & 0xFu), float(qb.y & 0xFu), float(qb.z & 0xFu), float(qb.w & 0xFu));
-    float4 qhi = float4(float(qb.x >> 4u),  float(qb.y >> 4u),  float(qb.z >> 4u),  float(qb.w >> 4u));
+    float dlo = 0.0f;
+    float dhi = 0.0f;
 
-    return float(dm.x) * (float(sc0) * dot(qlo, xlo) + float(sc1) * dot(qhi, xhi))
+    #define GGUF_Q4K_ACC4(W, XL, XH) \
+        dlo += dot(float4(float((W) & 0xFu), float(((W) >> 8u) & 0xFu), float(((W) >> 16u) & 0xFu), float(((W) >> 24u) & 0xFu)), float4(XL)); \
+        dhi += dot(float4(float(((W) >> 4u) & 0xFu), float(((W) >> 12u) & 0xFu), float(((W) >> 20u) & 0xFu), float(((W) >> 28u) & 0xFu)), float4(XH));
+
+    GGUF_Q4K_ACC4(qa.x, xl0, xh0)
+    GGUF_Q4K_ACC4(qa.y, xl1, xh1)
+    GGUF_Q4K_ACC4(qa.z, xl2, xh2)
+    GGUF_Q4K_ACC4(qa.w, xl3, xh3)
+    GGUF_Q4K_ACC4(qb.x, xl4, xh4)
+    GGUF_Q4K_ACC4(qb.y, xl5, xh5)
+    GGUF_Q4K_ACC4(qb.z, xl6, xh6)
+    GGUF_Q4K_ACC4(qb.w, xl7, xh7)
+    #undef GGUF_Q4K_ACC4
+
+    return float(dm.x) * (float(sc0) * dlo + float(sc1) * dhi)
          - float(dm.y) * (float(m0) * sum_xlo + float(m1) * sum_xhi);
 }
 
@@ -156,13 +191,13 @@ inline void gguf_q4_k_matvec_impl(
     constant GgufLinearParams& p,
     uint2 tgid,
     uint simd_lane,
-    uint simd_id
+    uint simd_id,
+    uint simds_per_tg
 ) {
-    uint row0 = tgid.x * 4u + simd_id * 2u;
-    uint row1 = row0 + 1u;
+    uint row0 = (tgid.x * simds_per_tg + simd_id) * 2u;
     uint tok = tgid.y;
     if (row0 >= p.out_features || tok >= p.seq_len) return;
-    bool has_r1 = (row1 < p.out_features);
+    bool has_r1 = (row0 + 1u < p.out_features);
 
     uint n_blocks = p.in_features >> 8u;
     uint row_bytes = n_blocks * 144u;
@@ -170,34 +205,53 @@ inline void gguf_q4_k_matvec_impl(
     const device uchar* rp1 = has_r1 ? (rp0 + row_bytes) : rp0;
     const device half* x_tok = x + tok * p.in_features;
 
-    uint chunk = simd_lane >> 3u;       // 0..3
-    uint sub = simd_lane & 7u;          // 0..7
-    uint lane_qs_off = simd_lane << 2u; // 0, 4, 8, ..., 124
-    uint lane_x_off = (chunk << 6u) + (sub << 2u);
+    uint blk_in_sg = simd_lane >> 2u; // 0..7
+    uint chunk = simd_lane & 3u;      // 0..3
+    uint chunk_x_off = chunk << 6u;   // 0, 64, 128, 192
 
     float acc0 = 0.0f;
     float acc1 = 0.0f;
-    for (uint b = 0u; b < n_blocks; b++) {
-        uint k_base = (b << 8u) + lane_x_off;
-        float4 xlo = float4(*(const device half4*)(x_tok + k_base));
-        float4 xhi = float4(*(const device half4*)(x_tok + k_base + 32u));
-        float sum_xlo = (xlo.x + xlo.y) + (xlo.z + xlo.w);
-        float sum_xhi = (xhi.x + xhi.y) + (xhi.z + xhi.w);
+    for (uint b = blk_in_sg; b < n_blocks; b += 8u) {
+        const device half4* xp = (const device half4*)(x_tok + (b << 8u) + chunk_x_off);
+        half4 xl0 = xp[0], xl1 = xp[1], xl2 = xp[2], xl3 = xp[3];
+        half4 xl4 = xp[4], xl5 = xp[5], xl6 = xp[6], xl7 = xp[7];
+        half4 xh0 = xp[8], xh1 = xp[9], xh2 = xp[10], xh3 = xp[11];
+        half4 xh4 = xp[12], xh5 = xp[13], xh6 = xp[14], xh7 = xp[15];
+
+        float4 slo = ((float4(xl0) + float4(xl1)) + (float4(xl2) + float4(xl3)))
+                   + ((float4(xl4) + float4(xl5)) + (float4(xl6) + float4(xl7)));
+        float4 shi = ((float4(xh0) + float4(xh1)) + (float4(xh2) + float4(xh3)))
+                   + ((float4(xh4) + float4(xh5)) + (float4(xh6) + float4(xh7)));
+        float sum_xlo = (slo.x + slo.y) + (slo.z + slo.w);
+        float sum_xhi = (shi.x + shi.y) + (shi.z + shi.w);
 
         uint boff = b * 144u;
-        acc0 += gguf_q4_k_block_dot(rp0 + boff, chunk, lane_qs_off, xlo, xhi, sum_xlo, sum_xhi);
+        acc0 += gguf_q4_k_chunk64_dot(
+            rp0 + boff, chunk,
+            xl0, xl1, xl2, xl3, xl4, xl5, xl6, xl7,
+            xh0, xh1, xh2, xh3, xh4, xh5, xh6, xh7,
+            sum_xlo, sum_xhi
+        );
         if (has_r1) {
-            acc1 += gguf_q4_k_block_dot(rp1 + boff, chunk, lane_qs_off, xlo, xhi, sum_xlo, sum_xhi);
+            acc1 += gguf_q4_k_chunk64_dot(
+                rp1 + boff, chunk,
+                xl0, xl1, xl2, xl3, xl4, xl5, xl6, xl7,
+                xh0, xh1, xh2, xh3, xh4, xh5, xh6, xh7,
+                sum_xlo, sum_xhi
+            );
         }
     }
     float s0 = simd_sum(acc0);
     float s1 = simd_sum(acc1);
     if (simd_lane == 0u) {
-        if (p.has_linear_bias != 0u) s0 += bias[row0];
-        out[tok * p.out_features + row0] = OutT(s0);
+        bool has_bias = (p.has_linear_bias & 1u) != 0u;
+        bool add_res  = (p.has_linear_bias & 2u) != 0u;
+        uint base = tok * p.out_features + row0;
+        if (has_bias) s0 += bias[row0];
+        out[base] = add_res ? OutT(float(out[base]) + s0) : OutT(s0);
         if (has_r1) {
-            if (p.has_linear_bias != 0u) s1 += bias[row1];
-            out[tok * p.out_features + row1] = OutT(s1);
+            if (has_bias) s1 += bias[row0 + 1u];
+            out[base + 1u] = add_res ? OutT(float(out[base + 1u]) + s1) : OutT(s1);
         }
     }
 }
@@ -210,9 +264,10 @@ kernel void qmv_gguf_q4_k(
     constant GgufLinearParams& p  [[buffer(4)]],
     uint2 tgid                    [[threadgroup_position_in_grid]],
     uint simd_lane                [[thread_index_in_simdgroup]],
-    uint simd_id                  [[simdgroup_index_in_threadgroup]]
+    uint simd_id                  [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg             [[simdgroups_per_threadgroup]]
 ) {
-    gguf_q4_k_matvec_impl<half>(x, w, bias, out, p, tgid, simd_lane, simd_id);
+    gguf_q4_k_matvec_impl<half>(x, w, bias, out, p, tgid, simd_lane, simd_id, simds_per_tg);
 }
 
 kernel void qmv_gguf_q4_k_f32out(
@@ -223,60 +278,54 @@ kernel void qmv_gguf_q4_k_f32out(
     constant GgufLinearParams& p  [[buffer(4)]],
     uint2 tgid                    [[threadgroup_position_in_grid]],
     uint simd_lane                [[thread_index_in_simdgroup]],
-    uint simd_id                  [[simdgroup_index_in_threadgroup]]
+    uint simd_id                  [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg             [[simdgroups_per_threadgroup]]
 ) {
-    gguf_q4_k_matvec_impl<float>(x, w, bias, out, p, tgid, simd_lane, simd_id);
+    gguf_q4_k_matvec_impl<float>(x, w, bias, out, p, tgid, simd_lane, simd_id, simds_per_tg);
 }
 
 // ----------------------------------------------------------------------------
 // 3. Q6_K: 256 weights per 210-byte super-block (u8[128] ql, u8[64] qh, i8[16] scales, f16 d)
-//    Coalesced ushort ql/qh loads (32 lanes = full 256 weights in 1 pass!),
-//    half2 activation loads reused across 2 rows per simdgroup (8 rows/TG).
-// Grid: (ceil(out_features / 8), seq_len, 1), Threads: (128, 1, 1)
+//    8 lanes per super-block (32 weights/lane sharing 1 set of 4 scales & 1 d!)
+//    => 4 super-blocks (1,024 weights) in parallel per simdgroup!
+//    2 rows per simdgroup, dynamic simds_per_tg (4 for square/tall, 8 for wide-K).
 // ----------------------------------------------------------------------------
-inline float gguf_q6_k_block_dot(
+inline float gguf_q6_k_chunk32_dot(
     const device uchar* blk,
     uint ql_off,
     uint qh_off,
     uint sc_idx,
-    float2 x1,
-    float2 x2,
-    float2 x3,
-    float2 x4
+    half4 x1a, half4 x1b,
+    half4 x2a, half4 x2b,
+    half4 x3a, half4 x3b,
+    half4 x4a, half4 x4b,
+    float4 sum_x1234
 ) {
-    ushort ql0_u = *(const device ushort*)(blk + ql_off);
-    ushort ql1_u = *(const device ushort*)(blk + ql_off + 32u);
-    ushort qhb_u = *(const device ushort*)(blk + 128u + qh_off);
+    ushort4 ql0 = *(const device ushort4*)(blk + ql_off);
+    ushort4 ql1 = *(const device ushort4*)(blk + ql_off + 32u);
+    ushort4 qhb = *(const device ushort4*)(blk + 128u + qh_off);
     const device char* sc = (const device char*)(blk + 192u + sc_idx);
     float d = float(*(const device half*)(blk + 208u));
 
-    uchar ql0_a = uchar(ql0_u & 0xFFu), ql0_b = uchar(ql0_u >> 8u);
-    uchar ql1_a = uchar(ql1_u & 0xFFu), ql1_b = uchar(ql1_u >> 8u);
-    uchar qh_a  = uchar(qhb_u & 0xFFu), qh_b  = uchar(qhb_u >> 8u);
+    float d1 = 0.0f, d2 = 0.0f, d3 = 0.0f, d4 = 0.0f;
 
-    float2 q1 = float2(
-        float(int((ql0_a & 0xFu) | (((qh_a >> 0u) & 3u) << 4u)) - 32),
-        float(int((ql0_b & 0xFu) | (((qh_b >> 0u) & 3u) << 4u)) - 32)
-    );
-    float2 q2 = float2(
-        float(int((ql1_a & 0xFu) | (((qh_a >> 2u) & 3u) << 4u)) - 32),
-        float(int((ql1_b & 0xFu) | (((qh_b >> 2u) & 3u) << 4u)) - 32)
-    );
-    float2 q3 = float2(
-        float(int((ql0_a >> 4u) | (((qh_a >> 4u) & 3u) << 4u)) - 32),
-        float(int((ql0_b >> 4u) | (((qh_b >> 4u) & 3u) << 4u)) - 32)
-    );
-    float2 q4 = float2(
-        float(int((ql1_a >> 4u) | (((qh_a >> 6u) & 3u) << 4u)) - 32),
-        float(int((ql1_b >> 4u) | (((qh_b >> 6u) & 3u) << 4u)) - 32)
-    );
+    #define GGUF_Q6K_PAIR(QL0_A, QL0_B, QL1_A, QL1_B, QH_A, QH_B, X1, X2, X3, X4) { \
+        uint a0 = (QL0_A) & 0xFFu, b0 = (QL0_A) >> 8u, c0 = (QL0_B) & 0xFFu, e0 = (QL0_B) >> 8u; \
+        uint a1 = (QL1_A) & 0xFFu, b1 = (QL1_A) >> 8u, c1 = (QL1_B) & 0xFFu, e1 = (QL1_B) >> 8u; \
+        uint ha = (QH_A)  & 0xFFu, hb = (QH_A)  >> 8u, hc = (QH_B)  & 0xFFu, he = (QH_B)  >> 8u; \
+        d1 += dot(float4(float((a0 & 0xFu) | ((ha & 3u) << 4u)), float((b0 & 0xFu) | ((hb & 3u) << 4u)), float((c0 & 0xFu) | ((hc & 3u) << 4u)), float((e0 & 0xFu) | ((he & 3u) << 4u))), float4(X1)); \
+        d2 += dot(float4(float((a1 & 0xFu) | (((ha >> 2u) & 3u) << 4u)), float((b1 & 0xFu) | (((hb >> 2u) & 3u) << 4u)), float((c1 & 0xFu) | (((hc >> 2u) & 3u) << 4u)), float((e1 & 0xFu) | (((he >> 2u) & 3u) << 4u))), float4(X2)); \
+        d3 += dot(float4(float((a0 >> 4u) | (((ha >> 4u) & 3u) << 4u)), float((b0 >> 4u) | (((hb >> 4u) & 3u) << 4u)), float((c0 >> 4u) | (((hc >> 4u) & 3u) << 4u)), float((e0 >> 4u) | (((he >> 4u) & 3u) << 4u))), float4(X3)); \
+        d4 += dot(float4(float((a1 >> 4u) | (((ha >> 6u) & 3u) << 4u)), float((b1 >> 4u) | (((hb >> 6u) & 3u) << 4u)), float((c1 >> 4u) | (((hc >> 6u) & 3u) << 4u)), float((e1 >> 4u) | (((he >> 6u) & 3u) << 4u))), float4(X4)); \
+    }
 
-    return d * (
-        float(sc[0]) * dot(q1, x1)
-      + float(sc[2]) * dot(q2, x2)
-      + float(sc[4]) * dot(q3, x3)
-      + float(sc[6]) * dot(q4, x4)
-    );
+    GGUF_Q6K_PAIR(ql0.x, ql0.y, ql1.x, ql1.y, qhb.x, qhb.y, x1a, x2a, x3a, x4a)
+    GGUF_Q6K_PAIR(ql0.z, ql0.w, ql1.z, ql1.w, qhb.z, qhb.w, x1b, x2b, x3b, x4b)
+    #undef GGUF_Q6K_PAIR
+
+    float4 dots = float4(d1, d2, d3, d4) - 32.0f * sum_x1234;
+    float4 scv = float4(float(sc[0]), float(sc[2]), float(sc[4]), float(sc[6]));
+    return d * dot(scv, dots);
 }
 
 template <typename OutT>
@@ -288,13 +337,13 @@ inline void gguf_q6_k_matvec_impl(
     constant GgufLinearParams& p,
     uint2 tgid,
     uint simd_lane,
-    uint simd_id
+    uint simd_id,
+    uint simds_per_tg
 ) {
-    uint row0 = tgid.x * 4u + simd_id * 2u;
-    uint row1 = row0 + 1u;
+    uint row0 = (tgid.x * simds_per_tg + simd_id) * 2u;
     uint tok = tgid.y;
     if (row0 >= p.out_features || tok >= p.seq_len) return;
-    bool has_r1 = (row1 < p.out_features);
+    bool has_r1 = (row0 + 1u < p.out_features);
 
     uint n_blocks = p.in_features >> 8u;
     uint row_bytes = n_blocks * 210u;
@@ -302,38 +351,58 @@ inline void gguf_q6_k_matvec_impl(
     const device uchar* rp1 = has_r1 ? (rp0 + row_bytes) : rp0;
     const device half* x_tok = x + tok * p.in_features;
 
-    uint half_idx = simd_lane >> 4u; // 0 or 1
-    uint sub = simd_lane & 15u;      // 0..15
-    uint l0 = sub << 1u;             // 0, 2, ..., 30
-    uint is = sub >> 3u;             // 0 or 1
-    uint ql_off = half_idx * 64u + l0;
-    uint qh_off = half_idx * 32u + l0;
+    uint blk_in_sg = simd_lane >> 3u;   // 0..3
+    uint lane_in_blk = simd_lane & 7u;  // 0..7
+    uint half_idx = lane_in_blk >> 2u;  // 0 or 1
+    uint sub = lane_in_blk & 3u;        // 0..3
+    uint l_base = sub << 3u;            // 0, 8, 16, 24
+    uint is = sub >> 1u;                // 0 or 1
+    uint ql_off = half_idx * 64u + l_base;
+    uint qh_off = half_idx * 32u + l_base;
     uint sc_idx = half_idx * 8u + is;
-    uint x_lane_off = half_idx * 128u + l0;
+    uint x_lane_off = half_idx * 128u + l_base;
 
     float acc0 = 0.0f;
     float acc1 = 0.0f;
-    for (uint b = 0u; b < n_blocks; b++) {
+    for (uint b = blk_in_sg; b < n_blocks; b += 4u) {
         uint k_off = (b << 8u) + x_lane_off;
-        float2 x1 = float2(*(const device half2*)(x_tok + k_off + 0u));
-        float2 x2 = float2(*(const device half2*)(x_tok + k_off + 32u));
-        float2 x3 = float2(*(const device half2*)(x_tok + k_off + 64u));
-        float2 x4 = float2(*(const device half2*)(x_tok + k_off + 96u));
+        half4 x1a = *(const device half4*)(x_tok + k_off + 0u);
+        half4 x1b = *(const device half4*)(x_tok + k_off + 4u);
+        half4 x2a = *(const device half4*)(x_tok + k_off + 32u);
+        half4 x2b = *(const device half4*)(x_tok + k_off + 36u);
+        half4 x3a = *(const device half4*)(x_tok + k_off + 64u);
+        half4 x3b = *(const device half4*)(x_tok + k_off + 68u);
+        half4 x4a = *(const device half4*)(x_tok + k_off + 96u);
+        half4 x4b = *(const device half4*)(x_tok + k_off + 100u);
+
+        float4 s1 = float4(x1a) + float4(x1b);
+        float4 s2 = float4(x2a) + float4(x2b);
+        float4 s3 = float4(x3a) + float4(x3b);
+        float4 s4 = float4(x4a) + float4(x4b);
+        float4 sum_x1234 = float4(
+            (s1.x + s1.y) + (s1.z + s1.w),
+            (s2.x + s2.y) + (s2.z + s2.w),
+            (s3.x + s3.y) + (s3.z + s3.w),
+            (s4.x + s4.y) + (s4.z + s4.w)
+        );
 
         uint boff = b * 210u;
-        acc0 += gguf_q6_k_block_dot(rp0 + boff, ql_off, qh_off, sc_idx, x1, x2, x3, x4);
+        acc0 += gguf_q6_k_chunk32_dot(rp0 + boff, ql_off, qh_off, sc_idx, x1a, x1b, x2a, x2b, x3a, x3b, x4a, x4b, sum_x1234);
         if (has_r1) {
-            acc1 += gguf_q6_k_block_dot(rp1 + boff, ql_off, qh_off, sc_idx, x1, x2, x3, x4);
+            acc1 += gguf_q6_k_chunk32_dot(rp1 + boff, ql_off, qh_off, sc_idx, x1a, x1b, x2a, x2b, x3a, x3b, x4a, x4b, sum_x1234);
         }
     }
     float s0 = simd_sum(acc0);
     float s1 = simd_sum(acc1);
     if (simd_lane == 0u) {
-        if (p.has_linear_bias != 0u) s0 += bias[row0];
-        out[tok * p.out_features + row0] = OutT(s0);
+        bool has_bias = (p.has_linear_bias & 1u) != 0u;
+        bool add_res  = (p.has_linear_bias & 2u) != 0u;
+        uint base = tok * p.out_features + row0;
+        if (has_bias) s0 += bias[row0];
+        out[base] = add_res ? OutT(float(out[base]) + s0) : OutT(s0);
         if (has_r1) {
-            if (p.has_linear_bias != 0u) s1 += bias[row1];
-            out[tok * p.out_features + row1] = OutT(s1);
+            if (has_bias) s1 += bias[row0 + 1u];
+            out[base + 1u] = add_res ? OutT(float(out[base + 1u]) + s1) : OutT(s1);
         }
     }
 }
@@ -346,9 +415,10 @@ kernel void qmv_gguf_q6_k(
     constant GgufLinearParams& p  [[buffer(4)]],
     uint2 tgid                    [[threadgroup_position_in_grid]],
     uint simd_lane                [[thread_index_in_simdgroup]],
-    uint simd_id                  [[simdgroup_index_in_threadgroup]]
+    uint simd_id                  [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg             [[simdgroups_per_threadgroup]]
 ) {
-    gguf_q6_k_matvec_impl<half>(x, w, bias, out, p, tgid, simd_lane, simd_id);
+    gguf_q6_k_matvec_impl<half>(x, w, bias, out, p, tgid, simd_lane, simd_id, simds_per_tg);
 }
 
 kernel void qmv_gguf_q6_k_f32out(
@@ -359,9 +429,10 @@ kernel void qmv_gguf_q6_k_f32out(
     constant GgufLinearParams& p  [[buffer(4)]],
     uint2 tgid                    [[threadgroup_position_in_grid]],
     uint simd_lane                [[thread_index_in_simdgroup]],
-    uint simd_id                  [[simdgroup_index_in_threadgroup]]
+    uint simd_id                  [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg             [[simdgroups_per_threadgroup]]
 ) {
-    gguf_q6_k_matvec_impl<float>(x, w, bias, out, p, tgid, simd_lane, simd_id);
+    gguf_q6_k_matvec_impl<float>(x, w, bias, out, p, tgid, simd_lane, simd_id, simds_per_tg);
 }
 
 // ----------------------------------------------------------------------------
@@ -572,4 +643,419 @@ kernel void dequant_gguf_q6_k_to_f16(
         dst_f16[k_off + lane + 64u] = half(d * float(sc[sc_off + is + 4u]) * float(q3));
         dst_f16[k_off + lane + 96u] = half(d * float(sc[sc_off + is + 6u]) * float(q4));
     }
+}
+
+// ----------------------------------------------------------------------------
+// 6. Fused Decode Kernels (seq_len == 1):
+//    - Mixed-quant Q+K+V in 1 dispatch (`qmv_gguf_qkv`)
+//    - Fused Gate+Up+SwiGLU in 1 dispatch (`qmv_gguf_{q4_k,q6_k,q8_0}_swiglu`)
+//    - Persistent Fused LM-Head + Argmax (`qmv_gguf_{q4_k,q6_k,q8_0}_argmax`)
+// ----------------------------------------------------------------------------
+
+struct GgufQkvParams {
+    uint q_out;
+    uint k_out;
+    uint v_out;
+    uint in_features;
+    uint q_type;    // 0 = Q8_0, 1 = Q4K, 2 = Q6K
+    uint k_type;
+    uint v_type;
+    uint bias_mask; // bit 0 = q, bit 1 = k, bit 2 = v
+};
+
+inline void gguf_eval_2rows_fast(
+    const device half* x,
+    const device uchar* w,
+    uint row0,
+    bool has_r1,
+    uint in_features,
+    uint qtype,
+    uint simd_lane,
+    thread float& s0,
+    thread float& s1
+) {
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    if (qtype == 1u) {
+        // Q4_K: 4 lanes/block => 8 blocks/iter!
+        uint n_blocks = in_features >> 8u;
+        uint row_bytes = n_blocks * 144u;
+        const device uchar* rp0 = w + row0 * row_bytes;
+        const device uchar* rp1 = has_r1 ? (rp0 + row_bytes) : rp0;
+        uint blk_in_sg = simd_lane >> 2u;
+        uint chunk = simd_lane & 3u;
+        uint chunk_x_off = chunk << 6u;
+        for (uint b = blk_in_sg; b < n_blocks; b += 8u) {
+            const device half4* xp = (const device half4*)(x + (b << 8u) + chunk_x_off);
+            half4 xl0 = xp[0], xl1 = xp[1], xl2 = xp[2], xl3 = xp[3];
+            half4 xl4 = xp[4], xl5 = xp[5], xl6 = xp[6], xl7 = xp[7];
+            half4 xh0 = xp[8], xh1 = xp[9], xh2 = xp[10], xh3 = xp[11];
+            half4 xh4 = xp[12], xh5 = xp[13], xh6 = xp[14], xh7 = xp[15];
+            float4 slo = ((float4(xl0) + float4(xl1)) + (float4(xl2) + float4(xl3)))
+                       + ((float4(xl4) + float4(xl5)) + (float4(xl6) + float4(xl7)));
+            float4 shi = ((float4(xh0) + float4(xh1)) + (float4(xh2) + float4(xh3)))
+                       + ((float4(xh4) + float4(xh5)) + (float4(xh6) + float4(xh7)));
+            float sum_xlo = (slo.x + slo.y) + (slo.z + slo.w);
+            float sum_xhi = (shi.x + shi.y) + (shi.z + shi.w);
+            uint boff = b * 144u;
+            acc0 += gguf_q4_k_chunk64_dot(rp0 + boff, chunk, xl0, xl1, xl2, xl3, xl4, xl5, xl6, xl7, xh0, xh1, xh2, xh3, xh4, xh5, xh6, xh7, sum_xlo, sum_xhi);
+            if (has_r1) acc1 += gguf_q4_k_chunk64_dot(rp1 + boff, chunk, xl0, xl1, xl2, xl3, xl4, xl5, xl6, xl7, xh0, xh1, xh2, xh3, xh4, xh5, xh6, xh7, sum_xlo, sum_xhi);
+        }
+    } else if (qtype == 2u) {
+        // Q6_K: 8 lanes/block => 4 blocks/iter!
+        uint n_blocks = in_features >> 8u;
+        uint row_bytes = n_blocks * 210u;
+        const device uchar* rp0 = w + row0 * row_bytes;
+        const device uchar* rp1 = has_r1 ? (rp0 + row_bytes) : rp0;
+        uint blk_in_sg = simd_lane >> 3u;
+        uint lane_in_blk = simd_lane & 7u;
+        uint half_idx = lane_in_blk >> 2u;
+        uint sub = lane_in_blk & 3u;
+        uint l_base = sub << 3u;
+        uint is = sub >> 1u;
+        uint ql_off = half_idx * 64u + l_base;
+        uint qh_off = half_idx * 32u + l_base;
+        uint sc_idx = half_idx * 8u + is;
+        uint x_lane_off = half_idx * 128u + l_base;
+        for (uint b = blk_in_sg; b < n_blocks; b += 4u) {
+            uint k_off = (b << 8u) + x_lane_off;
+            half4 x1a = *(const device half4*)(x + k_off + 0u);
+            half4 x1b = *(const device half4*)(x + k_off + 4u);
+            half4 x2a = *(const device half4*)(x + k_off + 32u);
+            half4 x2b = *(const device half4*)(x + k_off + 36u);
+            half4 x3a = *(const device half4*)(x + k_off + 64u);
+            half4 x3b = *(const device half4*)(x + k_off + 68u);
+            half4 x4a = *(const device half4*)(x + k_off + 96u);
+            half4 x4b = *(const device half4*)(x + k_off + 100u);
+            float4 s1 = float4(x1a) + float4(x1b);
+            float4 s2 = float4(x2a) + float4(x2b);
+            float4 s3 = float4(x3a) + float4(x3b);
+            float4 s4 = float4(x4a) + float4(x4b);
+            float4 sum_x1234 = float4(
+                (s1.x + s1.y) + (s1.z + s1.w),
+                (s2.x + s2.y) + (s2.z + s2.w),
+                (s3.x + s3.y) + (s3.z + s3.w),
+                (s4.x + s4.y) + (s4.z + s4.w)
+            );
+            uint boff = b * 210u;
+            acc0 += gguf_q6_k_chunk32_dot(rp0 + boff, ql_off, qh_off, sc_idx, x1a, x1b, x2a, x2b, x3a, x3b, x4a, x4b, sum_x1234);
+            if (has_r1) acc1 += gguf_q6_k_chunk32_dot(rp1 + boff, ql_off, qh_off, sc_idx, x1a, x1b, x2a, x2b, x3a, x3b, x4a, x4b, sum_x1234);
+        }
+    } else {
+        // Q8_0
+        uint n_blocks = in_features >> 5u;
+        uint row_bytes = n_blocks * 34u;
+        const device uchar* rp0 = w + row0 * row_bytes;
+        const device uchar* rp1 = has_r1 ? (rp0 + row_bytes) : rp0;
+        for (uint b = 0u; b < n_blocks; b++) {
+            float xv = float(x[(b << 5u) + simd_lane]);
+            uint boff = b * 34u;
+            const device uchar* b0 = rp0 + boff;
+            acc0 += (float(read_f16_unaligned(b0)) * float(as_type<char>(b0[2u + simd_lane]))) * xv;
+            if (has_r1) {
+                const device uchar* b1 = rp1 + boff;
+                acc1 += (float(read_f16_unaligned(b1)) * float(as_type<char>(b1[2u + simd_lane]))) * xv;
+            }
+        }
+    }
+    s0 = simd_sum(acc0);
+    s1 = simd_sum(acc1);
+}
+
+// Grid: (ceil((q_out + k_out + v_out) / 8), 1, 1), Threads: (128, 1, 1) (4 sg/TG x 2 rows/sg)
+kernel void qmv_gguf_qkv(
+    const device half* x          [[buffer(0)]],
+    const device uchar* wq        [[buffer(1)]],
+    const device float* bq        [[buffer(2)]],
+    const device uchar* wk        [[buffer(3)]],
+    const device float* bk        [[buffer(4)]],
+    const device uchar* wv        [[buffer(5)]],
+    const device float* bv        [[buffer(6)]],
+    device half* out_q            [[buffer(7)]],
+    device half* out_k            [[buffer(8)]],
+    device half* out_v            [[buffer(9)]],
+    constant GgufQkvParams& p     [[buffer(10)]],
+    uint tgid                     [[threadgroup_position_in_grid]],
+    uint simd_lane                [[thread_index_in_simdgroup]],
+    uint simd_id                  [[simdgroup_index_in_threadgroup]]
+) {
+    uint grow = tgid * 8u + simd_id * 2u;
+    uint qk = p.q_out + p.k_out;
+    uint total = qk + p.v_out;
+    if (grow >= total) return;
+
+    const device uchar* w;
+    const device float* bias;
+    device half* dst;
+    uint local_row;
+    uint local_out;
+    uint qtype;
+    bool has_bias;
+
+    if (grow < p.q_out) {
+        w = wq; bias = bq; dst = out_q;
+        local_row = grow; local_out = p.q_out; qtype = p.q_type;
+        has_bias = (p.bias_mask & 1u) != 0u;
+    } else if (grow < qk) {
+        w = wk; bias = bk; dst = out_k;
+        local_row = grow - p.q_out; local_out = p.k_out; qtype = p.k_type;
+        has_bias = (p.bias_mask & 2u) != 0u;
+    } else {
+        w = wv; bias = bv; dst = out_v;
+        local_row = grow - qk; local_out = p.v_out; qtype = p.v_type;
+        has_bias = (p.bias_mask & 4u) != 0u;
+    }
+
+    bool has_r1 = (local_row + 1u < local_out);
+    float s0, s1;
+    gguf_eval_2rows_fast(x, w, local_row, has_r1, p.in_features, qtype, simd_lane, s0, s1);
+
+    if (simd_lane == 0u) {
+        if (has_bias) s0 += bias[local_row];
+        dst[local_row] = half(s0);
+        if (has_r1) {
+            if (has_bias) s1 += bias[local_row + 1u];
+            dst[local_row + 1u] = half(s1);
+        }
+    }
+}
+
+// Fused Gate + Up + SwiGLU: 1 row (gate + up = 2 weight streams) per simdgroup,
+// dynamic simds_per_tg (8 sg/TG = 256 threads = 8 rows/TG) with 8-block Q4_K / 4-block Q6_K loads!
+kernel void qmv_gguf_q4_k_swiglu(
+    const device half* x          [[buffer(0)]],
+    const device uchar* wg        [[buffer(1)]],
+    const device uchar* wu        [[buffer(2)]],
+    device half* out              [[buffer(3)]],
+    constant GgufLinearParams& p  [[buffer(4)]],
+    uint tgid                     [[threadgroup_position_in_grid]],
+    uint simd_lane                [[thread_index_in_simdgroup]],
+    uint simd_id                  [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg             [[simdgroups_per_threadgroup]]
+) {
+    uint row = tgid * simds_per_tg + simd_id;
+    if (row >= p.out_features) return;
+
+    uint n_blocks = p.in_features >> 8u;
+    uint row_bytes = n_blocks * 144u;
+    const device uchar* rpg = wg + row * row_bytes;
+    const device uchar* rpu = wu + row * row_bytes;
+
+    uint blk_in_sg = simd_lane >> 2u;
+    uint chunk = simd_lane & 3u;
+    uint chunk_x_off = chunk << 6u;
+
+    float acc_g = 0.0f, acc_u = 0.0f;
+    for (uint b = blk_in_sg; b < n_blocks; b += 8u) {
+        const device half4* xp = (const device half4*)(x + (b << 8u) + chunk_x_off);
+        half4 xl0 = xp[0], xl1 = xp[1], xl2 = xp[2], xl3 = xp[3];
+        half4 xl4 = xp[4], xl5 = xp[5], xl6 = xp[6], xl7 = xp[7];
+        half4 xh0 = xp[8], xh1 = xp[9], xh2 = xp[10], xh3 = xp[11];
+        half4 xh4 = xp[12], xh5 = xp[13], xh6 = xp[14], xh7 = xp[15];
+        float4 slo = ((float4(xl0) + float4(xl1)) + (float4(xl2) + float4(xl3)))
+                   + ((float4(xl4) + float4(xl5)) + (float4(xl6) + float4(xl7)));
+        float4 shi = ((float4(xh0) + float4(xh1)) + (float4(xh2) + float4(xh3)))
+                   + ((float4(xh4) + float4(xh5)) + (float4(xh6) + float4(xh7)));
+        float sum_xlo = (slo.x + slo.y) + (slo.z + slo.w);
+        float sum_xhi = (shi.x + shi.y) + (shi.z + shi.w);
+        uint boff = b * 144u;
+        acc_g += gguf_q4_k_chunk64_dot(rpg + boff, chunk, xl0, xl1, xl2, xl3, xl4, xl5, xl6, xl7, xh0, xh1, xh2, xh3, xh4, xh5, xh6, xh7, sum_xlo, sum_xhi);
+        acc_u += gguf_q4_k_chunk64_dot(rpu + boff, chunk, xl0, xl1, xl2, xl3, xl4, xl5, xl6, xl7, xh0, xh1, xh2, xh3, xh4, xh5, xh6, xh7, sum_xlo, sum_xhi);
+    }
+    float g = simd_sum(acc_g), u = simd_sum(acc_u);
+    if (simd_lane == 0u) {
+        out[row] = half((g / (1.0f + exp(-g))) * u);
+    }
+}
+
+kernel void qmv_gguf_q6_k_swiglu(
+    const device half* x          [[buffer(0)]],
+    const device uchar* wg        [[buffer(1)]],
+    const device uchar* wu        [[buffer(2)]],
+    device half* out              [[buffer(3)]],
+    constant GgufLinearParams& p  [[buffer(4)]],
+    uint tgid                     [[threadgroup_position_in_grid]],
+    uint simd_lane                [[thread_index_in_simdgroup]],
+    uint simd_id                  [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg             [[simdgroups_per_threadgroup]]
+) {
+    uint row = tgid * simds_per_tg + simd_id;
+    if (row >= p.out_features) return;
+
+    uint n_blocks = p.in_features >> 8u;
+    uint row_bytes = n_blocks * 210u;
+    const device uchar* rpg = wg + row * row_bytes;
+    const device uchar* rpu = wu + row * row_bytes;
+
+    uint blk_in_sg = simd_lane >> 3u;
+    uint lane_in_blk = simd_lane & 7u;
+    uint half_idx = lane_in_blk >> 2u;
+    uint sub = lane_in_blk & 3u;
+    uint l_base = sub << 3u;
+    uint is = sub >> 1u;
+    uint ql_off = half_idx * 64u + l_base;
+    uint qh_off = half_idx * 32u + l_base;
+    uint sc_idx = half_idx * 8u + is;
+    uint x_lane_off = half_idx * 128u + l_base;
+
+    float acc_g = 0.0f, acc_u = 0.0f;
+    for (uint b = blk_in_sg; b < n_blocks; b += 4u) {
+        uint k_off = (b << 8u) + x_lane_off;
+        half4 x1a = *(const device half4*)(x + k_off + 0u);
+        half4 x1b = *(const device half4*)(x + k_off + 4u);
+        half4 x2a = *(const device half4*)(x + k_off + 32u);
+        half4 x2b = *(const device half4*)(x + k_off + 36u);
+        half4 x3a = *(const device half4*)(x + k_off + 64u);
+        half4 x3b = *(const device half4*)(x + k_off + 68u);
+        half4 x4a = *(const device half4*)(x + k_off + 96u);
+        half4 x4b = *(const device half4*)(x + k_off + 100u);
+        float4 s1 = float4(x1a) + float4(x1b);
+        float4 s2 = float4(x2a) + float4(x2b);
+        float4 s3 = float4(x3a) + float4(x3b);
+        float4 s4 = float4(x4a) + float4(x4b);
+        float4 sum_x1234 = float4(
+            (s1.x + s1.y) + (s1.z + s1.w),
+            (s2.x + s2.y) + (s2.z + s2.w),
+            (s3.x + s3.y) + (s3.z + s3.w),
+            (s4.x + s4.y) + (s4.z + s4.w)
+        );
+        uint boff = b * 210u;
+        acc_g += gguf_q6_k_chunk32_dot(rpg + boff, ql_off, qh_off, sc_idx, x1a, x1b, x2a, x2b, x3a, x3b, x4a, x4b, sum_x1234);
+        acc_u += gguf_q6_k_chunk32_dot(rpu + boff, ql_off, qh_off, sc_idx, x1a, x1b, x2a, x2b, x3a, x3b, x4a, x4b, sum_x1234);
+    }
+    float g = simd_sum(acc_g), u = simd_sum(acc_u);
+    if (simd_lane == 0u) {
+        out[row] = half((g / (1.0f + exp(-g))) * u);
+    }
+}
+
+kernel void qmv_gguf_q8_0_swiglu(
+    const device half* x          [[buffer(0)]],
+    const device uchar* wg        [[buffer(1)]],
+    const device uchar* wu        [[buffer(2)]],
+    device half* out              [[buffer(3)]],
+    constant GgufLinearParams& p  [[buffer(4)]],
+    uint tgid                     [[threadgroup_position_in_grid]],
+    uint simd_lane                [[thread_index_in_simdgroup]],
+    uint simd_id                  [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg             [[simdgroups_per_threadgroup]]
+) {
+    uint row = tgid * simds_per_tg + simd_id;
+    if (row >= p.out_features) return;
+
+    uint n_blocks = p.in_features >> 5u;
+    uint row_bytes = n_blocks * 34u;
+    const device uchar* rpg = wg + row * row_bytes;
+    const device uchar* rpu = wu + row * row_bytes;
+
+    float acc_g = 0.0f, acc_u = 0.0f;
+    for (uint b = 0u; b < n_blocks; b++) {
+        float xv = float(x[(b << 5u) + simd_lane]);
+        uint boff = b * 34u;
+        const device uchar* bg = rpg + boff;
+        const device uchar* bu = rpu + boff;
+        acc_g += (float(read_f16_unaligned(bg)) * float(as_type<char>(bg[2u + simd_lane]))) * xv;
+        acc_u += (float(read_f16_unaligned(bu)) * float(as_type<char>(bu[2u + simd_lane]))) * xv;
+    }
+    float g = simd_sum(acc_g), u = simd_sum(acc_u);
+    if (simd_lane == 0u) {
+        out[row] = half((g / (1.0f + exp(-g))) * u);
+    }
+}
+
+// Persistent Fused LM-Head + Argmax Stage 1 (256 TGs x 256 threads, 8 sg/TG, 2 rows/sg = 16 rows/TG)
+inline void gguf_lm_head_argmax_impl(
+    const device half* x,
+    const device uchar* w,
+    device float* partial_vals,
+    device uint* partial_idxs,
+    threadgroup float* sg_vals,
+    threadgroup uint* sg_idxs,
+    constant GgufLinearParams& p,
+    uint qtype,
+    uint tgid,
+    uint num_tgs,
+    uint simd_lane,
+    uint simd_id
+) {
+    float best_val = -INFINITY;
+    uint best_idx = 0u;
+    uint stride = num_tgs * 16u;
+
+    for (uint row0 = tgid * 16u + simd_id * 2u; row0 < p.out_features; row0 += stride) {
+        bool has_r1 = (row0 + 1u < p.out_features);
+        float s0, s1;
+        gguf_eval_2rows_fast(x, w, row0, has_r1, p.in_features, qtype, simd_lane, s0, s1);
+        if (simd_lane == 0u) {
+            if (s0 > best_val) { best_val = s0; best_idx = row0; }
+            if (has_r1 && s1 > best_val) { best_val = s1; best_idx = row0 + 1u; }
+        }
+    }
+
+    if (simd_lane == 0u) {
+        sg_vals[simd_id] = best_val;
+        sg_idxs[simd_id] = best_idx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_id == 0u && simd_lane == 0u) {
+        float tv = sg_vals[0];
+        uint ti = sg_idxs[0];
+        for (uint i = 1u; i < 8u; i++) {
+            if (sg_vals[i] > tv) {
+                tv = sg_vals[i];
+                ti = sg_idxs[i];
+            }
+        }
+        partial_vals[tgid] = tv;
+        partial_idxs[tgid] = ti;
+    }
+}
+
+kernel void qmv_gguf_q8_0_argmax(
+    const device half* x          [[buffer(0)]],
+    const device uchar* w         [[buffer(1)]],
+    device float* partial_vals    [[buffer(2)]],
+    device uint* partial_idxs     [[buffer(3)]],
+    constant GgufLinearParams& p  [[buffer(4)]],
+    uint tgid                     [[threadgroup_position_in_grid]],
+    uint num_tgs                  [[threadgroups_per_grid]],
+    uint simd_lane                [[thread_index_in_simdgroup]],
+    uint simd_id                  [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sg_vals[8];
+    threadgroup uint sg_idxs[8];
+    gguf_lm_head_argmax_impl(x, w, partial_vals, partial_idxs, sg_vals, sg_idxs, p, 0u, tgid, num_tgs, simd_lane, simd_id);
+}
+
+kernel void qmv_gguf_q4_k_argmax(
+    const device half* x          [[buffer(0)]],
+    const device uchar* w         [[buffer(1)]],
+    device float* partial_vals    [[buffer(2)]],
+    device uint* partial_idxs     [[buffer(3)]],
+    constant GgufLinearParams& p  [[buffer(4)]],
+    uint tgid                     [[threadgroup_position_in_grid]],
+    uint num_tgs                  [[threadgroups_per_grid]],
+    uint simd_lane                [[thread_index_in_simdgroup]],
+    uint simd_id                  [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sg_vals[8];
+    threadgroup uint sg_idxs[8];
+    gguf_lm_head_argmax_impl(x, w, partial_vals, partial_idxs, sg_vals, sg_idxs, p, 1u, tgid, num_tgs, simd_lane, simd_id);
+}
+
+kernel void qmv_gguf_q6_k_argmax(
+    const device half* x          [[buffer(0)]],
+    const device uchar* w         [[buffer(1)]],
+    device float* partial_vals    [[buffer(2)]],
+    device uint* partial_idxs     [[buffer(3)]],
+    constant GgufLinearParams& p  [[buffer(4)]],
+    uint tgid                     [[threadgroup_position_in_grid]],
+    uint num_tgs                  [[threadgroups_per_grid]],
+    uint simd_lane                [[thread_index_in_simdgroup]],
+    uint simd_id                  [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sg_vals[8];
+    threadgroup uint sg_idxs[8];
+    gguf_lm_head_argmax_impl(x, w, partial_vals, partial_idxs, sg_vals, sg_idxs, p, 2u, tgid, num_tgs, simd_lane, simd_id);
 }

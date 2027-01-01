@@ -363,6 +363,90 @@ kernel void rope_qk_and_kv_write(
     }
 }
 
+struct FusedQkNormRopeParams {
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint start_pos;
+    uint seq_len;
+    uint max_seq_len;
+    float eps;
+};
+
+// Fused Per-Head QK-RMSNorm + RoPE + KV Cache Write (1 simdgroup per (head, token), head_dim == 128).
+// Cuts 3 serial dispatches + 2 barriers (q_norm, k_norm, rope_qk_and_kv_write) -> 1 dispatch!
+kernel void qk_norm_rope_kv_write_d128(
+    device half* q_io                 [[buffer(0)]],
+    const device half* k_in           [[buffer(1)]],
+    const device half* v_in           [[buffer(2)]],
+    const device float* q_norm_w      [[buffer(3)]],
+    const device float* k_norm_w      [[buffer(4)]],
+    device half* k_cache              [[buffer(5)]],
+    device half* v_cache              [[buffer(6)]],
+    const device float* inv_freq      [[buffer(7)]],
+    constant FusedQkNormRopeParams& p [[buffer(8)]],
+    uint2 tgid                        [[threadgroup_position_in_grid]],
+    uint lane                         [[thread_index_in_simdgroup]]
+) {
+    uint h = tgid.x;
+    uint t = tgid.y;
+    if (h >= (p.n_heads + p.n_kv_heads) || t >= p.seq_len) return;
+
+    uint pos = p.start_pos + t;
+    uint i0 = lane;
+    uint i1 = lane + 32u;
+
+    float ang0 = float(pos) * inv_freq[i0];
+    float ang1 = float(pos) * inv_freq[i1];
+    float c0 = cos(ang0), s0 = sin(ang0);
+    float c1 = cos(ang1), s1 = sin(ang1);
+
+    if (h < p.n_heads) {
+        uint base = (t * p.n_heads + h) * 128u;
+        float x0a = float(q_io[base + i0]);
+        float x1a = float(q_io[base + i0 + 64u]);
+        float x0b = float(q_io[base + i1]);
+        float x1b = float(q_io[base + i1 + 64u]);
+        float ss = simd_sum(fma(x0a, x0a, fma(x1a, x1a, fma(x0b, x0b, x1b * x1b))));
+        float inv_rms = rsqrt(ss * (1.0f / 128.0f) + p.eps);
+
+        x0a *= inv_rms * q_norm_w[i0];
+        x1a *= inv_rms * q_norm_w[i0 + 64u];
+        x0b *= inv_rms * q_norm_w[i1];
+        x1b *= inv_rms * q_norm_w[i1 + 64u];
+
+        q_io[base + i0]        = half(x0a * c0 - x1a * s0);
+        q_io[base + i0 + 64u]  = half(x1a * c0 + x0a * s0);
+        q_io[base + i1]        = half(x0b * c1 - x1b * s1);
+        q_io[base + i1 + 64u]  = half(x1b * c1 + x0b * s1);
+    } else {
+        uint kh = h - p.n_heads;
+        uint src_base = (t * p.n_kv_heads + kh) * 128u;
+        float k0a = float(k_in[src_base + i0]);
+        float k1a = float(k_in[src_base + i0 + 64u]);
+        float k0b = float(k_in[src_base + i1]);
+        float k1b = float(k_in[src_base + i1 + 64u]);
+        float ss = simd_sum(fma(k0a, k0a, fma(k1a, k1a, fma(k0b, k0b, k1b * k1b))));
+        float inv_rms = rsqrt(ss * (1.0f / 128.0f) + p.eps);
+
+        k0a *= inv_rms * k_norm_w[i0];
+        k1a *= inv_rms * k_norm_w[i0 + 64u];
+        k0b *= inv_rms * k_norm_w[i1];
+        k1b *= inv_rms * k_norm_w[i1 + 64u];
+
+        uint dst_base = (kh * p.max_seq_len + pos) * 128u;
+        k_cache[dst_base + i0]       = half(k0a * c0 - k1a * s0);
+        k_cache[dst_base + i0 + 64u] = half(k1a * c0 + k0a * s0);
+        k_cache[dst_base + i1]       = half(k0b * c1 - k1b * s1);
+        k_cache[dst_base + i1 + 64u] = half(k1b * c1 + k0b * s1);
+
+        v_cache[dst_base + i0]       = v_in[src_base + i0];
+        v_cache[dst_base + i0 + 64u] = v_in[src_base + i0 + 64u];
+        v_cache[dst_base + i1]       = v_in[src_base + i1];
+        v_cache[dst_base + i1 + 64u] = v_in[src_base + i1 + 64u];
+    }
+}
+
 // ============================================================================
 // 7. SwiGLU (Native F16): gate[i] = silu(gate[i]) * up[i]
 // ============================================================================

@@ -3042,4 +3042,106 @@ fn test_metal_vs_cpu_gguf_q8_0_q4_k_q6_k_parity() {
         }
         assert!(max_err < 2e-2, "GGUF {label} parity failed: {max_err}");
     }
+
+    // --- 5. Fused GGUF decode ops (residual add, mixed-quant QKV, SwiGLU, LM-head argmax) ---
+    let x1_f32: Vec<f32> = x_f32[..in_f].to_vec();
+    let x1_f16: Vec<f32> = x1_f32.iter().map(|&v| f16::from_f32(v).to_f32()).collect();
+    let x1_buf = ctx.from_f16_of_f32_slice(&x1_f32).unwrap();
+
+    // 5a. Residual add for Q8_0, Q4_K, Q6_K
+    let init_hidden: Vec<f32> = (0..out_f)
+        .map(|i| f16::from_f32(((i as f32) * 0.21).sin() * 0.7).to_f32())
+        .collect();
+    for (label, w_mat, ref_w) in [
+        ("Q8_0 res", &w_q8, &ref_w_q8),
+        ("Q4_K res", &w_q4k, &ref_w_q4k),
+        ("Q6_K res", &w_q6k, &ref_w_q6k),
+    ] {
+        let hidden_buf = ctx.from_f16_of_f32_slice(&init_hidden).unwrap();
+        let batch = ctx.begin_batch().unwrap();
+        assert!(batch.try_encode_linear_residual_add(&x1_buf, w_mat, None, &hidden_buf));
+        batch.commit_and_wait();
+        let got = hidden_buf.to_f32_vec_from_f16();
+        let mut max_err = 0.0f32;
+        for r in 0..out_f {
+            let dot: f32 = (0..in_f).map(|k| x1_f16[k] * ref_w[r * in_f + k]).sum();
+            let expected = f16::from_f32(init_hidden[r] + dot).to_f32();
+            max_err = max_err.max((got[r] - expected).abs());
+        }
+        assert!(max_err < 2e-2, "GGUF {label} parity failed: {max_err}");
+    }
+
+    // 5b. Fused mixed-quant QKV (Q=Q4_K, K=Q8_0, V=Q6_K)
+    {
+        let out_q = ctx.alloc_f16(out_f).unwrap();
+        let out_k = ctx.alloc_f16(out_f).unwrap();
+        let out_v = ctx.alloc_f16(out_f).unwrap();
+        let batch = ctx.begin_batch().unwrap();
+        assert!(batch.try_encode_qmv_qkv(
+            &x1_buf, &w_q4k, None, &w_q8, None, &w_q6k, None, &out_q, &out_k, &out_v
+        ));
+        batch.commit_and_wait();
+        for (label, buf, ref_w) in [
+            ("QKV Q(Q4_K)", &out_q, &ref_w_q4k),
+            ("QKV K(Q8_0)", &out_k, &ref_w_q8),
+            ("QKV V(Q6_K)", &out_v, &ref_w_q6k),
+        ] {
+            let got = buf.to_f32_vec_from_f16();
+            let mut max_err = 0.0f32;
+            for r in 0..out_f {
+                let dot: f32 = (0..in_f).map(|k| x1_f16[k] * ref_w[r * in_f + k]).sum();
+                let expected = f16::from_f32(dot).to_f32();
+                max_err = max_err.max((got[r] - expected).abs());
+            }
+            assert!(max_err < 2e-2, "GGUF {label} parity failed: {max_err}");
+        }
+    }
+
+    // 5c. Fused SwiGLU for Q8_0, Q4_K, Q6_K
+    for (label, w_mat, ref_w) in [
+        ("Q8_0 SwiGLU", &w_q8, &ref_w_q8),
+        ("Q4_K SwiGLU", &w_q4k, &ref_w_q4k),
+        ("Q6_K SwiGLU", &w_q6k, &ref_w_q6k),
+    ] {
+        let out_s = ctx.alloc_f16(out_f).unwrap();
+        let batch = ctx.begin_batch().unwrap();
+        assert!(batch.try_encode_qmv_swiglu(&x1_buf, w_mat, w_mat, &out_s));
+        batch.commit_and_wait();
+        let got = out_s.to_f32_vec_from_f16();
+        let mut max_err = 0.0f32;
+        for r in 0..out_f {
+            let dot: f32 = (0..in_f).map(|k| x1_f16[k] * ref_w[r * in_f + k]).sum();
+            let expected = f16::from_f32((dot / (1.0 + (-dot).exp())) * dot).to_f32();
+            max_err = max_err.max((got[r] - expected).abs());
+        }
+        assert!(max_err < 2e-2, "GGUF {label} parity failed: {max_err}");
+    }
+
+    // 5d. Fused LM-Head + Argmax for Q8_0, Q4_K, Q6_K
+    let pv = ctx.alloc_f32(256).unwrap();
+    let pi = ctx.alloc_u32(256).unwrap();
+    let tok_out = ctx.alloc_u32(4).unwrap();
+    for (label, w_mat, ref_w) in [
+        ("Q8_0 argmax", &w_q8, &ref_w_q8),
+        ("Q4_K argmax", &w_q4k, &ref_w_q4k),
+        ("Q6_K argmax", &w_q6k, &ref_w_q6k),
+    ] {
+        let batch = ctx.begin_batch().unwrap();
+        assert!(batch.try_encode_qmv_lm_head_argmax(&x1_buf, w_mat, &pv, &pi, &tok_out, 4));
+        batch.commit_and_wait();
+        let mut best_v = f32::NEG_INFINITY;
+        let mut best_i = 0u32;
+        for r in 0..out_f {
+            let dot: f32 = (0..in_f).map(|k| x1_f16[k] * ref_w[r * in_f + k]).sum();
+            if dot > best_v {
+                best_v = dot;
+                best_i = r as u32;
+            }
+        }
+        assert_eq!(
+            tok_out.as_u32_slice()[1],
+            best_i,
+            "GGUF {label} argmax mismatch"
+        );
+    }
 }

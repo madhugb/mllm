@@ -919,6 +919,41 @@ impl<'a> MetalBatch<'a> {
         out_v: &MetalBuffer,
     ) -> bool {
         if let (
+            MetalWeightMatrix::Gguf {
+                weight: wq,
+                quant_type: qt_q,
+                out_features: oq,
+                in_features: iq,
+                ..
+            },
+            MetalWeightMatrix::Gguf {
+                weight: wk,
+                quant_type: qt_k,
+                out_features: ok,
+                in_features: ik,
+                ..
+            },
+            MetalWeightMatrix::Gguf {
+                weight: wv,
+                quant_type: qt_v,
+                out_features: ov,
+                in_features: iv,
+                ..
+            },
+        ) = (q_proj, k_proj, v_proj)
+            && iq == ik
+            && iq == iv
+            && oq.is_multiple_of(4)
+            && ok.is_multiple_of(4)
+            && ov.is_multiple_of(4)
+        {
+            self.encode_gguf_qkv(
+                x, wq, *qt_q, *oq, q_bias, wk, *qt_k, *ok, k_bias, wv, *qt_v, *ov, v_bias, *iq,
+                out_q, out_k, out_v,
+            );
+            return true;
+        }
+        if let (
             MetalWeightMatrix::Quantized {
                 weight: wq,
                 scales: sq,
@@ -1303,6 +1338,27 @@ impl<'a> MetalBatch<'a> {
         out_tokens: &MetalBuffer,
         out_byte_offset: usize,
     ) -> bool {
+        if let MetalWeightMatrix::Gguf {
+            weight,
+            quant_type,
+            out_features,
+            in_features,
+            ..
+        } = lm_head
+        {
+            self.encode_gguf_lm_head_argmax(
+                x,
+                weight,
+                *quant_type,
+                *out_features,
+                *in_features,
+                partial_vals,
+                partial_idxs,
+                out_tokens,
+                out_byte_offset,
+            );
+            return true;
+        }
         if let MetalWeightMatrix::Quantized {
             weight,
             scales,
@@ -1633,6 +1689,29 @@ impl<'a> MetalBatch<'a> {
         up_proj: &MetalWeightMatrix,
         out: &MetalBuffer,
     ) -> bool {
+        if let (
+            MetalWeightMatrix::Gguf {
+                weight: wg,
+                quant_type: qt_g,
+                out_features: out_g,
+                in_features: in_g,
+                ..
+            },
+            MetalWeightMatrix::Gguf {
+                weight: wu,
+                quant_type: qt_u,
+                out_features: out_u,
+                in_features: in_u,
+                ..
+            },
+        ) = (gate_proj, up_proj)
+            && qt_g == qt_u
+            && out_g == out_u
+            && in_g == in_u
+        {
+            self.encode_gguf_swiglu(x, wg, wu, *qt_g, *out_g, *in_g, out);
+            return true;
+        }
         if let (
             MetalWeightMatrix::Quantized {
                 weight: wg,
