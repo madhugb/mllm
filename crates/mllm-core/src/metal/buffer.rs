@@ -173,12 +173,32 @@ pub struct MetalStackedMoeWeights {
 /// GGUF quantized tensor formats supported directly on Apple Silicon Metal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GgmlQuantType {
+    /// GGML Q4_0 (32 weights / 18 bytes)
+    Q4_0,
     /// GGML Q8_0 (32 weights / 34 bytes)
     Q8_0,
+    /// GGML Q2_K (256 weights / 84 bytes)
+    Q2K,
+    /// GGML Q3_K (256 weights / 110 bytes)
+    Q3K,
     /// GGML Q4_K (256 weights / 144 bytes)
     Q4K,
+    /// GGML Q5_K (256 weights / 176 bytes)
+    Q5K,
     /// GGML Q6_K (256 weights / 210 bytes)
     Q6K,
+    /// GGML IQ4_NL (32 weights / 18 bytes)
+    IQ4NL,
+    /// GGML IQ4_XS (256 weights / 136 bytes)
+    IQ4XS,
+}
+
+impl GgmlQuantType {
+    /// Returns true if this quant format has dedicated fused QKV / SwiGLU / argmax shaders.
+    #[inline]
+    pub const fn has_fused_kernels(self) -> bool {
+        matches!(self, Self::Q8_0 | Self::Q4K | Self::Q6K)
+    }
 }
 
 pub enum MetalWeightMatrix {

@@ -1302,3 +1302,795 @@ kernel void qmv_gguf_q6_k_batched_f32out(
 ) {
     gguf_q6_k_batched_impl<float>(x, w, bias, out, p, tgid, simd_lane, simd_id, simds_per_tg);
 }
+
+// ============================================================================
+// Extended GGUF Quantized Kernels: Q4_0, IQ4_NL, Q5_K, Q3_K, Q2_K, IQ4_XS
+// ============================================================================
+
+constant char KVALUES_IQ4NL[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113
+};
+
+inline float gguf_q3_k_scale(const device uchar* sc_bytes, uint idx) {
+    uint lo4, hi2;
+    if (idx < 4u) {
+        lo4 = sc_bytes[idx] & 0xFu;
+        hi2 = (sc_bytes[8u + idx] >> 0u) & 3u;
+    } else if (idx < 8u) {
+        lo4 = sc_bytes[idx] & 0xFu;
+        hi2 = (sc_bytes[4u + idx] >> 2u) & 3u;
+    } else if (idx < 12u) {
+        lo4 = sc_bytes[idx - 8u] >> 4u;
+        hi2 = (sc_bytes[idx] >> 4u) & 3u;
+    } else {
+        lo4 = sc_bytes[idx - 8u] >> 4u;
+        hi2 = (sc_bytes[idx - 4u] >> 6u) & 3u;
+    }
+    return float(int(lo4 | (hi2 << 4u)) - 32);
+}
+
+// ----------------------------------------------------------------------------
+// 4. Q4_0 (32 weights / 18 bytes) & IQ4_NL (32 weights / 18 bytes)
+//    2 rows per simdgroup (8 rows per 128-thread TG).
+// ----------------------------------------------------------------------------
+template <typename OutT, bool IS_IQ4_NL>
+inline void gguf_q4_0_or_iq4nl_matvec_impl(
+    const device half* x,
+    const device uchar* w,
+    const device float* bias,
+    device OutT* out,
+    constant GgufLinearParams& p,
+    uint2 tgid,
+    uint simd_lane,
+    uint simd_id
+) {
+    uint row0 = tgid.x * 8u + simd_id * 2u;
+    uint row1 = row0 + 1u;
+    uint tok = tgid.y;
+    if (row0 >= p.out_features || tok >= p.seq_len) return;
+    bool has_r1 = (row1 < p.out_features);
+
+    uint n_blocks = p.in_features >> 5u;
+    uint row_bytes = n_blocks * 18u;
+    const device uchar* rp0 = w + row0 * row_bytes;
+    const device uchar* rp1 = has_r1 ? (rp0 + row_bytes) : rp0;
+    const device half* x_tok = x + tok * p.in_features;
+
+    // 16 lanes cover 1 block (each lane handles j and j+16); 2 blocks in parallel per simdgroup
+    uint blk_in_sg = simd_lane >> 4u;
+    uint j = simd_lane & 15u;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (uint b = blk_in_sg; b < n_blocks; b += 2u) {
+        uint k_base = b << 5u;
+        float xlo = float(x_tok[k_base + j]);
+        float xhi = float(x_tok[k_base + j + 16u]);
+        uint boff = b * 18u;
+
+        const device uchar* b0 = rp0 + boff;
+        float d0 = float(read_f16_unaligned(b0));
+        uchar q0 = b0[2u + j];
+        if (IS_IQ4_NL) {
+            acc0 += d0 * (float(KVALUES_IQ4NL[q0 & 0xFu]) * xlo + float(KVALUES_IQ4NL[q0 >> 4u]) * xhi);
+        } else {
+            acc0 += d0 * ((float(q0 & 0xFu) - 8.0f) * xlo + (float(q0 >> 4u) - 8.0f) * xhi);
+        }
+
+        if (has_r1) {
+            const device uchar* b1 = rp1 + boff;
+            float d1 = float(read_f16_unaligned(b1));
+            uchar q1 = b1[2u + j];
+            if (IS_IQ4_NL) {
+                acc1 += d1 * (float(KVALUES_IQ4NL[q1 & 0xFu]) * xlo + float(KVALUES_IQ4NL[q1 >> 4u]) * xhi);
+            } else {
+                acc1 += d1 * ((float(q1 & 0xFu) - 8.0f) * xlo + (float(q1 >> 4u) - 8.0f) * xhi);
+            }
+        }
+    }
+    float s0 = simd_sum(acc0);
+    float s1 = simd_sum(acc1);
+    if (simd_lane == 0u) {
+        bool has_bias = (p.has_linear_bias & 1u) != 0u;
+        bool add_res  = (p.has_linear_bias & 2u) != 0u;
+        if (has_bias) s0 += bias[row0];
+        uint o0 = tok * p.out_features + row0;
+        out[o0] = add_res ? OutT(float(out[o0]) + s0) : OutT(s0);
+        if (has_r1) {
+            if (has_bias) s1 += bias[row1];
+            uint o1 = tok * p.out_features + row1;
+            out[o1] = add_res ? OutT(float(out[o1]) + s1) : OutT(s1);
+        }
+    }
+}
+
+kernel void qmv_gguf_q4_0(
+    const device half* x [[buffer(0)]], const device uchar* w [[buffer(1)]],
+    const device float* bias [[buffer(2)]], device half* out [[buffer(3)]],
+    constant GgufLinearParams& p [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]]
+) { gguf_q4_0_or_iq4nl_matvec_impl<half, false>(x, w, bias, out, p, tgid, simd_lane, simd_id); }
+
+kernel void qmv_gguf_q4_0_f32out(
+    const device half* x [[buffer(0)]], const device uchar* w [[buffer(1)]],
+    const device float* bias [[buffer(2)]], device float* out [[buffer(3)]],
+    constant GgufLinearParams& p [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]]
+) { gguf_q4_0_or_iq4nl_matvec_impl<float, false>(x, w, bias, out, p, tgid, simd_lane, simd_id); }
+
+kernel void qmv_gguf_iq4_nl(
+    const device half* x [[buffer(0)]], const device uchar* w [[buffer(1)]],
+    const device float* bias [[buffer(2)]], device half* out [[buffer(3)]],
+    constant GgufLinearParams& p [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]]
+) { gguf_q4_0_or_iq4nl_matvec_impl<half, true>(x, w, bias, out, p, tgid, simd_lane, simd_id); }
+
+kernel void qmv_gguf_iq4_nl_f32out(
+    const device half* x [[buffer(0)]], const device uchar* w [[buffer(1)]],
+    const device float* bias [[buffer(2)]], device float* out [[buffer(3)]],
+    constant GgufLinearParams& p [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]]
+) { gguf_q4_0_or_iq4nl_matvec_impl<float, true>(x, w, bias, out, p, tgid, simd_lane, simd_id); }
+
+kernel void dequant_gguf_q4_0_to_f16(
+    const device uchar* w [[buffer(0)]], device half* out [[buffer(1)]],
+    constant GgufLinearParams& p [[buffer(2)]], constant DequantChunkParams& cp [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]]
+) {
+    uint row_local = tgid.y;
+    uint row = cp.n_offset + row_local;
+    uint b = tgid.x;
+    uint n_blocks = p.in_features >> 5u;
+    if (row_local >= cp.n_len || row >= p.out_features || b >= n_blocks || lid >= 16u) return;
+    const device uchar* blk = w + (row * n_blocks + b) * 18u;
+    float d = float(read_f16_unaligned(blk));
+    uchar q = blk[2u + lid];
+    uint dst = row_local * p.in_features + (b << 5u);
+    out[dst + lid]       = half(d * (float(q & 0xFu) - 8.0f));
+    out[dst + lid + 16u] = half(d * (float(q >> 4u)  - 8.0f));
+}
+
+kernel void dequant_gguf_iq4_nl_to_f16(
+    const device uchar* w [[buffer(0)]], device half* out [[buffer(1)]],
+    constant GgufLinearParams& p [[buffer(2)]], constant DequantChunkParams& cp [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]]
+) {
+    uint row_local = tgid.y;
+    uint row = cp.n_offset + row_local;
+    uint b = tgid.x;
+    uint n_blocks = p.in_features >> 5u;
+    if (row_local >= cp.n_len || row >= p.out_features || b >= n_blocks || lid >= 16u) return;
+    const device uchar* blk = w + (row * n_blocks + b) * 18u;
+    float d = float(read_f16_unaligned(blk));
+    uchar q = blk[2u + lid];
+    uint dst = row_local * p.in_features + (b << 5u);
+    out[dst + lid]       = half(d * float(KVALUES_IQ4NL[q & 0xFu]));
+    out[dst + lid + 16u] = half(d * float(KVALUES_IQ4NL[q >> 4u]));
+}
+
+kernel void embedding_gguf_q4_0(
+    const device uint* token_ids [[buffer(0)]], const device uchar* w [[buffer(1)]],
+    device half* out [[buffer(2)]], constant GgufEmbedParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]]
+) {
+    uint tok_idx = tgid.y;
+    uint b = tgid.x;
+    uint n_blocks = p.hidden_size >> 5u;
+    if (tok_idx >= p.seq_len || b >= n_blocks || lid >= 16u) return;
+    uint tid = token_ids[tok_idx];
+    if (tid >= p.vocab_size) return;
+    const device uchar* blk = w + (tid * n_blocks + b) * 18u;
+    float d = float(read_f16_unaligned(blk));
+    uchar q = blk[2u + lid];
+    uint dst = tok_idx * p.hidden_size + (b << 5u);
+    out[dst + lid]       = half(d * (float(q & 0xFu) - 8.0f));
+    out[dst + lid + 16u] = half(d * (float(q >> 4u)  - 8.0f));
+}
+
+kernel void embedding_gguf_iq4_nl(
+    const device uint* token_ids [[buffer(0)]], const device uchar* w [[buffer(1)]],
+    device half* out [[buffer(2)]], constant GgufEmbedParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]]
+) {
+    uint tok_idx = tgid.y;
+    uint b = tgid.x;
+    uint n_blocks = p.hidden_size >> 5u;
+    if (tok_idx >= p.seq_len || b >= n_blocks || lid >= 16u) return;
+    uint tid = token_ids[tok_idx];
+    if (tid >= p.vocab_size) return;
+    const device uchar* blk = w + (tid * n_blocks + b) * 18u;
+    float d = float(read_f16_unaligned(blk));
+    uchar q = blk[2u + lid];
+    uint dst = tok_idx * p.hidden_size + (b << 5u);
+    out[dst + lid]       = half(d * float(KVALUES_IQ4NL[q & 0xFu]));
+    out[dst + lid + 16u] = half(d * float(KVALUES_IQ4NL[q >> 4u]));
+}
+
+// ----------------------------------------------------------------------------
+// 5. Q5_K: 256 weights per 176-byte super-block
+//    Layout: f16 d [0..2], f16 dmin [2..4], u8 scales[12] [4..16],
+//            u8 qh[32] [16..48], u8 qs[128] [48..176].
+// ----------------------------------------------------------------------------
+template <typename OutT>
+inline void gguf_q5_k_matvec_impl(
+    const device half* x,
+    const device uchar* w,
+    const device float* bias,
+    device OutT* out,
+    constant GgufLinearParams& p,
+    uint2 tgid,
+    uint simd_lane,
+    uint simd_id
+) {
+    uint row0 = tgid.x * 8u + simd_id * 2u;
+    uint row1 = row0 + 1u;
+    uint tok = tgid.y;
+    if (row0 >= p.out_features || tok >= p.seq_len) return;
+    bool has_r1 = (row1 < p.out_features);
+
+    uint n_blocks = p.in_features >> 8u;
+    uint row_bytes = n_blocks * 176u;
+    const device uchar* rp0 = w + row0 * row_bytes;
+    const device uchar* rp1 = has_r1 ? (rp0 + row_bytes) : rp0;
+    const device half* x_tok = x + tok * p.in_features;
+
+    // 32 lanes cover l = 0..31 across all 4 chunks of each 256-weight super-block
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (uint b = 0u; b < n_blocks; b++) {
+        uint boff = b * 176u;
+        const device uchar* b0 = rp0 + boff;
+        float d0 = float(read_f16_unaligned(b0));
+        float dm0 = float(read_f16_unaligned(b0 + 2u));
+        uchar h0 = b0[16u + simd_lane];
+
+        const device uchar* b1 = rp1 + boff;
+        float d1 = has_r1 ? float(read_f16_unaligned(b1)) : 0.0f;
+        float dm1 = has_r1 ? float(read_f16_unaligned(b1 + 2u)) : 0.0f;
+        uchar h1 = has_r1 ? b1[16u + simd_lane] : 0u;
+
+        uint k_blk = b << 8u;
+        for (uint chunk = 0u; chunk < 4u; chunk++) {
+            float xlo = float(x_tok[k_blk + (chunk << 6u) + simd_lane]);
+            float xhi = float(x_tok[k_blk + (chunk << 6u) + 32u + simd_lane]);
+            uint u1 = 1u << (chunk * 2u);
+            uint u2 = 1u << (chunk * 2u + 1u);
+
+            uchar sc0, m0, sc1, m1;
+            gguf_get_scale_min_k4(chunk * 2u, b0 + 4u, sc0, m0);
+            gguf_get_scale_min_k4(chunk * 2u + 1u, b0 + 4u, sc1, m1);
+            uchar q0 = b0[48u + chunk * 32u + simd_lane];
+            float w0_lo = d0 * float(sc0) * float((q0 & 0xFu) + ((h0 & u1) ? 16u : 0u)) - dm0 * float(m0);
+            float w0_hi = d0 * float(sc1) * float((q0 >> 4u)  + ((h0 & u2) ? 16u : 0u)) - dm0 * float(m1);
+            acc0 += w0_lo * xlo + w0_hi * xhi;
+
+            if (has_r1) {
+                gguf_get_scale_min_k4(chunk * 2u, b1 + 4u, sc0, m0);
+                gguf_get_scale_min_k4(chunk * 2u + 1u, b1 + 4u, sc1, m1);
+                uchar q1 = b1[48u + chunk * 32u + simd_lane];
+                float w1_lo = d1 * float(sc0) * float((q1 & 0xFu) + ((h1 & u1) ? 16u : 0u)) - dm1 * float(m0);
+                float w1_hi = d1 * float(sc1) * float((q1 >> 4u)  + ((h1 & u2) ? 16u : 0u)) - dm1 * float(m1);
+                acc1 += w1_lo * xlo + w1_hi * xhi;
+            }
+        }
+    }
+    float s0 = simd_sum(acc0);
+    float s1 = simd_sum(acc1);
+    if (simd_lane == 0u) {
+        bool has_bias = (p.has_linear_bias & 1u) != 0u;
+        bool add_res  = (p.has_linear_bias & 2u) != 0u;
+        if (has_bias) s0 += bias[row0];
+        uint o0 = tok * p.out_features + row0;
+        out[o0] = add_res ? OutT(float(out[o0]) + s0) : OutT(s0);
+        if (has_r1) {
+            if (has_bias) s1 += bias[row1];
+            uint o1 = tok * p.out_features + row1;
+            out[o1] = add_res ? OutT(float(out[o1]) + s1) : OutT(s1);
+        }
+    }
+}
+
+kernel void qmv_gguf_q5_k(
+    const device half* x [[buffer(0)]], const device uchar* w [[buffer(1)]],
+    const device float* bias [[buffer(2)]], device half* out [[buffer(3)]],
+    constant GgufLinearParams& p [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]]
+) { gguf_q5_k_matvec_impl<half>(x, w, bias, out, p, tgid, simd_lane, simd_id); }
+
+kernel void qmv_gguf_q5_k_f32out(
+    const device half* x [[buffer(0)]], const device uchar* w [[buffer(1)]],
+    const device float* bias [[buffer(2)]], device float* out [[buffer(3)]],
+    constant GgufLinearParams& p [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]]
+) { gguf_q5_k_matvec_impl<float>(x, w, bias, out, p, tgid, simd_lane, simd_id); }
+
+kernel void dequant_gguf_q5_k_to_f16(
+    const device uchar* w [[buffer(0)]], device half* out [[buffer(1)]],
+    constant GgufLinearParams& p [[buffer(2)]], constant DequantChunkParams& cp [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]]
+) {
+    uint row_local = tgid.y;
+    uint row = cp.n_offset + row_local;
+    uint b = tgid.x;
+    uint n_blocks = p.in_features >> 8u;
+    if (row_local >= cp.n_len || row >= p.out_features || b >= n_blocks || lid >= 32u) return;
+    const device uchar* blk = w + (row * n_blocks + b) * 176u;
+    float d = float(read_f16_unaligned(blk));
+    float dmin = float(read_f16_unaligned(blk + 2u));
+    uchar h = blk[16u + lid];
+    uint dst = row_local * p.in_features + (b << 8u);
+    for (uint chunk = 0u; chunk < 4u; chunk++) {
+        uchar sc0, m0, sc1, m1;
+        gguf_get_scale_min_k4(chunk * 2u, blk + 4u, sc0, m0);
+        gguf_get_scale_min_k4(chunk * 2u + 1u, blk + 4u, sc1, m1);
+        uchar q = blk[48u + chunk * 32u + lid];
+        uint u1 = 1u << (chunk * 2u);
+        uint u2 = 1u << (chunk * 2u + 1u);
+        out[dst + (chunk << 6u) + lid]       = half(d * float(sc0) * float((q & 0xFu) + ((h & u1) ? 16u : 0u)) - dmin * float(m0));
+        out[dst + (chunk << 6u) + 32u + lid] = half(d * float(sc1) * float((q >> 4u)  + ((h & u2) ? 16u : 0u)) - dmin * float(m1));
+    }
+}
+
+kernel void embedding_gguf_q5_k(
+    const device uint* token_ids [[buffer(0)]], const device uchar* w [[buffer(1)]],
+    device half* out [[buffer(2)]], constant GgufEmbedParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]]
+) {
+    uint tok_idx = tgid.y;
+    uint b = tgid.x;
+    uint n_blocks = p.hidden_size >> 8u;
+    if (tok_idx >= p.seq_len || b >= n_blocks || lid >= 32u) return;
+    uint tid = token_ids[tok_idx];
+    if (tid >= p.vocab_size) return;
+    const device uchar* blk = w + (tid * n_blocks + b) * 176u;
+    float d = float(read_f16_unaligned(blk));
+    float dmin = float(read_f16_unaligned(blk + 2u));
+    uchar h = blk[16u + lid];
+    uint dst = tok_idx * p.hidden_size + (b << 8u);
+    for (uint chunk = 0u; chunk < 4u; chunk++) {
+        uchar sc0, m0, sc1, m1;
+        gguf_get_scale_min_k4(chunk * 2u, blk + 4u, sc0, m0);
+        gguf_get_scale_min_k4(chunk * 2u + 1u, blk + 4u, sc1, m1);
+        uchar q = blk[48u + chunk * 32u + lid];
+        uint u1 = 1u << (chunk * 2u);
+        uint u2 = 1u << (chunk * 2u + 1u);
+        out[dst + (chunk << 6u) + lid]       = half(d * float(sc0) * float((q & 0xFu) + ((h & u1) ? 16u : 0u)) - dmin * float(m0));
+        out[dst + (chunk << 6u) + 32u + lid] = half(d * float(sc1) * float((q >> 4u)  + ((h & u2) ? 16u : 0u)) - dmin * float(m1));
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 6. Q3_K: 256 weights per 110-byte super-block
+//    Layout: u8 hmask[32] [0..32], u8 qs[64] [32..96], u8 scales[12] [96..108], f16 d [108..110].
+// ----------------------------------------------------------------------------
+template <typename OutT>
+inline void gguf_q3_k_matvec_impl(
+    const device half* x,
+    const device uchar* w,
+    const device float* bias,
+    device OutT* out,
+    constant GgufLinearParams& p,
+    uint2 tgid,
+    uint simd_lane,
+    uint simd_id
+) {
+    uint row0 = tgid.x * 8u + simd_id * 2u;
+    uint row1 = row0 + 1u;
+    uint tok = tgid.y;
+    if (row0 >= p.out_features || tok >= p.seq_len) return;
+    bool has_r1 = (row1 < p.out_features);
+
+    uint n_blocks = p.in_features >> 8u;
+    uint row_bytes = n_blocks * 110u;
+    const device uchar* rp0 = w + row0 * row_bytes;
+    const device uchar* rp1 = has_r1 ? (rp0 + row_bytes) : rp0;
+    const device half* x_tok = x + tok * p.in_features;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    uint sub_half = simd_lane >> 4u; // 0 for 0..15, 1 for 16..31
+    for (uint b = 0u; b < n_blocks; b++) {
+        uint boff = b * 110u;
+        const device uchar* b0 = rp0 + boff;
+        float d0 = float(read_f16_unaligned(b0 + 108u));
+        uchar hm0 = b0[simd_lane];
+
+        const device uchar* b1 = rp1 + boff;
+        float d1 = has_r1 ? float(read_f16_unaligned(b1 + 108u)) : 0.0f;
+        uchar hm1 = has_r1 ? b1[simd_lane] : 0u;
+
+        uint k_blk = b << 8u;
+        for (uint n = 0u; n < 2u; n++) {
+            uchar q0 = b0[32u + n * 32u + simd_lane];
+            uchar q1 = has_r1 ? b1[32u + n * 32u + simd_lane] : 0u;
+            for (uint j = 0u; j < 4u; j++) {
+                float xv = float(x_tok[k_blk + n * 128u + j * 32u + simd_lane]);
+                uint is = n * 8u + j * 2u + sub_half;
+                uint m = 1u << (n * 4u + j);
+                uint sh = j * 2u;
+
+                float sc0 = gguf_q3_k_scale(b0 + 96u, is);
+                int qv0 = int((q0 >> sh) & 3u) - ((hm0 & m) ? 0 : 4);
+                acc0 += (d0 * sc0 * float(qv0)) * xv;
+
+                if (has_r1) {
+                    float sc1 = gguf_q3_k_scale(b1 + 96u, is);
+                    int qv1 = int((q1 >> sh) & 3u) - ((hm1 & m) ? 0 : 4);
+                    acc1 += (d1 * sc1 * float(qv1)) * xv;
+                }
+            }
+        }
+    }
+    float s0 = simd_sum(acc0);
+    float s1 = simd_sum(acc1);
+    if (simd_lane == 0u) {
+        bool has_bias = (p.has_linear_bias & 1u) != 0u;
+        bool add_res  = (p.has_linear_bias & 2u) != 0u;
+        if (has_bias) s0 += bias[row0];
+        uint o0 = tok * p.out_features + row0;
+        out[o0] = add_res ? OutT(float(out[o0]) + s0) : OutT(s0);
+        if (has_r1) {
+            if (has_bias) s1 += bias[row1];
+            uint o1 = tok * p.out_features + row1;
+            out[o1] = add_res ? OutT(float(out[o1]) + s1) : OutT(s1);
+        }
+    }
+}
+
+kernel void qmv_gguf_q3_k(
+    const device half* x [[buffer(0)]], const device uchar* w [[buffer(1)]],
+    const device float* bias [[buffer(2)]], device half* out [[buffer(3)]],
+    constant GgufLinearParams& p [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]]
+) { gguf_q3_k_matvec_impl<half>(x, w, bias, out, p, tgid, simd_lane, simd_id); }
+
+kernel void qmv_gguf_q3_k_f32out(
+    const device half* x [[buffer(0)]], const device uchar* w [[buffer(1)]],
+    const device float* bias [[buffer(2)]], device float* out [[buffer(3)]],
+    constant GgufLinearParams& p [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]]
+) { gguf_q3_k_matvec_impl<float>(x, w, bias, out, p, tgid, simd_lane, simd_id); }
+
+kernel void dequant_gguf_q3_k_to_f16(
+    const device uchar* w [[buffer(0)]], device half* out [[buffer(1)]],
+    constant GgufLinearParams& p [[buffer(2)]], constant DequantChunkParams& cp [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]]
+) {
+    uint row_local = tgid.y;
+    uint row = cp.n_offset + row_local;
+    uint b = tgid.x;
+    uint n_blocks = p.in_features >> 8u;
+    if (row_local >= cp.n_len || row >= p.out_features || b >= n_blocks || lid >= 32u) return;
+    const device uchar* blk = w + (row * n_blocks + b) * 110u;
+    float d = float(read_f16_unaligned(blk + 108u));
+    uchar hm = blk[lid];
+    uint sub_half = lid >> 4u;
+    uint dst = row_local * p.in_features + (b << 8u);
+    for (uint n = 0u; n < 2u; n++) {
+        uchar q = blk[32u + n * 32u + lid];
+        for (uint j = 0u; j < 4u; j++) {
+            uint is = n * 8u + j * 2u + sub_half;
+            uint m = 1u << (n * 4u + j);
+            int qv = int((q >> (j * 2u)) & 3u) - ((hm & m) ? 0 : 4);
+            out[dst + n * 128u + j * 32u + lid] = half(d * gguf_q3_k_scale(blk + 96u, is) * float(qv));
+        }
+    }
+}
+
+kernel void embedding_gguf_q3_k(
+    const device uint* token_ids [[buffer(0)]], const device uchar* w [[buffer(1)]],
+    device half* out [[buffer(2)]], constant GgufEmbedParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]]
+) {
+    uint tok_idx = tgid.y;
+    uint b = tgid.x;
+    uint n_blocks = p.hidden_size >> 8u;
+    if (tok_idx >= p.seq_len || b >= n_blocks || lid >= 32u) return;
+    uint tid = token_ids[tok_idx];
+    if (tid >= p.vocab_size) return;
+    const device uchar* blk = w + (tid * n_blocks + b) * 110u;
+    float d = float(read_f16_unaligned(blk + 108u));
+    uchar hm = blk[lid];
+    uint sub_half = lid >> 4u;
+    uint dst = tok_idx * p.hidden_size + (b << 8u);
+    for (uint n = 0u; n < 2u; n++) {
+        uchar q = blk[32u + n * 32u + lid];
+        for (uint j = 0u; j < 4u; j++) {
+            uint is = n * 8u + j * 2u + sub_half;
+            uint m = 1u << (n * 4u + j);
+            int qv = int((q >> (j * 2u)) & 3u) - ((hm & m) ? 0 : 4);
+            out[dst + n * 128u + j * 32u + lid] = half(d * gguf_q3_k_scale(blk + 96u, is) * float(qv));
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 7. Q2_K: 256 weights per 84-byte super-block
+//    Layout: u8 scales[16] [0..16], u8 qs[64] [16..80], f16 d [80..82], f16 dmin [82..84].
+// ----------------------------------------------------------------------------
+template <typename OutT>
+inline void gguf_q2_k_matvec_impl(
+    const device half* x,
+    const device uchar* w,
+    const device float* bias,
+    device OutT* out,
+    constant GgufLinearParams& p,
+    uint2 tgid,
+    uint simd_lane,
+    uint simd_id
+) {
+    uint row0 = tgid.x * 8u + simd_id * 2u;
+    uint row1 = row0 + 1u;
+    uint tok = tgid.y;
+    if (row0 >= p.out_features || tok >= p.seq_len) return;
+    bool has_r1 = (row1 < p.out_features);
+
+    uint n_blocks = p.in_features >> 8u;
+    uint row_bytes = n_blocks * 84u;
+    const device uchar* rp0 = w + row0 * row_bytes;
+    const device uchar* rp1 = has_r1 ? (rp0 + row_bytes) : rp0;
+    const device half* x_tok = x + tok * p.in_features;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    uint sub_half = simd_lane >> 4u;
+    for (uint b = 0u; b < n_blocks; b++) {
+        uint boff = b * 84u;
+        const device uchar* b0 = rp0 + boff;
+        float d0 = float(read_f16_unaligned(b0 + 80u));
+        float dm0 = float(read_f16_unaligned(b0 + 82u));
+
+        const device uchar* b1 = rp1 + boff;
+        float d1 = has_r1 ? float(read_f16_unaligned(b1 + 80u)) : 0.0f;
+        float dm1 = has_r1 ? float(read_f16_unaligned(b1 + 82u)) : 0.0f;
+
+        uint k_blk = b << 8u;
+        for (uint n = 0u; n < 2u; n++) {
+            uchar q0 = b0[16u + n * 32u + simd_lane];
+            uchar q1 = has_r1 ? b1[16u + n * 32u + simd_lane] : 0u;
+            for (uint j = 0u; j < 4u; j++) {
+                float xv = float(x_tok[k_blk + n * 128u + j * 32u + simd_lane]);
+                uint is = n * 8u + j * 2u + sub_half;
+                uint sh = j * 2u;
+
+                uchar sc0 = b0[is];
+                float w0 = d0 * float(sc0 & 0xFu) * float((q0 >> sh) & 3u) - dm0 * float(sc0 >> 4u);
+                acc0 += w0 * xv;
+
+                if (has_r1) {
+                    uchar sc1 = b1[is];
+                    float w1 = d1 * float(sc1 & 0xFu) * float((q1 >> sh) & 3u) - dm1 * float(sc1 >> 4u);
+                    acc1 += w1 * xv;
+                }
+            }
+        }
+    }
+    float s0 = simd_sum(acc0);
+    float s1 = simd_sum(acc1);
+    if (simd_lane == 0u) {
+        bool has_bias = (p.has_linear_bias & 1u) != 0u;
+        bool add_res  = (p.has_linear_bias & 2u) != 0u;
+        if (has_bias) s0 += bias[row0];
+        uint o0 = tok * p.out_features + row0;
+        out[o0] = add_res ? OutT(float(out[o0]) + s0) : OutT(s0);
+        if (has_r1) {
+            if (has_bias) s1 += bias[row1];
+            uint o1 = tok * p.out_features + row1;
+            out[o1] = add_res ? OutT(float(out[o1]) + s1) : OutT(s1);
+        }
+    }
+}
+
+kernel void qmv_gguf_q2_k(
+    const device half* x [[buffer(0)]], const device uchar* w [[buffer(1)]],
+    const device float* bias [[buffer(2)]], device half* out [[buffer(3)]],
+    constant GgufLinearParams& p [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]]
+) { gguf_q2_k_matvec_impl<half>(x, w, bias, out, p, tgid, simd_lane, simd_id); }
+
+kernel void qmv_gguf_q2_k_f32out(
+    const device half* x [[buffer(0)]], const device uchar* w [[buffer(1)]],
+    const device float* bias [[buffer(2)]], device float* out [[buffer(3)]],
+    constant GgufLinearParams& p [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]]
+) { gguf_q2_k_matvec_impl<float>(x, w, bias, out, p, tgid, simd_lane, simd_id); }
+
+kernel void dequant_gguf_q2_k_to_f16(
+    const device uchar* w [[buffer(0)]], device half* out [[buffer(1)]],
+    constant GgufLinearParams& p [[buffer(2)]], constant DequantChunkParams& cp [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]]
+) {
+    uint row_local = tgid.y;
+    uint row = cp.n_offset + row_local;
+    uint b = tgid.x;
+    uint n_blocks = p.in_features >> 8u;
+    if (row_local >= cp.n_len || row >= p.out_features || b >= n_blocks || lid >= 32u) return;
+    const device uchar* blk = w + (row * n_blocks + b) * 84u;
+    float d = float(read_f16_unaligned(blk + 80u));
+    float dmin = float(read_f16_unaligned(blk + 82u));
+    uint sub_half = lid >> 4u;
+    uint dst = row_local * p.in_features + (b << 8u);
+    for (uint n = 0u; n < 2u; n++) {
+        uchar q = blk[16u + n * 32u + lid];
+        for (uint j = 0u; j < 4u; j++) {
+            uint is = n * 8u + j * 2u + sub_half;
+            uchar sc = blk[is];
+            out[dst + n * 128u + j * 32u + lid] =
+                half(d * float(sc & 0xFu) * float((q >> (j * 2u)) & 3u) - dmin * float(sc >> 4u));
+        }
+    }
+}
+
+kernel void embedding_gguf_q2_k(
+    const device uint* token_ids [[buffer(0)]], const device uchar* w [[buffer(1)]],
+    device half* out [[buffer(2)]], constant GgufEmbedParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]]
+) {
+    uint tok_idx = tgid.y;
+    uint b = tgid.x;
+    uint n_blocks = p.hidden_size >> 8u;
+    if (tok_idx >= p.seq_len || b >= n_blocks || lid >= 32u) return;
+    uint tid = token_ids[tok_idx];
+    if (tid >= p.vocab_size) return;
+    const device uchar* blk = w + (tid * n_blocks + b) * 84u;
+    float d = float(read_f16_unaligned(blk + 80u));
+    float dmin = float(read_f16_unaligned(blk + 82u));
+    uint sub_half = lid >> 4u;
+    uint dst = tok_idx * p.hidden_size + (b << 8u);
+    for (uint n = 0u; n < 2u; n++) {
+        uchar q = blk[16u + n * 32u + lid];
+        for (uint j = 0u; j < 4u; j++) {
+            uint is = n * 8u + j * 2u + sub_half;
+            uchar sc = blk[is];
+            out[dst + n * 128u + j * 32u + lid] =
+                half(d * float(sc & 0xFu) * float((q >> (j * 2u)) & 3u) - dmin * float(sc >> 4u));
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 8. IQ4_XS: 256 weights per 136-byte super-block
+//    Layout: f16 d [0..2], u16 scales_h [2..4], u8 scales_l[4] [4..8], u8 qs[128] [8..136].
+// ----------------------------------------------------------------------------
+template <typename OutT>
+inline void gguf_iq4_xs_matvec_impl(
+    const device half* x,
+    const device uchar* w,
+    const device float* bias,
+    device OutT* out,
+    constant GgufLinearParams& p,
+    uint2 tgid,
+    uint simd_lane,
+    uint simd_id
+) {
+    uint row0 = tgid.x * 8u + simd_id * 2u;
+    uint row1 = row0 + 1u;
+    uint tok = tgid.y;
+    if (row0 >= p.out_features || tok >= p.seq_len) return;
+    bool has_r1 = (row1 < p.out_features);
+
+    uint n_blocks = p.in_features >> 8u;
+    uint row_bytes = n_blocks * 136u;
+    const device uchar* rp0 = w + row0 * row_bytes;
+    const device uchar* rp1 = has_r1 ? (rp0 + row_bytes) : rp0;
+    const device half* x_tok = x + tok * p.in_features;
+
+    // 16 lanes per 32-weight sub-block => 2 sub-blocks in parallel per simdgroup (4 iterations for 8 sub-blocks)
+    uint sb_off = simd_lane >> 4u; // 0 or 1
+    uint j = simd_lane & 15u;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (uint b = 0u; b < n_blocks; b++) {
+        uint boff = b * 136u;
+        const device uchar* b0 = rp0 + boff;
+        float d0 = float(read_f16_unaligned(b0));
+        ushort sh0 = ushort(b0[2u]) | (ushort(b0[3u]) << 8u);
+
+        const device uchar* b1 = rp1 + boff;
+        float d1 = has_r1 ? float(read_f16_unaligned(b1)) : 0.0f;
+        ushort sh1 = has_r1 ? (ushort(b1[2u]) | (ushort(b1[3u]) << 8u)) : 0u;
+
+        uint k_blk = b << 8u;
+        for (uint ib = sb_off; ib < 8u; ib += 2u) {
+            float xlo = float(x_tok[k_blk + (ib << 5u) + j]);
+            float xhi = float(x_tok[k_blk + (ib << 5u) + j + 16u]);
+
+            uint ls0 = ((b0[4u + (ib >> 1u)] >> (4u * (ib & 1u))) & 0xFu)
+                     | (((sh0 >> (2u * ib)) & 3u) << 4u);
+            float dl0 = d0 * float(int(ls0) - 32);
+            uchar q0 = b0[8u + ib * 16u + j];
+            acc0 += dl0 * (float(KVALUES_IQ4NL[q0 & 0xFu]) * xlo + float(KVALUES_IQ4NL[q0 >> 4u]) * xhi);
+
+            if (has_r1) {
+                uint ls1 = ((b1[4u + (ib >> 1u)] >> (4u * (ib & 1u))) & 0xFu)
+                         | (((sh1 >> (2u * ib)) & 3u) << 4u);
+                float dl1 = d1 * float(int(ls1) - 32);
+                uchar q1 = b1[8u + ib * 16u + j];
+                acc1 += dl1 * (float(KVALUES_IQ4NL[q1 & 0xFu]) * xlo + float(KVALUES_IQ4NL[q1 >> 4u]) * xhi);
+            }
+        }
+    }
+    float s0 = simd_sum(acc0);
+    float s1 = simd_sum(acc1);
+    if (simd_lane == 0u) {
+        bool has_bias = (p.has_linear_bias & 1u) != 0u;
+        bool add_res  = (p.has_linear_bias & 2u) != 0u;
+        if (has_bias) s0 += bias[row0];
+        uint o0 = tok * p.out_features + row0;
+        out[o0] = add_res ? OutT(float(out[o0]) + s0) : OutT(s0);
+        if (has_r1) {
+            if (has_bias) s1 += bias[row1];
+            uint o1 = tok * p.out_features + row1;
+            out[o1] = add_res ? OutT(float(out[o1]) + s1) : OutT(s1);
+        }
+    }
+}
+
+kernel void qmv_gguf_iq4_xs(
+    const device half* x [[buffer(0)]], const device uchar* w [[buffer(1)]],
+    const device float* bias [[buffer(2)]], device half* out [[buffer(3)]],
+    constant GgufLinearParams& p [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]]
+) { gguf_iq4_xs_matvec_impl<half>(x, w, bias, out, p, tgid, simd_lane, simd_id); }
+
+kernel void qmv_gguf_iq4_xs_f32out(
+    const device half* x [[buffer(0)]], const device uchar* w [[buffer(1)]],
+    const device float* bias [[buffer(2)]], device float* out [[buffer(3)]],
+    constant GgufLinearParams& p [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]]
+) { gguf_iq4_xs_matvec_impl<float>(x, w, bias, out, p, tgid, simd_lane, simd_id); }
+
+kernel void dequant_gguf_iq4_xs_to_f16(
+    const device uchar* w [[buffer(0)]], device half* out [[buffer(1)]],
+    constant GgufLinearParams& p [[buffer(2)]], constant DequantChunkParams& cp [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]]
+) {
+    uint row_local = tgid.y;
+    uint row = cp.n_offset + row_local;
+    uint b = tgid.x;
+    uint n_blocks = p.in_features >> 8u;
+    if (row_local >= cp.n_len || row >= p.out_features || b >= n_blocks || lid >= 32u) return;
+    const device uchar* blk = w + (row * n_blocks + b) * 136u;
+    float d = float(read_f16_unaligned(blk));
+    ushort sh = ushort(blk[2u]) | (ushort(blk[3u]) << 8u);
+    uint sb_off = lid >> 4u;
+    uint j = lid & 15u;
+    uint dst = row_local * p.in_features + (b << 8u);
+    for (uint ib = sb_off; ib < 8u; ib += 2u) {
+        uint ls = ((blk[4u + (ib >> 1u)] >> (4u * (ib & 1u))) & 0xFu)
+                | (((sh >> (2u * ib)) & 3u) << 4u);
+        float dl = d * float(int(ls) - 32);
+        uchar q = blk[8u + ib * 16u + j];
+        out[dst + (ib << 5u) + j]       = half(dl * float(KVALUES_IQ4NL[q & 0xFu]));
+        out[dst + (ib << 5u) + j + 16u] = half(dl * float(KVALUES_IQ4NL[q >> 4u]));
+    }
+}
+
+kernel void embedding_gguf_iq4_xs(
+    const device uint* token_ids [[buffer(0)]], const device uchar* w [[buffer(1)]],
+    device half* out [[buffer(2)]], constant GgufEmbedParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]]
+) {
+    uint tok_idx = tgid.y;
+    uint b = tgid.x;
+    uint n_blocks = p.hidden_size >> 8u;
+    if (tok_idx >= p.seq_len || b >= n_blocks || lid >= 32u) return;
+    uint tid = token_ids[tok_idx];
+    if (tid >= p.vocab_size) return;
+    const device uchar* blk = w + (tid * n_blocks + b) * 136u;
+    float d = float(read_f16_unaligned(blk));
+    ushort sh = ushort(blk[2u]) | (ushort(blk[3u]) << 8u);
+    uint sb_off = lid >> 4u;
+    uint j = lid & 15u;
+    uint dst = tok_idx * p.hidden_size + (b << 8u);
+    for (uint ib = sb_off; ib < 8u; ib += 2u) {
+        uint ls = ((blk[4u + (ib >> 1u)] >> (4u * (ib & 1u))) & 0xFu)
+                | (((sh >> (2u * ib)) & 3u) << 4u);
+        float dl = d * float(int(ls) - 32);
+        uchar q = blk[8u + ib * 16u + j];
+        out[dst + (ib << 5u) + j]       = half(dl * float(KVALUES_IQ4NL[q & 0xFu]));
+        out[dst + (ib << 5u) + j + 16u] = half(dl * float(KVALUES_IQ4NL[q >> 4u]));
+    }
+}

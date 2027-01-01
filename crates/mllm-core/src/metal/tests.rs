@@ -3313,3 +3313,307 @@ fn test_metal_vs_cpu_paged_kv_batch_sdpa_parity() {
     assert!(err0 < 1e-3, "Paged batch SDPA seq 0 parity failed: {err0}");
     assert!(err1 < 1e-3, "Paged batch SDPA seq 1 parity failed: {err1}");
 }
+
+#[test]
+fn test_metal_vs_cpu_gguf_extended_quants_parity() {
+    let ctx = MetalContext::new().expect("Metal device required");
+    const KVALUES_IQ4NL: [i8; 16] = [
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+    ];
+    let get_scale_min_k4 = |j: usize, q: &[u8]| -> (u8, u8) {
+        if j < 4 {
+            (q[j] & 63, q[j + 4] & 63)
+        } else {
+            (
+                (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4),
+                (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
+            )
+        }
+    };
+    let get_q3k_scale = |sc: &[u8], idx: usize| -> f32 {
+        let (lo4, hi2) = if idx < 4 {
+            (sc[idx] & 0xF, (sc[8 + idx]) & 3)
+        } else if idx < 8 {
+            (sc[idx] & 0xF, (sc[4 + idx] >> 2) & 3)
+        } else if idx < 12 {
+            (sc[idx - 8] >> 4, (sc[idx] >> 4) & 3)
+        } else {
+            (sc[idx - 8] >> 4, (sc[idx - 4] >> 6) & 3)
+        };
+        ((lo4 | (hi2 << 4)) as i32 - 32) as f32
+    };
+
+    let out_f = 16usize;
+    let in_f = 512usize; // 2 super-blocks of 256 or 16 blocks of 32
+    let seq_len = 2usize;
+    let x_f32: Vec<f32> = (0..seq_len * in_f)
+        .map(|i| ((i as f32 * 0.13).sin()) * 0.35)
+        .collect();
+    let x_buf = ctx.from_f16_of_f32_slice(&x_f32).unwrap();
+    let x_f16_f32: Vec<f32> = x_f32.iter().map(|&v| f16::from_f32(v).to_f32()).collect();
+
+    let prefill_seq = 16usize;
+    let xp_f32: Vec<f32> = (0..prefill_seq * in_f)
+        .map(|i| ((i as f32 * 0.07).cos()) * 0.3)
+        .collect();
+    let xp_buf = ctx.from_f16_of_f32_slice(&xp_f32).unwrap();
+    let xp_f16_f32: Vec<f32> = xp_f32.iter().map(|&v| f16::from_f32(v).to_f32()).collect();
+    let scratch = ctx.alloc_f16(10 * 1024 * 1024).unwrap();
+
+    // Helper to verify decode qmv, M4 prefill, and embedding lookup for any GGUF quant
+    let verify = |label: &str, qt: GgmlQuantType, raw: Vec<u8>, ref_w: Vec<f32>| {
+        let mut w_buf = ctx.alloc_tracked_bytes(raw.len()).unwrap();
+        w_buf.as_bytes_mut().copy_from_slice(&raw);
+        let w_mat = MetalWeightMatrix::Gguf {
+            weight: w_buf,
+            quant_type: qt,
+            out_features: out_f,
+            in_features: in_f,
+            byte_len: raw.len(),
+        };
+
+        // 1. Decode qmv (f32out)
+        let out_dec = ctx.alloc_f32(seq_len * out_f).unwrap();
+        let batch = ctx.begin_batch().unwrap();
+        batch.encode_linear_f32out(&x_buf, seq_len, &w_mat, None, &out_dec);
+        batch.commit_and_wait();
+        let mut max_err = 0.0f32;
+        for t in 0..seq_len {
+            for r in 0..out_f {
+                let acc: f32 = (0..in_f)
+                    .map(|k| x_f16_f32[t * in_f + k] * ref_w[r * in_f + k])
+                    .sum();
+                max_err = max_err.max((out_dec.as_f32_slice()[t * out_f + r] - acc).abs());
+            }
+        }
+        assert!(max_err < 1e-3, "GGUF {label} decode qmv parity failed: {max_err}");
+
+        // 2. Metal 4 two-stage prefill (dequant_to_f16 -> gemm_f16_m4)
+        let out_pre = ctx.alloc_f32(prefill_seq * out_f).unwrap();
+        let batch = ctx.begin_batch().unwrap();
+        batch.encode_linear_f32out_with_scratch(&xp_buf, prefill_seq, &w_mat, None, &out_pre, Some(&scratch));
+        batch.commit_and_wait();
+        let mut max_err_p = 0.0f32;
+        for t in 0..prefill_seq {
+            for r in 0..out_f {
+                let acc: f32 = (0..in_f)
+                    .map(|k| xp_f16_f32[t * in_f + k] * ref_w[r * in_f + k])
+                    .sum();
+                max_err_p = max_err_p.max((out_pre.as_f32_slice()[t * out_f + r] - acc).abs());
+            }
+        }
+        assert!(max_err_p < 2e-2, "GGUF {label} M4 prefill parity failed: {max_err_p}");
+
+        // 3. Embedding lookup (row 3 and row 11)
+        let toks = ctx.from_u32_slice(&[3u32, 11u32]).unwrap();
+        let out_emb = ctx.alloc_f16(2 * in_f).unwrap();
+        let batch = ctx.begin_batch().unwrap();
+        batch.encode_embedding(&w_mat, &toks, 2, &out_emb);
+        batch.commit_and_wait();
+        let got_emb = out_emb.to_f32_vec_from_f16();
+        let mut max_err_e = 0.0f32;
+        for (ti, &row) in [3usize, 11usize].iter().enumerate() {
+            for k in 0..in_f {
+                let expected = f16::from_f32(ref_w[row * in_f + k]).to_f32();
+                max_err_e = max_err_e.max((got_emb[ti * in_f + k] - expected).abs());
+            }
+        }
+        assert!(max_err_e < 1e-3, "GGUF {label} embedding parity failed: {max_err_e}");
+    };
+
+    // 1. Q4_0 (32 weights / 18 bytes)
+    {
+        let nb = in_f / 32;
+        let mut raw = vec![0u8; out_f * nb * 18];
+        let mut ref_w = vec![0.0f32; out_f * in_f];
+        for r in 0..out_f {
+            for b in 0..nb {
+                let off = (r * nb + b) * 18;
+                let d = f16::from_f32(0.02 + ((r + b) % 5) as f32 * 0.005);
+                raw[off..off + 2].copy_from_slice(&d.to_le_bytes());
+                for j in 0..16 {
+                    let lo = ((r * 7 + b * 3 + j) & 0xF) as u8;
+                    let hi = ((r * 5 + b * 11 + j + 3) & 0xF) as u8;
+                    raw[off + 2 + j] = lo | (hi << 4);
+                    ref_w[r * in_f + b * 32 + j] = d.to_f32() * (lo as f32 - 8.0);
+                    ref_w[r * in_f + b * 32 + j + 16] = d.to_f32() * (hi as f32 - 8.0);
+                }
+            }
+        }
+        verify("Q4_0", GgmlQuantType::Q4_0, raw, ref_w);
+    }
+
+    // 2. IQ4_NL (32 weights / 18 bytes)
+    {
+        let nb = in_f / 32;
+        let mut raw = vec![0u8; out_f * nb * 18];
+        let mut ref_w = vec![0.0f32; out_f * in_f];
+        for r in 0..out_f {
+            for b in 0..nb {
+                let off = (r * nb + b) * 18;
+                let d = f16::from_f32(0.0015 + ((r + b) % 5) as f32 * 0.0004);
+                raw[off..off + 2].copy_from_slice(&d.to_le_bytes());
+                for j in 0..16 {
+                    let lo = ((r * 3 + b * 5 + j) & 0xF) as u8;
+                    let hi = ((r * 11 + b * 7 + j + 1) & 0xF) as u8;
+                    raw[off + 2 + j] = lo | (hi << 4);
+                    ref_w[r * in_f + b * 32 + j] = d.to_f32() * (KVALUES_IQ4NL[lo as usize] as f32);
+                    ref_w[r * in_f + b * 32 + j + 16] = d.to_f32() * (KVALUES_IQ4NL[hi as usize] as f32);
+                }
+            }
+        }
+        verify("IQ4_NL", GgmlQuantType::IQ4NL, raw, ref_w);
+    }
+
+    // 3. Q5_K (256 weights / 176 bytes)
+    {
+        let nb = in_f / 256;
+        let mut raw = vec![0u8; out_f * nb * 176];
+        let mut ref_w = vec![0.0f32; out_f * in_f];
+        for r in 0..out_f {
+            for b in 0..nb {
+                let off = (r * nb + b) * 176;
+                let d = f16::from_f32(0.004 + (r % 4) as f32 * 0.001);
+                let dmin = f16::from_f32(0.003 + (b % 3) as f32 * 0.001);
+                raw[off..off + 2].copy_from_slice(&d.to_le_bytes());
+                raw[off + 2..off + 4].copy_from_slice(&dmin.to_le_bytes());
+                for i in 0..12 {
+                    raw[off + 4 + i] = ((r * 13 + b * 17 + i * 29) & 0xFF) as u8;
+                }
+                for l in 0..32 {
+                    raw[off + 16 + l] = ((r * 19 + b * 7 + l * 11) & 0xFF) as u8;
+                }
+                for i in 0..128 {
+                    raw[off + 48 + i] = ((r * 23 + b * 31 + i * 5) & 0xFF) as u8;
+                }
+                let scales = &raw[off + 4..off + 16];
+                for chunk in 0..4 {
+                    let (sc0, m0) = get_scale_min_k4(chunk * 2, scales);
+                    let (sc1, m1) = get_scale_min_k4(chunk * 2 + 1, scales);
+                    let u1 = 1u8 << (chunk * 2);
+                    let u2 = 1u8 << (chunk * 2 + 1);
+                    for l in 0..32 {
+                        let qb = raw[off + 48 + chunk * 32 + l];
+                        let hb = raw[off + 16 + l];
+                        let q0 = (qb & 0xF) + if (hb & u1) != 0 { 16 } else { 0 };
+                        let q1 = (qb >> 4) + if (hb & u2) != 0 { 16 } else { 0 };
+                        ref_w[r * in_f + b * 256 + chunk * 64 + l] =
+                            d.to_f32() * sc0 as f32 * q0 as f32 - dmin.to_f32() * m0 as f32;
+                        ref_w[r * in_f + b * 256 + chunk * 64 + 32 + l] =
+                            d.to_f32() * sc1 as f32 * q1 as f32 - dmin.to_f32() * m1 as f32;
+                    }
+                }
+            }
+        }
+        verify("Q5_K", GgmlQuantType::Q5K, raw, ref_w);
+    }
+
+    // 4. Q3_K (256 weights / 110 bytes)
+    {
+        let nb = in_f / 256;
+        let mut raw = vec![0u8; out_f * nb * 110];
+        let mut ref_w = vec![0.0f32; out_f * in_f];
+        for r in 0..out_f {
+            for b in 0..nb {
+                let off = (r * nb + b) * 110;
+                for l in 0..32 {
+                    raw[off + l] = ((r * 17 + b * 13 + l * 7) & 0xFF) as u8;
+                }
+                for i in 0..64 {
+                    raw[off + 32 + i] = ((r * 29 + b * 5 + i * 11) & 0xFF) as u8;
+                }
+                for i in 0..12 {
+                    raw[off + 96 + i] = ((r * 7 + b * 23 + i * 37) & 0xFF) as u8;
+                }
+                let d = f16::from_f32(0.005 + (r % 5) as f32 * 0.001);
+                raw[off + 108..off + 110].copy_from_slice(&d.to_le_bytes());
+                let sc_bytes = &raw[off + 96..off + 108];
+                for n in 0..2 {
+                    for j in 0..4 {
+                        let m = 1u8 << (n * 4 + j);
+                        let sh = j * 2;
+                        for l in 0..32 {
+                            let is = n * 8 + j * 2 + (l >> 4);
+                            let q = ((raw[off + 32 + n * 32 + l] >> sh) & 3) as i32
+                                - if (raw[off + l] & m) != 0 { 0 } else { 4 };
+                            ref_w[r * in_f + b * 256 + n * 128 + j * 32 + l] =
+                                d.to_f32() * get_q3k_scale(sc_bytes, is) * q as f32;
+                        }
+                    }
+                }
+            }
+        }
+        verify("Q3_K", GgmlQuantType::Q3K, raw, ref_w);
+    }
+
+    // 5. Q2_K (256 weights / 84 bytes)
+    {
+        let nb = in_f / 256;
+        let mut raw = vec![0u8; out_f * nb * 84];
+        let mut ref_w = vec![0.0f32; out_f * in_f];
+        for r in 0..out_f {
+            for b in 0..nb {
+                let off = (r * nb + b) * 84;
+                for i in 0..16 {
+                    raw[off + i] = ((r * 11 + b * 19 + i * 23) & 0xFF) as u8;
+                }
+                for i in 0..64 {
+                    raw[off + 16 + i] = ((r * 31 + b * 7 + i * 13) & 0xFF) as u8;
+                }
+                let d = f16::from_f32(0.01 + (r % 4) as f32 * 0.002);
+                let dmin = f16::from_f32(0.008 + (b % 3) as f32 * 0.002);
+                raw[off + 80..off + 82].copy_from_slice(&d.to_le_bytes());
+                raw[off + 82..off + 84].copy_from_slice(&dmin.to_le_bytes());
+                for n in 0..2 {
+                    for j in 0..4 {
+                        let sh = j * 2;
+                        for l in 0..32 {
+                            let is = n * 8 + j * 2 + (l >> 4);
+                            let sc = raw[off + is];
+                            let q = (raw[off + 16 + n * 32 + l] >> sh) & 3;
+                            ref_w[r * in_f + b * 256 + n * 128 + j * 32 + l] =
+                                d.to_f32() * (sc & 0xF) as f32 * q as f32
+                                    - dmin.to_f32() * (sc >> 4) as f32;
+                        }
+                    }
+                }
+            }
+        }
+        verify("Q2_K", GgmlQuantType::Q2K, raw, ref_w);
+    }
+
+    // 6. IQ4_XS (256 weights / 136 bytes)
+    {
+        let nb = in_f / 256;
+        let mut raw = vec![0u8; out_f * nb * 136];
+        let mut ref_w = vec![0.0f32; out_f * in_f];
+        for r in 0..out_f {
+            for b in 0..nb {
+                let off = (r * nb + b) * 136;
+                let d = f16::from_f32(0.0005 + (r % 4) as f32 * 0.0001);
+                let sh: u16 = ((r * 3571 + b * 1237) & 0xFFFF) as u16;
+                raw[off..off + 2].copy_from_slice(&d.to_le_bytes());
+                raw[off + 2..off + 4].copy_from_slice(&sh.to_le_bytes());
+                for i in 0..4 {
+                    raw[off + 4 + i] = ((r * 13 + b * 29 + i * 41) & 0xFF) as u8;
+                }
+                for i in 0..128 {
+                    raw[off + 8 + i] = ((r * 7 + b * 19 + i * 17) & 0xFF) as u8;
+                }
+                for ib in 0..8 {
+                    let ls = ((raw[off + 4 + (ib >> 1)] >> (4 * (ib & 1))) & 0xF) as i32
+                        | ((((sh >> (2 * ib)) & 3) as i32) << 4);
+                    let dl = d.to_f32() * (ls - 32) as f32;
+                    for j in 0..16 {
+                        let qb = raw[off + 8 + ib * 16 + j];
+                        ref_w[r * in_f + b * 256 + ib * 32 + j] =
+                            dl * KVALUES_IQ4NL[(qb & 0xF) as usize] as f32;
+                        ref_w[r * in_f + b * 256 + ib * 32 + j + 16] =
+                            dl * KVALUES_IQ4NL[(qb >> 4) as usize] as f32;
+                    }
+                }
+            }
+        }
+        verify("IQ4_XS", GgmlQuantType::IQ4XS, raw, ref_w);
+    }
+}

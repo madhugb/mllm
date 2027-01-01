@@ -121,11 +121,11 @@ jobs:
         id: notes
         run: |
           TAG="${{ steps.tag.outputs.tag }}"
-          BODY=$(git tag -l --format='%(contents:subject)%0a%0a%(contents:body)' "$TAG" | sed '/^-----BEGIN /,$d' || true)
+          BODY=$(git for-each-ref --format='%(contents)' "refs/tags/${TAG}" | sed '/^-----BEGIN /,$d' || true)
           {
-            echo "body<<EOF"
+            echo "body<<MLLM_NOTES_EOF"
             echo "$BODY"
-            echo "EOF"
+            echo "MLLM_NOTES_EOF"
           } >> "$GITHUB_OUTPUT"
 
       - name: Create GitHub Release

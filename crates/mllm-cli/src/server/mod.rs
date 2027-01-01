@@ -1,16 +1,20 @@
+pub mod types;
+pub use types::*;
+
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{MetalBackend, MetalModel};
 
-use axum::extract::State;
+use axum::extract::{Request, State};
 use axum::http::StatusCode;
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -23,184 +27,13 @@ use mllm_model::{
     Gemma4PreprocessedImage, JsonGrammarState, MetalKvCache, MetalPagedKvPool,
     MetalTransformerModel, ModelConfig, PrefixCache, PreprocessedImage, Qwen35MetalModel,
     Qwen35MetalState, Qwen35StateSnapshot, ResponseFormat, SpeculativeStrategy, StreamDecoder,
-    StreamEvent, StreamOutputParser, TimeInfo, ToolCall, ToolDefinition, find_stop_sequence,
-    format_gemma4_chat, format_qwen_chat, format_qwen_chat_with_checkpoints, generate_speculative,
+    StreamEvent, StreamOutputParser, TimeInfo, find_stop_sequence, format_gemma4_chat,
+    format_qwen_chat, format_qwen_chat_with_checkpoints, generate_speculative,
     parse_model_output_with_thinking, pick_json_constrained_token, preprocess_gemma4_image_bytes,
     preprocess_gemma4_image_path, preprocess_image_bytes, preprocess_image_path,
 };
-use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::UnboundedReceiverStream;
-
-pub(crate) static REQ_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-#[derive(Debug, Deserialize)]
-pub struct ImageUrlField {
-    pub url: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ContentPart {
-    Text { text: String },
-    ImageUrl { image_url: ImageUrlField },
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-pub enum MessageContent {
-    Text(String),
-    Parts(Vec<ContentPart>),
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ChatMessage {
-    pub role: String,
-    #[serde(default)]
-    pub content: Option<MessageContent>,
-    #[serde(default)]
-    pub tool_calls: Vec<ToolCall>,
-    #[serde(default)]
-    pub tool_call_id: Option<String>,
-    #[serde(default)]
-    pub name: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-pub enum StopSpec {
-    Single(String),
-    Multiple(Vec<String>),
-}
-
-impl StopSpec {
-    fn into_vec(self) -> Vec<String> {
-        match self {
-            StopSpec::Single(s) => {
-                if s.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![s]
-                }
-            }
-            StopSpec::Multiple(v) => v.into_iter().filter(|s| !s.is_empty()).collect(),
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ChatCompletionRequest {
-    pub model: Option<String>,
-    pub messages: Vec<ChatMessage>,
-    #[serde(default = "default_max_tokens")]
-    pub max_tokens: usize,
-    #[serde(default)]
-    pub max_completion_tokens: Option<usize>,
-    #[serde(default = "default_temperature")]
-    pub temperature: f32,
-    #[serde(default = "default_top_p")]
-    pub top_p: f32,
-    #[serde(default = "default_seed")]
-    pub seed: u64,
-    #[serde(default)]
-    pub stream: bool,
-    #[serde(default)]
-    pub tools: Vec<ToolDefinition>,
-    #[serde(default)]
-    pub tool_choice: Option<serde_json::Value>,
-    #[serde(default)]
-    pub response_format: Option<ResponseFormat>,
-    #[serde(default)]
-    pub stop: Option<StopSpec>,
-    #[serde(default)]
-    pub enable_thinking: Option<bool>,
-    #[serde(default)]
-    pub reasoning_effort: Option<String>,
-}
-
-fn default_max_tokens() -> usize {
-    256
-}
-fn default_temperature() -> f32 {
-    0.0
-}
-fn default_top_p() -> f32 {
-    0.9
-}
-fn default_seed() -> u64 {
-    42
-}
-
-#[derive(Debug, Serialize)]
-struct TimeInfoJson {
-    queue_time: f64,
-    prompt_time: f64,
-    completion_time: f64,
-    total_time: f64,
-    tokens_per_second: f64,
-    effective_bandwidth_gbps: f64,
-    cached_tokens: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    speculative_acceptance_rate: Option<f64>,
-}
-
-impl TimeInfoJson {
-    fn from_info(queue_sec: f64, info: &TimeInfo) -> Self {
-        let prompt_time = info.prompt_ms / 1000.0;
-        let completion_time = info.decode_ms / 1000.0;
-        Self {
-            queue_time: queue_sec,
-            prompt_time,
-            completion_time,
-            total_time: queue_sec + prompt_time + completion_time,
-            tokens_per_second: info.decode_tok_per_sec,
-            effective_bandwidth_gbps: info.effective_bandwidth_gbps,
-            cached_tokens: info.cached_tokens,
-            speculative_acceptance_rate: info.speculative_acceptance_rate,
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
-struct PromptTokensDetailsJson {
-    cached_tokens: usize,
-}
-
-#[derive(Debug, Serialize)]
-struct UsageJson {
-    prompt_tokens: usize,
-    completion_tokens: usize,
-    total_tokens: usize,
-    prompt_tokens_details: PromptTokensDetailsJson,
-}
-
-pub(crate) enum EngineEvent {
-    ModelSwitched(String),
-    Delta(String),
-    Done {
-        info: TimeInfo,
-        finish_reason: &'static str,
-    },
-    Error(String),
-}
-
-pub(crate) struct EngineJob {
-    pub(crate) requested_model: Option<String>,
-    pub(crate) messages: Vec<ChatMsg>,
-    pub(crate) image_urls: Vec<String>,
-    pub(crate) tools: Vec<ToolDefinition>,
-    pub(crate) tool_choice: ToolChoice,
-    pub(crate) schema: Option<jsonschema::Validator>,
-    pub(crate) response_format: Option<ResponseFormat>,
-    pub(crate) stops: Vec<String>,
-    pub(crate) enable_thinking: bool,
-    pub(crate) max_tokens: usize,
-    pub(crate) temperature: f32,
-    pub(crate) top_p: f32,
-    pub(crate) seed: u64,
-    pub(crate) embed: Option<crate::embeddings::EmbedJob>,
-    pub(crate) tx: mpsc::UnboundedSender<EngineEvent>,
-}
 
 struct WorkingSession<State, Snapshot: PrefixSnapshot> {
     state: Option<State>,
@@ -236,6 +69,7 @@ enum LoadedServerModel {
         session: WorkingSession<MetalKvCache, DenseKvSnapshot>,
         paged_pool: Option<MetalPagedKvPool>,
     },
+    Cluster(Box<crate::cluster::ClusterPipeline>),
     Qwen35 {
         model: Qwen35MetalModel,
         session: WorkingSession<Qwen35MetalState, Qwen35StateSnapshot>,
@@ -250,8 +84,16 @@ impl LoadedServerModel {
     fn memory_budget(&self) -> mllm_core::MemoryBudgetSnapshot {
         match self {
             Self::Dense { model, .. } => model.memory_budget(),
+            Self::Cluster(pipe) => pipe.local_model.memory_budget(),
             Self::Qwen35 { model, .. } => model.memory_budget(),
             Self::Gemma4 { model, .. } => model.memory_budget(),
+        }
+    }
+
+    fn cluster_topology(&self) -> Option<(usize, serde_json::Value)> {
+        match self {
+            Self::Cluster(pipe) => Some((pipe.node_count(), pipe.topology_json())),
+            _ => None,
         }
     }
 
@@ -278,6 +120,7 @@ impl LoadedServerModel {
                     let target = (session.cache.stats().max_bytes as f64 * frac) as usize;
                     session.cache.evict_to_bytes(target)
                 }
+                Self::Cluster(_) => 0,
             };
             if freed > 0 {
                 eprintln!(
@@ -328,6 +171,7 @@ impl LoadedServerModel {
                     session.cache.insert(toks, snap);
                 }
             }
+            Self::Cluster(_) => {}
         }
     }
 }
@@ -369,32 +213,6 @@ fn decode_image_url(
     }
 }
 
-pub(crate) struct AppState {
-    pub(crate) active_model: Arc<std::sync::RwLock<(String, String)>>,
-    pub(crate) last_memory: Arc<std::sync::RwLock<Option<mllm_core::MemoryBudgetSnapshot>>>,
-    pub(crate) job_tx: mpsc::UnboundedSender<EngineJob>,
-}
-
-impl AppState {
-    pub(crate) fn active_model_info(&self) -> (String, String) {
-        self.active_model
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_else(|_| ("mllm-local".to_string(), String::new()))
-    }
-}
-
-pub struct ServerConfig {
-    pub model_dir: PathBuf,
-    pub draft_dir: Option<PathBuf>,
-    pub ngram: bool,
-    pub draft_k: usize,
-    pub host: String,
-    pub port: u16,
-    pub prefix_cache_mb: usize,
-    pub prefix_cache_dir: Option<PathBuf>,
-}
-
 pub(crate) fn unix_timestamp() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -430,10 +248,31 @@ fn load_server_model(
     draft_k: usize,
     prefix_cache_bytes: usize,
     prefix_cache_dir: Option<&PathBuf>,
+    kv_quant: mllm_core::metal::KvQuantMode,
+    cluster_peers: &[String],
 ) -> std::result::Result<(LoadedServerModel, BpeTokenizer, Vec<u32>, String, String), String> {
     let t0 = Instant::now();
     let tokenizer = BpeTokenizer::from_dir(model_dir).map_err(|e| e.to_string())?;
     let config = ModelConfig::from_dir(model_dir).map_err(|e| e.to_string())?;
+    if !cluster_peers.is_empty() {
+        let pipe = crate::cluster::ClusterPipeline::connect(model_dir, cluster_peers, 8192)
+            .map_err(|e| e.to_string())?;
+        let eos_ids = collect_eos_ids(&pipe.local_model.config, &tokenizer);
+        let model_type = pipe.local_model.config.model_type.clone();
+        let summary = format!(
+            "{} via {} loaded in {:.1} ms",
+            model_type,
+            pipe.summary(),
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        return Ok((
+            LoadedServerModel::Cluster(Box::new(pipe)),
+            tokenizer,
+            eos_ids,
+            model_type,
+            summary,
+        ));
+    }
     let backend = MetalBackend::for_config(&config);
     let model_key = format!(
         "{}_{}_L{}_H{}",
@@ -504,7 +343,8 @@ fn load_server_model(
                 summary,
             ))
         }
-        MetalModel::Dense(model) => {
+        MetalModel::Dense(mut model) => {
+            model.set_kv_quant(kv_quant);
             let draft = if let Some(dd) = draft_dir {
                 Some(MetalTransformerModel::load_from_dir(dd).map_err(|e| e.to_string())?)
             } else {
@@ -883,6 +723,29 @@ fn execute_engine_job(
             };
             out.map_err(|e| e.to_string())
         })(),
+        LoadedServerModel::Cluster(pipe) => (|| -> std::result::Result<_, String> {
+            let (prompt_str, _) = format_qwen_chat(
+                model_type,
+                &job.messages,
+                &job.tools,
+                effective_thinking,
+                job.response_format.as_ref(),
+            );
+            let prompt_tokens = tokenizer.encode(&prompt_str);
+            if prompt_tokens.is_empty() {
+                return Err("encoded prompt is empty".into());
+            }
+            pipe.generate(
+                &prompt_tokens,
+                job.max_tokens,
+                job.temperature,
+                job.top_p,
+                job.seed,
+                eos_ids,
+                &mut on_tok,
+            )
+            .map_err(|e| e.to_string())
+        })(),
     };
 
     if !stopped_by_seq {
@@ -976,6 +839,8 @@ pub fn run_stdio(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
         5,
         prefix_cache_bytes,
         cfg.prefix_cache_dir.as_ref(),
+        cfg.kv_quant,
+        &cfg.cluster_peers,
     )
     .map_err(|e| format!("failed to load model: {e}"))?;
     eprintln!("[mllm-stdio] {summary}");
@@ -1117,11 +982,18 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
     let draft_k = cfg.draft_k;
     let prefix_cache_bytes = cfg.prefix_cache_mb.saturating_mul(1024 * 1024);
     let prefix_cache_dir = cfg.prefix_cache_dir.clone();
+    let kv_quant = cfg.kv_quant;
+    let cluster_peers = cfg.cluster_peers.clone();
     let active_model_shared = Arc::new(std::sync::RwLock::new((model_id.clone(), String::new())));
     let active_model_worker = Arc::clone(&active_model_shared);
     let last_memory_shared: Arc<std::sync::RwLock<Option<mllm_core::MemoryBudgetSnapshot>>> =
         Arc::new(std::sync::RwLock::new(None));
     let last_memory_worker = Arc::clone(&last_memory_shared);
+    let cluster_topology_shared: Arc<std::sync::RwLock<Option<serde_json::Value>>> =
+        Arc::new(std::sync::RwLock::new(None));
+    let cluster_topology_worker = Arc::clone(&cluster_topology_shared);
+    let metrics_shared = Arc::new(ServerMetrics::default());
+    let metrics_worker = Arc::clone(&metrics_shared);
 
     // Dedicated Metal GPU worker thread (keeps !Send Metal handles owned cleanly on one thread).
     std::thread::spawn(move || {
@@ -1132,6 +1004,8 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
             draft_k,
             prefix_cache_bytes,
             prefix_cache_dir.as_ref(),
+            kv_quant,
+            &cluster_peers,
         );
 
         let (loaded_init, mut tokenizer, mut eos_ids, mut model_type, summary) = match init {
@@ -1147,10 +1021,18 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
         if let Ok(mut guard) = active_model_worker.write() {
             *guard = (active_id.clone(), model_type.clone());
         }
-        if let Some(ref l) = loaded
-            && let Ok(mut mguard) = last_memory_worker.write()
-        {
-            *mguard = Some(l.memory_budget());
+        if let Some(ref l) = loaded {
+            if let Ok(mut mguard) = last_memory_worker.write() {
+                *mguard = Some(l.memory_budget());
+            }
+            if let Some((nodes, topo)) = l.cluster_topology() {
+                metrics_worker.cluster_nodes.store(nodes as u64, Ordering::Relaxed);
+                if let Ok(mut tguard) = cluster_topology_worker.write() {
+                    *tguard = Some(topo);
+                }
+            } else {
+                metrics_worker.cluster_nodes.store(1, Ordering::Relaxed);
+            }
         }
         let _ = ready_tx.send(Ok((model_type.clone(), summary)));
 
@@ -1190,6 +1072,8 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
                         draft_k,
                         prefix_cache_bytes,
                         prefix_cache_dir.as_ref(),
+                        kv_quant,
+                        &cluster_peers,
                     ) {
                         Ok((new_loaded, new_tok, new_eos, new_type, new_summary)) => {
                             eprintln!("[mllm-serve] hot-swap ready: {new_summary}");
@@ -1218,6 +1102,8 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
                                     draft_k,
                                     prefix_cache_bytes,
                                     prefix_cache_dir.as_ref(),
+                                    kv_quant,
+                                    &cluster_peers,
                                 )
                             {
                                 loaded = Some(old_loaded);
@@ -1319,6 +1205,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
                         LoadedServerModel::Dense { session, .. } => session.reset(),
                         LoadedServerModel::Qwen35 { session, .. } => session.reset(),
                         LoadedServerModel::Gemma4 { session, .. } => session.reset(),
+                        LoadedServerModel::Cluster(_) => {}
                     }
                 }
                 let _ = err_tx.send(EngineEvent::Error(format!(
@@ -1341,31 +1228,43 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
         let state = Arc::new(AppState {
             active_model: active_model_shared,
             last_memory: last_memory_shared,
+            cluster_topology: cluster_topology_shared,
+            api_key: cfg.api_key.clone(),
+            request_timeout_secs: cfg.request_timeout_secs,
+            metrics: metrics_shared,
             job_tx,
         });
 
-        let app = Router::new()
-            .route("/health", get(health_handler))
+        let protected = Router::new()
             .route("/v1/models", get(models_handler))
             .route("/v1/chat/completions", post(chat_completions_handler))
             .route("/v1/embeddings", post(crate::embeddings::embeddings_handler))
             .route("/v1/messages", post(crate::anthropic::messages_handler))
             .route("/v1/responses", post(crate::responses::responses_handler))
+            .layer(middleware::from_fn_with_state(
+                Arc::clone(&state),
+                auth_middleware,
+            ));
+
+        let app = Router::new()
+            .route("/health", get(health_handler))
+            .route("/metrics", get(metrics_handler))
+            .merge(protected)
             .with_state(state);
 
         let addr = format!("{}:{}", cfg.host, cfg.port);
         let listener = tokio::net::TcpListener::bind(&addr).await?;
         let (active_id, _) = {
-            // Read initial model id for startup banner.
             (cfg.model_dir
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("mllm-local")
                 .to_string(), ())
         };
+        let auth_note = if cfg.api_key.is_some() { " | auth: api-key" } else { "" };
         eprintln!("[mllm-serve] {summary}");
-        eprintln!("[mllm-serve] listening on http://{addr} (model: {active_id})");
-        eprintln!("[mllm-serve] endpoints: POST /v1/chat/completions | POST /v1/messages | POST /v1/responses | GET /v1/models | GET /health");
+        eprintln!("[mllm-serve] listening on http://{addr} (model: {active_id}{auth_note})");
+        eprintln!("[mllm-serve] endpoints: POST /v1/chat/completions | POST /v1/embeddings | POST /v1/messages | POST /v1/responses | GET /v1/models | GET /health | GET /metrics");
 
         axum::serve(listener, app)
             .with_graceful_shutdown(async {
@@ -1374,6 +1273,51 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
             .await?;
         Ok::<(), Box<dyn std::error::Error>>(())
     })
+}
+
+async fn auth_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if let Some(ref expected) = state.api_key {
+        let bearer_ok = req
+            .headers()
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .is_some_and(|tok| tok == expected);
+        let x_api_ok = req
+            .headers()
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|tok| tok == expected);
+        if !bearer_ok && !x_api_ok {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({
+                    "error": {
+                        "message": "invalid or missing API key",
+                        "type": "authentication_error",
+                        "code": "invalid_api_key"
+                    }
+                })),
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
+}
+
+async fn metrics_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let mem = state.last_memory.read().ok().and_then(|g| *g);
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        state.metrics.render_prometheus(mem),
+    )
 }
 
 async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
@@ -1385,25 +1329,26 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
             .into_response();
     }
     let mem = state.last_memory.read().ok().and_then(|g| *g);
+    let cluster = state.cluster_topology.read().ok().and_then(|g| g.clone());
+    let mut body = serde_json::json!({ "status": "ok" });
     if let Some(m) = mem {
         let pressure = match m.pressure {
             mllm_core::MemoryPressureLevel::Normal => "normal",
             mllm_core::MemoryPressureLevel::Warning => "warning",
             mllm_core::MemoryPressureLevel::Critical => "critical",
         };
-        return Json(serde_json::json!({
-            "status": "ok",
-            "memory": {
-                "pressure": pressure,
-                "metal_allocated_gb": (m.metal_allocated_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
-                "metal_recommended_max_gb": (m.metal_recommended_max_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
-                "metal_utilization_pct": m.metal_utilization_pct(),
-                "proc_available_mb": (m.proc_available_bytes as f64) / (1024.0 * 1024.0),
-            }
-        }))
-        .into_response();
+        body["memory"] = serde_json::json!({
+            "pressure": pressure,
+            "metal_allocated_gb": (m.metal_allocated_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+            "metal_recommended_max_gb": (m.metal_recommended_max_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+            "metal_utilization_pct": m.metal_utilization_pct(),
+            "proc_available_mb": (m.proc_available_bytes as f64) / (1024.0 * 1024.0),
+        });
     }
-    Json(serde_json::json!({ "status": "ok" })).into_response()
+    if let Some(c) = cluster {
+        body["cluster"] = c;
+    }
+    Json(body).into_response()
 }
 
 async fn models_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -1431,74 +1376,6 @@ async fn models_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse
         "object": "list",
         "data": data
     }))
-}
-
-pub(crate) enum ToolChoice {
-    Auto,
-    None,
-    Required,
-    Named(String),
-}
-
-impl ToolChoice {
-    fn parse(value: Option<serde_json::Value>) -> Result<Self, String> {
-        match value.as_ref() {
-            None => Ok(Self::Auto),
-            Some(value) => match value.as_str() {
-                Some("auto") => Ok(Self::Auto),
-                Some("none") => Ok(Self::None),
-                Some("required") => Ok(Self::Required),
-                _ if value.get("type").and_then(serde_json::Value::as_str) == Some("function") => {
-                    value
-                        .pointer("/function/name")
-                        .and_then(serde_json::Value::as_str)
-                        .filter(|name| !name.is_empty())
-                        .map(|name| Self::Named(name.to_owned()))
-                        .ok_or_else(|| "tool_choice requires a function name".to_owned())
-                }
-                _ => Err("invalid tool_choice".to_owned()),
-            },
-        }
-    }
-
-    fn prepare(&self, tools: &mut Vec<ToolDefinition>) -> Result<(), String> {
-        match self {
-            Self::Auto => {}
-            Self::None => tools.clear(),
-            Self::Required if tools.is_empty() => {
-                return Err("tool_choice required needs at least one tool".to_owned());
-            }
-            Self::Required => {}
-            Self::Named(name) => {
-                tools.retain(|tool| tool.function.name == *name);
-                if tools.is_empty() {
-                    return Err(format!("tool_choice refers to an undefined tool: {name}"));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn validate(&self, calls: &[ToolCall], tools: &[ToolDefinition]) -> Result<(), String> {
-        match self {
-            Self::Auto => Ok(()),
-            Self::None if calls.is_empty() => Ok(()),
-            Self::None => Err("model returned a tool call with tool_choice none".to_owned()),
-            Self::Required | Self::Named(_)
-                if !calls.is_empty()
-                    && calls.iter().all(|call| {
-                        tools
-                            .iter()
-                            .any(|tool| call.function.name == tool.function.name)
-                    }) =>
-            {
-                Ok(())
-            }
-            Self::Required | Self::Named(_) => {
-                Err("model did not satisfy the requested tool_choice".to_owned())
-            }
-        }
-    }
 }
 
 pub(crate) fn parse_completion(
@@ -1732,12 +1609,17 @@ async fn chat_completions_handler(
     let enable_thinking = job.enable_thinking;
 
     if state.job_tx.send(job).is_err() {
+        state.metrics.requests_failed_total.fetch_add(1, Ordering::Relaxed);
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": { "message": "engine worker unavailable" } })),
         )
             .into_response();
     }
+    state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+    state.metrics.requests_in_flight.fetch_add(1, Ordering::Relaxed);
+    let metrics = Arc::clone(&state.metrics);
+    let timeout_secs = state.request_timeout_secs;
 
     if stream {
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<std::result::Result<Event, Infallible>>();
@@ -1811,6 +1693,9 @@ async fn chat_completions_handler(
                         if parser.has_tool_calls() {
                             finish_reason = "tool_calls";
                         }
+                        metrics.prompt_tokens_total.fetch_add(info.prompt_tokens as u64, Ordering::Relaxed);
+                        metrics.completion_tokens_total.fetch_add(info.completion_tokens as u64, Ordering::Relaxed);
+                        metrics.cached_tokens_total.fetch_add(info.cached_tokens as u64, Ordering::Relaxed);
                         let total_wall = enqueued_at.elapsed().as_secs_f64();
                         let exec = (info.prompt_ms + info.decode_ms) / 1000.0;
                         let queue_sec = (total_wall - exec).max(0.0);
@@ -1840,6 +1725,7 @@ async fn chat_completions_handler(
                         break;
                     }
                     EngineEvent::Error(msg) => {
+                        metrics.requests_failed_total.fetch_add(1, Ordering::Relaxed);
                         let err_chunk = serde_json::json!({ "error": { "message": msg } });
                         let _ = sse_tx.send(Ok(Event::default().data(err_chunk.to_string())));
                         let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
@@ -1848,7 +1734,9 @@ async fn chat_completions_handler(
                     }
                 }
             }
+            metrics.requests_in_flight.fetch_sub(1, Ordering::Relaxed);
             if !finished {
+                metrics.requests_failed_total.fetch_add(1, Ordering::Relaxed);
                 let err_chunk = serde_json::json!({
                     "error": { "message": "engine worker terminated unexpectedly" }
                 });
@@ -1864,7 +1752,32 @@ async fn chat_completions_handler(
     } else {
         let mut raw_text = String::new();
         let mut model_type = active_type;
-        while let Some(ev) = rx.recv().await {
+        let deadline = if timeout_secs > 0 {
+            Some(tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs))
+        } else {
+            None
+        };
+        loop {
+            let next_ev = match deadline {
+                Some(dl) => match tokio::time::timeout_at(dl, rx.recv()).await {
+                    Ok(v) => v,
+                    Err(_) => {
+                        metrics.requests_in_flight.fetch_sub(1, Ordering::Relaxed);
+                        metrics.requests_failed_total.fetch_add(1, Ordering::Relaxed);
+                        return (
+                            StatusCode::GATEWAY_TIMEOUT,
+                            Json(serde_json::json!({
+                                "error": { "message": format!("request timed out after {timeout_secs}s") }
+                            })),
+                        )
+                            .into_response();
+                    }
+                },
+                None => rx.recv().await,
+            };
+            let Some(ev) = next_ev else {
+                break;
+            };
             match ev {
                 EngineEvent::ModelSwitched(new_type) => {
                     model_type = new_type;
@@ -1874,6 +1787,10 @@ async fn chat_completions_handler(
                     info,
                     mut finish_reason,
                 } => {
+                    metrics.requests_in_flight.fetch_sub(1, Ordering::Relaxed);
+                    metrics.prompt_tokens_total.fetch_add(info.prompt_tokens as u64, Ordering::Relaxed);
+                    metrics.completion_tokens_total.fetch_add(info.completion_tokens as u64, Ordering::Relaxed);
+                    metrics.cached_tokens_total.fetch_add(info.cached_tokens as u64, Ordering::Relaxed);
                     let initial_in_thought =
                         model_type.starts_with("qwen4") && !json_output && enable_thinking;
                     let parsed = parse_completion(
@@ -1929,6 +1846,8 @@ async fn chat_completions_handler(
                     return Json(body).into_response();
                 }
                 EngineEvent::Error(msg) => {
+                    metrics.requests_in_flight.fetch_sub(1, Ordering::Relaxed);
+                    metrics.requests_failed_total.fetch_add(1, Ordering::Relaxed);
                     return (
                         StatusCode::INTERNAL_SERVER_ERROR,
                         Json(serde_json::json!({ "error": { "message": msg } })),
@@ -1937,6 +1856,8 @@ async fn chat_completions_handler(
                 }
             }
         }
+        metrics.requests_in_flight.fetch_sub(1, Ordering::Relaxed);
+        metrics.requests_failed_total.fetch_add(1, Ordering::Relaxed);
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": { "message": "engine worker terminated unexpectedly" } })),

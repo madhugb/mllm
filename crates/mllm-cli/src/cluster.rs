@@ -526,6 +526,33 @@ impl ClusterPipeline {
         parts.join(" -> ")
     }
 
+    pub fn node_count(&self) -> usize {
+        1 + self.peers.len()
+    }
+
+    pub fn topology_json(&self) -> serde_json::Value {
+        let mut nodes = vec![serde_json::json!({
+            "rank": 0,
+            "role": "coordinator",
+            "layers": [self.local_range.0, self.local_range.1],
+        })];
+        for (i, p) in self.peers.iter().enumerate() {
+            nodes.push(serde_json::json!({
+                "rank": i + 1,
+                "role": "worker",
+                "addr": p.addr,
+                "hostname": p.info.hostname,
+                "gpu": p.info.gpu_name,
+                "working_set_gb": p.info.working_set_gb,
+                "layers": [p.layer_range.0, p.layer_range.1],
+            }));
+        }
+        serde_json::json!({
+            "node_count": 1 + self.peers.len(),
+            "nodes": nodes,
+        })
+    }
+
     fn reset_all_kv(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         self.local_kv.reset();
         for p in &mut self.peers {

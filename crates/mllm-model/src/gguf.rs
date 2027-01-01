@@ -25,9 +25,15 @@ const DEFAULT_ALIGNMENT: usize = 32;
 pub enum GgufType {
     F32,
     F16,
+    Q4_0,
     Q8_0,
+    Q2K,
+    Q3K,
     Q4K,
+    Q5K,
     Q6K,
+    IQ4NL,
+    IQ4XS,
     BF16,
     Other(u32),
 }
@@ -37,9 +43,15 @@ impl GgufType {
         match v {
             0 => Self::F32,
             1 => Self::F16,
+            2 => Self::Q4_0,
             8 => Self::Q8_0,
+            10 => Self::Q2K,
+            11 => Self::Q3K,
             12 => Self::Q4K,
+            13 => Self::Q5K,
             14 => Self::Q6K,
+            20 => Self::IQ4NL,
+            23 => Self::IQ4XS,
             30 => Self::BF16,
             other => Self::Other(other),
         }
@@ -49,9 +61,14 @@ impl GgufType {
         match self {
             Self::F32 => Some((1, 4)),
             Self::F16 | Self::BF16 => Some((1, 2)),
+            Self::Q4_0 | Self::IQ4NL => Some((32, 18)),
             Self::Q8_0 => Some((32, 34)),
+            Self::Q2K => Some((256, 84)),
+            Self::Q3K => Some((256, 110)),
             Self::Q4K => Some((256, 144)),
+            Self::Q5K => Some((256, 176)),
             Self::Q6K => Some((256, 210)),
+            Self::IQ4XS => Some((256, 136)),
             Self::Other(_) => None,
         }
     }
@@ -59,9 +76,15 @@ impl GgufType {
     #[cfg(target_os = "macos")]
     pub fn to_metal_quant(self) -> Option<GgmlQuantType> {
         match self {
+            Self::Q4_0 => Some(GgmlQuantType::Q4_0),
             Self::Q8_0 => Some(GgmlQuantType::Q8_0),
+            Self::Q2K => Some(GgmlQuantType::Q2K),
+            Self::Q3K => Some(GgmlQuantType::Q3K),
             Self::Q4K => Some(GgmlQuantType::Q4K),
+            Self::Q5K => Some(GgmlQuantType::Q5K),
             Self::Q6K => Some(GgmlQuantType::Q6K),
+            Self::IQ4NL => Some(GgmlQuantType::IQ4NL),
+            Self::IQ4XS => Some(GgmlQuantType::IQ4XS),
             _ => None,
         }
     }

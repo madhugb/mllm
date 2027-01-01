@@ -11,6 +11,8 @@ mod responses;
 mod scheduler;
 #[cfg(target_os = "macos")]
 mod server;
+#[cfg(target_os = "macos")]
+mod service;
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -104,6 +106,35 @@ fn default_device() -> CliDevice {
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum ServiceAction {
+    /// Install & start `mllm serve` as a macOS launchd user agent (`~/Library/LaunchAgents/com.mllm.server.plist`)
+    Install {
+        /// Local model directory, alias, or HuggingFace `org/repo`
+        model: String,
+
+        /// Bind host address
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+
+        /// Bind port
+        #[arg(short, long, default_value_t = 8000)]
+        port: u16,
+
+        /// KV cache precision (`f16`, `q8`, `q4`)
+        #[arg(long, value_enum, default_value_t = CliKvQuant::F16)]
+        kv_cache: CliKvQuant,
+
+        /// Optional API key for bearer / x-api-key authentication
+        #[arg(long)]
+        api_key: Option<String>,
+    },
+    /// Stop and remove the macOS launchd user agent
+    Uninstall,
+    /// Show whether the macOS launchd user agent is installed and running
+    Status,
 }
 
 #[derive(Subcommand, Debug)]
@@ -271,6 +302,32 @@ enum Commands {
         /// Optional SSD directory to persist prefix cache snapshots across restarts (mmap reload)
         #[arg(long)]
         prefix_cache_dir: Option<PathBuf>,
+
+        /// KV cache precision (`f16`, `q8`, `q4`)
+        #[arg(long, value_enum, default_value_t = CliKvQuant::F16)]
+        kv_cache: CliKvQuant,
+
+        /// Serve over a multi-Mac pipeline-parallel cluster (auto-discovers LAN `mllm worker` nodes or uses `--peers`)
+        #[arg(long, default_value_t = false)]
+        cluster: bool,
+
+        /// Comma-separated worker addresses (e.g. `192.168.1.20:9001,192.168.1.21:9001`)
+        #[arg(long, value_delimiter = ',')]
+        peers: Vec<String>,
+
+        /// Optional API key required via `Authorization: Bearer <key>` or `x-api-key` (also reads `$MLLM_API_KEY`)
+        #[arg(long)]
+        api_key: Option<String>,
+
+        /// Per-request inference timeout in seconds (0 = unlimited)
+        #[arg(long, default_value_t = 300)]
+        timeout: u64,
+    },
+
+    /// Manage `mllm serve` as an always-on macOS launchd background daemon
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
     },
 
     /// Zero-socket offline JSON-lines stdin/stdout chat engine (Metal)
@@ -1050,6 +1107,11 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             port,
             prefix_cache_mb,
             prefix_cache_dir,
+            kv_cache,
+            cluster,
+            peers,
+            api_key,
+            timeout,
         } => {
             #[cfg(not(target_os = "macos"))]
             return Err("mllm serve requires macOS Metal in v0.1".into());
@@ -1061,6 +1123,19 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     .as_deref()
                     .map(|d| registry::resolve_model_path(d, true))
                     .transpose()?;
+                let cluster_peers = if cluster || !peers.is_empty() {
+                    if !peers.is_empty() {
+                        peers
+                    } else {
+                        let found = cluster::discover_peers(1500);
+                        if found.is_empty() {
+                            return Err("no `mllm worker` peers discovered on LAN; pass --peers host:port".into());
+                        }
+                        found
+                    }
+                } else {
+                    Vec::new()
+                };
                 server::run_server(server::ServerConfig {
                     model_dir,
                     draft_dir,
@@ -1070,7 +1145,46 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     port,
                     prefix_cache_mb,
                     prefix_cache_dir,
+                    kv_quant: kv_cache.into(),
+                    cluster_peers,
+                    api_key: api_key
+                        .or_else(|| std::env::var("MLLM_API_KEY").ok())
+                        .filter(|k| !k.trim().is_empty()),
+                    request_timeout_secs: timeout,
                 })?;
+            }
+        }
+
+        Commands::Service { action } => {
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = action;
+                return Err("`mllm service` requires macOS launchd".into());
+            }
+            #[cfg(target_os = "macos")]
+            match action {
+                ServiceAction::Install {
+                    model,
+                    host,
+                    port,
+                    kv_cache,
+                    api_key,
+                } => {
+                    let kv_str = match kv_cache {
+                        CliKvQuant::F16 => "f16",
+                        CliKvQuant::Q8 => "q8",
+                        CliKvQuant::Q4 => "q4",
+                    };
+                    service::install_service(
+                        &model,
+                        &host,
+                        port,
+                        kv_str,
+                        api_key.as_deref(),
+                    )?;
+                }
+                ServiceAction::Uninstall => service::uninstall_service()?,
+                ServiceAction::Status => service::service_status()?,
             }
         }
 
@@ -1094,6 +1208,10 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     port: 0,
                     prefix_cache_mb,
                     prefix_cache_dir,
+                    kv_quant: mllm_core::metal::KvQuantMode::F16,
+                    cluster_peers: Vec::new(),
+                    api_key: None,
+                    request_timeout_secs: 0,
                 })?;
             }
         }

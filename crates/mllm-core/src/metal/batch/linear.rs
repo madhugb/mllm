@@ -941,6 +941,9 @@ impl<'a> MetalBatch<'a> {
                 ..
             },
         ) = (q_proj, k_proj, v_proj)
+            && qt_q.has_fused_kernels()
+            && qt_k.has_fused_kernels()
+            && qt_v.has_fused_kernels()
             && iq == ik
             && iq == iv
             && oq.is_multiple_of(4)
@@ -1345,6 +1348,7 @@ impl<'a> MetalBatch<'a> {
             in_features,
             ..
         } = lm_head
+            && quant_type.has_fused_kernels()
         {
             self.encode_gguf_lm_head_argmax(
                 x,
@@ -1705,6 +1709,7 @@ impl<'a> MetalBatch<'a> {
                 ..
             },
         ) = (gate_proj, up_proj)
+            && qt_g.has_fused_kernels()
             && qt_g == qt_u
             && out_g == out_u
             && in_g == in_u
