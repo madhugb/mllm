@@ -8,6 +8,7 @@ pub mod gemma4_metal;
 pub mod metal_common;
 #[cfg(target_os = "macos")]
 pub mod metal_transformer;
+pub mod paged_kv;
 pub mod prefix_cache;
 #[cfg(target_os = "macos")]
 pub mod qwen3_5_metal;
@@ -32,6 +33,9 @@ pub use gemma4_metal::{
 pub use kv_cache::KvCache;
 #[cfg(target_os = "macos")]
 pub use metal_transformer::{DenseKvSnapshot, MetalKvCache, MetalTransformerModel};
+pub use paged_kv::{KV_BLOCK_SIZE, PagedKvStats, RadixBlockAllocator};
+#[cfg(target_os = "macos")]
+pub use paged_kv::{MetalPagedKvPool, MetalPagedLayerKv};
 pub use prefix_cache::{PrefixCache, PrefixCacheStats, PrefixSnapshot};
 #[cfg(target_os = "macos")]
 pub use qwen3_5_metal::{Qwen35MetalModel, Qwen35MetalState, Qwen35StateSnapshot};

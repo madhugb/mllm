@@ -3145,3 +3145,148 @@ fn test_metal_vs_cpu_gguf_q8_0_q4_k_q6_k_parity() {
         );
     }
 }
+
+#[test]
+fn test_metal_vs_cpu_paged_kv_batch_sdpa_parity() {
+    let ctx = MetalContext::new().unwrap();
+    let n_heads = 8usize;
+    let n_kv_heads = 2usize;
+    let head_dim = 128usize;
+    let block_size = 16usize;
+    let num_blocks = 12usize;
+    let eps = 1e-6f32;
+
+    // 2 sequences sharing prefix block 3 (16 tokens), then diverging onto private blocks:
+    // seq 0: ctx_len = 22 -> blocks [3, 7]
+    // seq 1: ctx_len = 19 -> blocks [3, 10]
+    let inv_freq_cpu: Vec<f32> = (0..head_dim / 2)
+        .map(|i| 1.0f32 / (10000.0f32).powf(2.0 * (i as f32) / (head_dim as f32)))
+        .collect();
+    let inv_freq = ctx.from_f32_slice(&inv_freq_cpu).unwrap();
+    let q_norm_cpu: Vec<f32> = (0..head_dim).map(|i| 0.8 + (i % 7) as f32 * 0.05).collect();
+    let k_norm_cpu: Vec<f32> = (0..head_dim).map(|i| 0.9 + (i % 5) as f32 * 0.04).collect();
+    let q_norm = ctx.from_f32_slice(&q_norm_cpu).unwrap();
+    let k_norm = ctx.from_f32_slice(&k_norm_cpu).unwrap();
+
+    let pool_elems = num_blocks * n_kv_heads * block_size * head_dim;
+    let k_pool = ctx.alloc_f16(pool_elems).unwrap();
+    let v_pool = ctx.alloc_f16(pool_elems).unwrap();
+
+    // Prefill shared 16-token prefix into block 3
+    let prefix_len = 16usize;
+    let q_pre: Vec<f32> = (0..prefix_len * n_heads * head_dim)
+        .map(|i| f16::from_f32(((i as f32) * 0.031).sin() * 0.5).to_f32())
+        .collect();
+    let k_pre: Vec<f32> = (0..prefix_len * n_kv_heads * head_dim)
+        .map(|i| f16::from_f32(((i as f32) * 0.023).cos() * 0.5).to_f32())
+        .collect();
+    let v_pre: Vec<f32> = (0..prefix_len * n_kv_heads * head_dim)
+        .map(|i| f16::from_f32(((i as f32) * 0.017).sin() * 0.6).to_f32())
+        .collect();
+    let q_pre_buf = ctx.from_f16_of_f32_slice(&q_pre).unwrap();
+    let k_pre_buf = ctx.from_f16_of_f32_slice(&k_pre).unwrap();
+    let v_pre_buf = ctx.from_f16_of_f32_slice(&v_pre).unwrap();
+    let pos_pre = ctx.from_u32_slice(&(0..prefix_len as u32).collect::<Vec<_>>()).unwrap();
+    let slots_pre = ctx
+        .from_u32_slice(&(0..prefix_len as u32).map(|i| 3 * 16 + i).collect::<Vec<_>>())
+        .unwrap();
+
+    // Reference contiguous KV caches for seq 0 and seq 1
+    let max_seq = 32usize;
+    let k_ref0 = ctx.alloc_f16(n_kv_heads * max_seq * head_dim).unwrap();
+    let v_ref0 = ctx.alloc_f16(n_kv_heads * max_seq * head_dim).unwrap();
+    let k_ref1 = ctx.alloc_f16(n_kv_heads * max_seq * head_dim).unwrap();
+    let v_ref1 = ctx.alloc_f16(n_kv_heads * max_seq * head_dim).unwrap();
+
+    let batch = ctx.begin_batch().unwrap();
+    batch.encode_paged_rope_qk_and_kv_write(
+        &q_pre_buf,
+        &k_pre_buf,
+        &v_pre_buf,
+        Some(&q_norm),
+        Some(&k_norm),
+        &k_pool,
+        &v_pool,
+        &inv_freq,
+        &pos_pre,
+        &slots_pre,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        prefix_len,
+        eps,
+    );
+    // Reference prefix write into both contiguous caches
+    let q_ref_tmp = ctx.from_f16_of_f32_slice(&q_pre).unwrap();
+    batch.encode_qk_norm_rope_kv_write_d128(
+        &q_ref_tmp, &k_pre_buf, &v_pre_buf, &q_norm, &k_norm, &k_ref0, &v_ref0, &inv_freq,
+        n_heads, n_kv_heads, 0, prefix_len, max_seq, eps,
+    );
+    let q_ref_tmp1 = ctx.from_f16_of_f32_slice(&q_pre).unwrap();
+    batch.encode_qk_norm_rope_kv_write_d128(
+        &q_ref_tmp1, &k_pre_buf, &v_pre_buf, &q_norm, &k_norm, &k_ref1, &v_ref1, &inv_freq,
+        n_heads, n_kv_heads, 0, prefix_len, max_seq, eps,
+    );
+    batch.commit_and_wait();
+
+    // Now run 1 batched decode step for B = 2 at pos 16 (seq 0 -> block 7 slot 0, seq 1 -> block 10 slot 0)
+    let q_dec: Vec<f32> = (0..2 * n_heads * head_dim)
+        .map(|i| f16::from_f32(((i as f32) * 0.041).cos() * 0.4).to_f32())
+        .collect();
+    let k_dec: Vec<f32> = (0..2 * n_kv_heads * head_dim)
+        .map(|i| f16::from_f32(((i as f32) * 0.037).sin() * 0.4).to_f32())
+        .collect();
+    let v_dec: Vec<f32> = (0..2 * n_kv_heads * head_dim)
+        .map(|i| f16::from_f32(((i as f32) * 0.029).cos() * 0.5).to_f32())
+        .collect();
+
+    let q_dec_buf = ctx.from_f16_of_f32_slice(&q_dec).unwrap();
+    let k_dec_buf = ctx.from_f16_of_f32_slice(&k_dec).unwrap();
+    let v_dec_buf = ctx.from_f16_of_f32_slice(&v_dec).unwrap();
+    let pos_dec = ctx.from_u32_slice(&[16u32, 16u32]).unwrap();
+    let slots_dec = ctx.from_u32_slice(&[7 * 16, 10 * 16]).unwrap();
+    let block_tables = ctx.from_u32_slice(&[3u32, 7u32, 3u32, 10u32]).unwrap();
+    let ctx_lens = ctx.from_u32_slice(&[17u32, 17u32]).unwrap();
+    let out_paged = ctx.alloc_f16(2 * n_heads * head_dim).unwrap();
+
+    // Reference single-sequence outputs
+    let q0_ref = ctx.from_f16_of_f32_slice(&q_dec[..n_heads * head_dim]).unwrap();
+    let k0_ref = ctx.from_f16_of_f32_slice(&k_dec[..n_kv_heads * head_dim]).unwrap();
+    let v0_ref = ctx.from_f16_of_f32_slice(&v_dec[..n_kv_heads * head_dim]).unwrap();
+    let out_ref0 = ctx.alloc_f16(n_heads * head_dim).unwrap();
+
+    let q1_ref = ctx.from_f16_of_f32_slice(&q_dec[n_heads * head_dim..]).unwrap();
+    let k1_ref = ctx.from_f16_of_f32_slice(&k_dec[n_kv_heads * head_dim..]).unwrap();
+    let v1_ref = ctx.from_f16_of_f32_slice(&v_dec[n_kv_heads * head_dim..]).unwrap();
+    let out_ref1 = ctx.alloc_f16(n_heads * head_dim).unwrap();
+
+    let b2 = ctx.begin_batch().unwrap();
+    b2.encode_paged_rope_qk_and_kv_write(
+        &q_dec_buf, &k_dec_buf, &v_dec_buf, Some(&q_norm), Some(&k_norm),
+        &k_pool, &v_pool, &inv_freq, &pos_dec, &slots_dec, n_heads, n_kv_heads, head_dim, 2, eps,
+    );
+    b2.barrier();
+    b2.encode_sdpa_decode_paged_batch(
+        &q_dec_buf, &k_pool, &v_pool, &block_tables, &ctx_lens, &out_paged,
+        n_heads, n_kv_heads, head_dim, 2, 2,
+    );
+    // Reference 1-pass QK-norm + RoPE + SDPA for seq 0 and seq 1
+    b2.encode_sdpa_decode_1pass_qk_norm_rope_d128(
+        &q0_ref, &k0_ref, &v0_ref, &q_norm, &k_norm, &k_ref0, &v_ref0, &inv_freq, &out_ref0,
+        n_heads, n_kv_heads, 16, max_seq, eps,
+    );
+    b2.encode_sdpa_decode_1pass_qk_norm_rope_d128(
+        &q1_ref, &k1_ref, &v1_ref, &q_norm, &k_norm, &k_ref1, &v_ref1, &inv_freq, &out_ref1,
+        n_heads, n_kv_heads, 16, max_seq, eps,
+    );
+    b2.commit_and_wait();
+
+    let got = out_paged.to_f32_vec_from_f16();
+    let r0 = out_ref0.to_f32_vec_from_f16();
+    let r1 = out_ref1.to_f32_vec_from_f16();
+    let stride = n_heads * head_dim;
+    let err0 = got[..stride].iter().zip(&r0).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let err1 = got[stride..].iter().zip(&r1).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(err0 < 1e-3, "Paged batch SDPA seq 0 parity failed: {err0}");
+    assert!(err1 < 1e-3, "Paged batch SDPA seq 1 parity failed: {err1}");
+}

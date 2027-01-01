@@ -1978,14 +1978,57 @@ inline void qmv_mlx_q4_batched_impl(
     uint row = tgid * simds_per_tg + simd_id;
     if (row >= p.out_features) return;
 
+    uint M = min(p.seq_len, 8u);
+    uint group_shift = ctz(p.group_size);
+    uint groups_per_row = p.in_features >> group_shift;
+    uint r_sb = row * groups_per_row;
+    float lb = p.has_linear_bias ? lin_bias[row] : 0.0f;
+
+    // Fast register-unrolled path for M <= 4 with 16B uint4 weight loads (32 weights/lane, zero array spill!)
+    if (M <= 4u && (p.in_features & 31u) == 0u && p.group_size >= 32u) {
+        uint qr = p.in_features >> 5u;
+        const device uint2* wp2 = (const device uint2*)weight;
+        uint r_q = row * qr;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+        for (uint q_col = simd_lane; q_col < qr; q_col += 32u) {
+            uint xb = q_col << 5u;
+            uint g = xb >> group_shift;
+            uint4 wv = load_u4_from_u2(wp2, r_q + q_col);
+            float s = sb_to_float(scales[r_sb + g]);
+            float b = sb_to_float(biases[r_sb + g]);
+
+            #define QMV_BATCH_ACC(T, ACC) { \
+                const device half4* xp = (const device half4*)(x + (T) * p.in_features + xb); \
+                half4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3]; \
+                half4 x4 = xp[4], x5 = xp[5], x6 = xp[6], x7 = xp[7]; \
+                half4 s4 = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7)); \
+                float x_sum = float(s4.x + s4.y) + float(s4.z + s4.w); \
+                ACC = fma(s, dot32_q4_h4(wv, x0, x1, x2, x3, x4, x5, x6, x7), fma(b, x_sum, ACC)); \
+            }
+            QMV_BATCH_ACC(0u, a0)
+            if (M > 1u) QMV_BATCH_ACC(1u, a1)
+            if (M > 2u) QMV_BATCH_ACC(2u, a2)
+            if (M > 3u) QMV_BATCH_ACC(3u, a3)
+            #undef QMV_BATCH_ACC
+        }
+        float s0 = simd_sum(a0);
+        float s1 = (M > 1u) ? simd_sum(a1) : 0.0f;
+        float s2 = (M > 2u) ? simd_sum(a2) : 0.0f;
+        float s3 = (M > 3u) ? simd_sum(a3) : 0.0f;
+        if (simd_lane == 0u) {
+            out[row] = OutType(s0 + lb);
+            if (M > 1u) out[p.out_features + row] = OutType(s1 + lb);
+            if (M > 2u) out[2u * p.out_features + row] = OutType(s2 + lb);
+            if (M > 3u) out[3u * p.out_features + row] = OutType(s3 + lb);
+        }
+        return;
+    }
+
     uint pairs_per_row = p.in_features / 16u;
-    uint groups_per_row = p.in_features / p.group_size;
     const device uint2* w_pairs = (const device uint2*)weight;
     uint r_p = row * pairs_per_row;
-    uint r_sb = row * groups_per_row;
-
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    uint M = min(p.seq_len, 8u);
 
     for (uint p_col = simd_lane; p_col < pairs_per_row; p_col += 32u) {
         uint xb = p_col * 16u;
@@ -2014,7 +2057,6 @@ inline void qmv_mlx_q4_batched_impl(
         }
     }
 
-    float lb = p.has_linear_bias ? lin_bias[row] : 0.0f;
     for (uint t = 0u; t < M; t++) {
         float sum = simd_sum(acc[t]);
         if (simd_lane == 0u) {

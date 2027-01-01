@@ -378,7 +378,7 @@ impl<'a> MetalBatch<'a> {
                     self.set_buf(out, 5);
                     self.set_bytes(&params, 6);
 
-                    let simds_per_tg = 4usize;
+                    let simds_per_tg = if *out_features >= 1024 { 8usize } else { 4usize };
                     self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
                         MTLSize {
                             width: out_features.div_ceil(simds_per_tg),

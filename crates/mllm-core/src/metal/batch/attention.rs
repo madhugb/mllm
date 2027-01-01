@@ -332,6 +332,189 @@ impl<'a> MetalBatch<'a> {
         );
     }
 
+    /// Unified Paged KV Write + optional QK-Norm + RoPE for `n_tokens` tokens
+    /// (works for both 1-sequence prefill and `B`-sequence continuous batching decode).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_paged_rope_qk_and_kv_write(
+        &self,
+        q_io: &MetalBuffer,
+        k_in: &MetalBuffer,
+        v_in: &MetalBuffer,
+        q_norm_w: Option<&MetalBuffer>,
+        k_norm_w: Option<&MetalBuffer>,
+        k_pool: &MetalBuffer,
+        v_pool: &MetalBuffer,
+        inv_freq: &MetalBuffer,
+        positions: &MetalBuffer,
+        slot_mapping: &MetalBuffer,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        n_tokens: usize,
+        eps: f32,
+    ) {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct PagedRopeWriteParams {
+            n_heads: u32,
+            n_kv_heads: u32,
+            head_dim: u32,
+            n_tokens: u32,
+            has_qk_norm: u32,
+            eps: f32,
+        }
+        let has_qk = q_norm_w.is_some() && k_norm_w.is_some();
+        let params = PagedRopeWriteParams {
+            n_heads: n_heads as u32,
+            n_kv_heads: n_kv_heads as u32,
+            head_dim: head_dim as u32,
+            n_tokens: n_tokens as u32,
+            has_qk_norm: u32::from(has_qk),
+            eps,
+        };
+        let pipe = self.ctx.lazy_pso("paged_rope_qk_and_kv_write");
+        self.encoder.setComputePipelineState(&pipe);
+        self.set_buf(q_io, 0);
+        self.set_buf(k_in, 1);
+        self.set_buf(v_in, 2);
+        self.set_buf(q_norm_w.unwrap_or(&self.ctx.dummy_buf), 3);
+        self.set_buf(k_norm_w.unwrap_or(&self.ctx.dummy_buf), 4);
+        self.set_buf(k_pool, 5);
+        self.set_buf(v_pool, 6);
+        self.set_buf(inv_freq, 7);
+        self.set_buf(positions, 8);
+        self.set_buf(slot_mapping, 9);
+        self.set_bytes(&params, 10);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: n_heads + n_kv_heads,
+                height: n_tokens,
+                depth: 1,
+            },
+            MTLSize {
+                width: 32,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    /// Batched Paged Decode SDPA across `batch_size` concurrent active sequences.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_sdpa_decode_paged_batch(
+        &self,
+        q: &MetalBuffer,
+        k_pool: &MetalBuffer,
+        v_pool: &MetalBuffer,
+        block_tables: &MetalBuffer,
+        context_lens: &MetalBuffer,
+        out: &MetalBuffer,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        batch_size: usize,
+        max_blocks_per_seq: usize,
+    ) {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct PagedSdpaParams {
+            n_heads: u32,
+            n_kv_heads: u32,
+            head_dim: u32,
+            batch_or_seq: u32,
+            max_blocks_per_seq: u32,
+            start_pos: u32,
+            scale: f32,
+        }
+        let params = PagedSdpaParams {
+            n_heads: n_heads as u32,
+            n_kv_heads: n_kv_heads as u32,
+            head_dim: head_dim as u32,
+            batch_or_seq: batch_size as u32,
+            max_blocks_per_seq: max_blocks_per_seq as u32,
+            start_pos: 0,
+            scale: 1.0f32 / (head_dim as f32).sqrt(),
+        };
+        let pipe = self.ctx.lazy_pso("sdpa_decode_paged_batch");
+        self.encoder.setComputePipelineState(&pipe);
+        self.set_buf(q, 0);
+        self.set_buf(k_pool, 1);
+        self.set_buf(v_pool, 2);
+        self.set_buf(block_tables, 3);
+        self.set_buf(context_lens, 4);
+        self.set_buf(out, 5);
+        self.set_bytes(&params, 6);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: n_heads,
+                height: batch_size,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    /// Paged Causal Prefill SDPA for 1 sequence of `seq_len` tokens starting at `start_pos`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_sdpa_prefill_paged_causal(
+        &self,
+        q: &MetalBuffer,
+        k_pool: &MetalBuffer,
+        v_pool: &MetalBuffer,
+        block_table: &MetalBuffer,
+        out: &MetalBuffer,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        seq_len: usize,
+        start_pos: usize,
+    ) {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct PagedSdpaParams {
+            n_heads: u32,
+            n_kv_heads: u32,
+            head_dim: u32,
+            batch_or_seq: u32,
+            max_blocks_per_seq: u32,
+            start_pos: u32,
+            scale: f32,
+        }
+        let params = PagedSdpaParams {
+            n_heads: n_heads as u32,
+            n_kv_heads: n_kv_heads as u32,
+            head_dim: head_dim as u32,
+            batch_or_seq: seq_len as u32,
+            max_blocks_per_seq: 0,
+            start_pos: start_pos as u32,
+            scale: 1.0f32 / (head_dim as f32).sqrt(),
+        };
+        let pipe = self.ctx.lazy_pso("sdpa_prefill_paged_causal");
+        self.encoder.setComputePipelineState(&pipe);
+        self.set_buf(q, 0);
+        self.set_buf(k_pool, 1);
+        self.set_buf(v_pool, 2);
+        self.set_buf(block_table, 3);
+        self.set_buf(out, 4);
+        self.set_bytes(&params, 5);
+        self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: n_heads,
+                height: seq_len,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
     /// Fused RoPE(Q,K) + KV Cache Write + GQA Split-KV FlashDecoding for `head_dim == 128`, `gqa <= 8`.
     /// Cuts redundant KV cache reads by `gqa` (8x on Qwen2.5-3B) while saturating all GPU cores!
     /// Zero-SRAM Register-RoPE + GQA Split-KV FlashDecoding (`head_dim == 128`, `n_heads <= 32`)

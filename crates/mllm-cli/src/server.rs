@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -19,15 +20,16 @@ use mllm_model::prefix_cache::PrefixSnapshot;
 use mllm_model::tools::ParsedCompletion;
 use mllm_model::{
     BpeTokenizer, ChatMsg, DenseKvSnapshot, Gemma4KvSnapshot, Gemma4MetalModel, Gemma4MetalState,
-    Gemma4PreprocessedImage, JsonGrammarState, MetalKvCache, MetalTransformerModel, ModelConfig,
-    PrefixCache, PreprocessedImage, Qwen35MetalModel, Qwen35MetalState, Qwen35StateSnapshot,
-    ResponseFormat, SpeculativeStrategy, StreamDecoder, StreamEvent, StreamOutputParser, TimeInfo,
-    ToolCall, ToolDefinition, find_stop_sequence, format_gemma4_chat, format_qwen_chat,
-    format_qwen_chat_with_checkpoints, generate_speculative, parse_model_output_with_thinking,
-    pick_json_constrained_token,
-    preprocess_gemma4_image_bytes, preprocess_gemma4_image_path, preprocess_image_bytes,
-    preprocess_image_path,
+    Gemma4PreprocessedImage, JsonGrammarState, MetalKvCache, MetalPagedKvPool,
+    MetalTransformerModel, ModelConfig, PrefixCache, PreprocessedImage, Qwen35MetalModel,
+    Qwen35MetalState, Qwen35StateSnapshot, ResponseFormat, SpeculativeStrategy, StreamDecoder,
+    StreamEvent, StreamOutputParser, TimeInfo, ToolCall, ToolDefinition, find_stop_sequence,
+    format_gemma4_chat, format_qwen_chat, format_qwen_chat_with_checkpoints, generate_speculative,
+    parse_model_output_with_thinking, pick_json_constrained_token, preprocess_gemma4_image_bytes,
+    preprocess_gemma4_image_path, preprocess_image_bytes, preprocess_image_path,
 };
+use rand::SeedableRng;
+use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -233,6 +235,7 @@ enum LoadedServerModel {
         model: MetalTransformerModel,
         draft: Option<MetalTransformerModel>,
         session: WorkingSession<MetalKvCache, DenseKvSnapshot>,
+        paged_pool: Option<MetalPagedKvPool>,
     },
     Qwen35 {
         model: Qwen35MetalModel,
@@ -531,6 +534,7 @@ fn load_server_model(
                     model,
                     draft,
                     session: WorkingSession::new(prefix_cache_bytes, prefix_cache_dir, &model_key),
+                    paged_pool: None,
                 },
                 tokenizer,
                 eos_ids,
@@ -560,6 +564,478 @@ fn validate_output(
         job.tool_choice.validate(&parsed.tool_calls, &job.tools)?;
     }
     Ok(())
+}
+
+/// Iteration-level continuous batching scheduler for Dense Metal models with a shared
+/// Paged / Radix KV pool (`KV_BLOCK_SIZE = 16`). Admits newly arriving requests between
+/// decode steps, shares common prompt prefixes zero-copy across concurrent streams, and
+/// steps up to `MAX_BATCH = 8` active sequences in a single GPU command buffer per token.
+#[allow(clippy::too_many_arguments)]
+fn run_continuous_batch_dense<'t>(
+    model: &mut MetalTransformerModel,
+    paged_pool_slot: &mut Option<MetalPagedKvPool>,
+    tokenizer: &'t BpeTokenizer,
+    model_type: &str,
+    eos_ids: &[u32],
+    active_model_id: &str,
+    first_job: EngineJob,
+    job_rx: &mut mpsc::UnboundedReceiver<EngineJob>,
+    deferred_jobs: &mut VecDeque<EngineJob>,
+) {
+    const MAX_BATCH: usize = 8;
+
+    // Lazily allocate the shared Paged KV pool (~12.5% of GPU budget, clamped to [256 MiB, 4 GiB]).
+    if paged_pool_slot.is_none() {
+        let budget_bytes = ((model.recommended_max_working_set_gb() * 1024.0 * 1024.0 * 1024.0)
+            as usize
+            / 8)
+            .clamp(256 * 1024 * 1024, 4 * 1024 * 1024 * 1024);
+        match model.create_paged_kv_pool(budget_bytes) {
+            Ok(pool) => {
+                let st = pool.stats();
+                eprintln!(
+                    "[mllm-serve] continuous batching paged KV pool ready: {} blocks ({} tokens, {:.1} MB)",
+                    st.num_blocks,
+                    st.num_blocks * mllm_model::KV_BLOCK_SIZE,
+                    st.total_bytes as f64 / (1024.0 * 1024.0),
+                );
+                *paged_pool_slot = Some(pool);
+            }
+            Err(e) => {
+                let _ = first_job
+                    .tx
+                    .send(EngineEvent::Error(format!("failed to allocate paged KV pool: {e}")));
+                return;
+            }
+        }
+    }
+    let pool = paged_pool_slot.as_mut().unwrap();
+
+    struct ActiveSeq<'t> {
+        job: EngineJob,
+        decoder: StreamDecoder<'t>,
+        json_grammar: Option<JsonGrammarState>,
+        rng: ChaCha8Rng,
+        block_table: Vec<u32>,
+        all_tokens: Vec<u32>,
+        pending_tok: u32,
+        pos: usize,
+        prompt_tokens: usize,
+        cached_tokens: usize,
+        prompt_ms: f64,
+        decode_start: Instant,
+        generated: usize,
+        raw_generated: String,
+        emitted_len: usize,
+        buffered: String,
+        buffer_output: bool,
+        max_stop_len: usize,
+    }
+
+    let can_batch = |job: &EngineJob| -> bool {
+        if !job.image_urls.is_empty() {
+            return false;
+        }
+        if let Some(ref req_m) = job.requested_model {
+            if req_m != active_model_id {
+                return false;
+            }
+        }
+        true
+    };
+
+    let finish_seq = |seq: ActiveSeq<'_>,
+                      pool: &mut MetalPagedKvPool,
+                      finish_reason: &'static str| {
+        pool.allocator
+            .register_full_blocks(&seq.all_tokens, &seq.block_table);
+        pool.allocator.release_sequence(&seq.block_table);
+
+        if seq.buffer_output {
+            let json_output = seq
+                .job
+                .response_format
+                .as_ref()
+                .is_some_and(ResponseFormat::is_json);
+            if let Err(err) = validate_output(&seq.job, &seq.buffered, model_type, false, json_output)
+            {
+                let _ = seq.job.tx.send(EngineEvent::Error(err));
+                return;
+            }
+            if !seq.buffered.is_empty() {
+                let _ = seq.job.tx.send(EngineEvent::Delta(seq.buffered));
+            }
+        }
+        let decode_sec = seq.decode_start.elapsed().as_secs_f64();
+        let decode_steps = seq.generated.saturating_sub(1);
+        let uncached = seq.prompt_tokens.saturating_sub(seq.cached_tokens);
+        let info = TimeInfo {
+            prompt_tokens: seq.prompt_tokens,
+            cached_tokens: seq.cached_tokens,
+            prompt_ms: seq.prompt_ms,
+            prefill_tok_per_sec: if seq.prompt_ms > 0.0 {
+                uncached as f64 / (seq.prompt_ms / 1000.0)
+            } else {
+                0.0
+            },
+            completion_tokens: seq.generated,
+            decode_ms: decode_sec * 1000.0,
+            decode_tok_per_sec: if decode_sec > 0.0 && decode_steps > 0 {
+                decode_steps as f64 / decode_sec
+            } else {
+                0.0
+            },
+            effective_bandwidth_gbps: 0.0,
+            speculative_acceptance_rate: None,
+            speculative_proposed: 0,
+            speculative_accepted: 0,
+        };
+        let _ = seq.job.tx.send(EngineEvent::Done {
+            info,
+            finish_reason,
+        });
+    };
+
+    let sample_next = |logits: &[f32],
+                       temperature: f32,
+                       top_p: f32,
+                       rng: &mut ChaCha8Rng,
+                       grammar: &mut Option<JsonGrammarState>|
+     -> Option<u32> {
+        if let Some(g) = grammar.as_mut() {
+            if g.is_done() {
+                return None;
+            }
+            let tok = pick_json_constrained_token(logits, g, eos_ids, |id| {
+                tokenizer.decode_token_bytes(id, true)
+            })?;
+            if eos_ids.contains(&tok) {
+                return None;
+            }
+            let piece = tokenizer.decode_token_bytes(tok, true);
+            g.feed_bytes(&piece);
+            Some(tok)
+        } else {
+            Some(mllm_core::cpu_ops::sample_token(logits, temperature, top_p, rng))
+        }
+    };
+
+    let emit_token_piece = |seq: &mut ActiveSeq<'_>, tok: u32| -> Option<&'static str> {
+        let piece = seq.decoder.push(tok);
+        if !piece.is_empty() {
+            seq.raw_generated.push_str(&piece);
+            if seq.max_stop_len == 0 {
+                if seq.buffer_output {
+                    seq.buffered.push_str(&piece);
+                } else {
+                    let _ = seq.job.tx.send(EngineEvent::Delta(piece));
+                }
+                seq.emitted_len = seq.raw_generated.len();
+            } else if let Some(stop_idx) = find_stop_sequence(&seq.raw_generated, &seq.job.stops) {
+                if stop_idx > seq.emitted_len {
+                    let tail = &seq.raw_generated[seq.emitted_len..stop_idx];
+                    if seq.buffer_output {
+                        seq.buffered.push_str(tail);
+                    } else {
+                        let _ = seq.job.tx.send(EngineEvent::Delta(tail.to_owned()));
+                    }
+                    seq.emitted_len = stop_idx;
+                }
+                return Some("stop");
+            } else {
+                let safe_end = floor_char_boundary(
+                    &seq.raw_generated,
+                    seq.raw_generated
+                        .len()
+                        .saturating_sub(seq.max_stop_len.saturating_sub(1)),
+                );
+                if safe_end > seq.emitted_len {
+                    let chunk = &seq.raw_generated[seq.emitted_len..safe_end];
+                    if seq.buffer_output {
+                        seq.buffered.push_str(chunk);
+                    } else {
+                        let _ = seq.job.tx.send(EngineEvent::Delta(chunk.to_owned()));
+                    }
+                    seq.emitted_len = safe_end;
+                }
+            }
+        }
+        None
+    };
+
+    let mut active: Vec<ActiveSeq<'t>> = Vec::with_capacity(MAX_BATCH);
+
+    let admit_job = |job: EngineJob,
+                     model: &mut MetalTransformerModel,
+                     pool: &mut MetalPagedKvPool,
+                     active: &mut Vec<ActiveSeq<'t>>| {
+        let use_json_grammar = job
+            .response_format
+            .as_ref()
+            .is_some_and(ResponseFormat::is_json);
+        let effective_thinking = !use_json_grammar && job.enable_thinking;
+        let prompt = if tokenizer.token_to_id("<|im_start|>").is_some() {
+            let (s, _) = format_qwen_chat(
+                &model.config.model_type,
+                &job.messages,
+                &job.tools,
+                effective_thinking,
+                job.response_format.as_ref(),
+            );
+            s
+        } else {
+            let mut msg_refs = Vec::with_capacity(job.messages.len());
+            msg_refs.extend(
+                job.messages
+                    .iter()
+                    .map(|m| (m.role.as_str(), m.content.as_str())),
+            );
+            tokenizer.format_messages(&model.config.model_type, &msg_refs)
+        };
+        let prompt_tokens = tokenizer.encode(&prompt);
+        if prompt_tokens.is_empty() {
+            let _ = job.tx.send(EngineEvent::Error("empty prompt".to_owned()));
+            return;
+        }
+
+        let t_pre = Instant::now();
+        let (mut block_table, matched_tokens) = pool.allocator.match_prefix(&prompt_tokens);
+        if let Err(e) = pool
+            .allocator
+            .ensure_blocks_for_tokens(&mut block_table, prompt_tokens.len() + 1)
+        {
+            pool.allocator.release_sequence(&block_table);
+            let _ = job.tx.send(EngineEvent::Error(format!("KV pool error: {e}")));
+            return;
+        }
+
+        let logits = match model.forward_prefill_paged(
+            &prompt_tokens[matched_tokens..],
+            matched_tokens,
+            &block_table,
+            pool,
+        ) {
+            Ok(l) => l,
+            Err(e) => {
+                pool.allocator.release_sequence(&block_table);
+                let _ = job.tx.send(EngineEvent::Error(format!("prefill error: {e}")));
+                return;
+            }
+        };
+        let prompt_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+        // Register full prefix blocks immediately so concurrent arrivals share them zero-copy!
+        pool.allocator
+            .register_full_blocks(&prompt_tokens, &block_table);
+
+        let mut rng = ChaCha8Rng::seed_from_u64(job.seed);
+        let mut json_grammar = if use_json_grammar {
+            Some(JsonGrammarState::new_object())
+        } else {
+            None
+        };
+        let first_tok_opt = sample_next(
+            &logits,
+            job.temperature,
+            job.top_p,
+            &mut rng,
+            &mut json_grammar,
+        );
+
+        let buffer_output = job.schema.is_some() || !matches!(job.tool_choice, ToolChoice::Auto);
+        let max_stop_len = job.stops.iter().map(String::len).max().unwrap_or(0);
+        let mut seq = ActiveSeq {
+            job,
+            decoder: StreamDecoder::new_preserving_markers(tokenizer),
+            json_grammar,
+            rng,
+            block_table,
+            all_tokens: prompt_tokens.clone(),
+            pending_tok: 0,
+            pos: prompt_tokens.len(),
+            prompt_tokens: prompt_tokens.len(),
+            cached_tokens: matched_tokens,
+            prompt_ms,
+            decode_start: Instant::now(),
+            generated: 0,
+            raw_generated: String::new(),
+            emitted_len: 0,
+            buffered: String::new(),
+            buffer_output,
+            max_stop_len,
+        };
+
+        let Some(tok0) = first_tok_opt else {
+            finish_seq(seq, pool, "stop");
+            return;
+        };
+        if seq.job.max_tokens == 0 {
+            finish_seq(seq, pool, "length");
+            return;
+        }
+        if eos_ids.contains(&tok0) {
+            finish_seq(seq, pool, "stop");
+            return;
+        }
+        seq.generated = 1;
+        if let Some(reason) = emit_token_piece(&mut seq, tok0) {
+            finish_seq(seq, pool, reason);
+            return;
+        }
+        if seq.generated >= seq.job.max_tokens || seq.job.tx.is_closed() {
+            if seq.raw_generated.len() > seq.emitted_len {
+                let tail = seq.raw_generated[seq.emitted_len..].to_owned();
+                if seq.buffer_output {
+                    seq.buffered.push_str(&tail);
+                } else {
+                    let _ = seq.job.tx.send(EngineEvent::Delta(tail));
+                }
+            }
+            let reason = if seq.generated >= seq.job.max_tokens {
+                "length"
+            } else {
+                "stop"
+            };
+            finish_seq(seq, pool, reason);
+            return;
+        }
+        seq.pending_tok = tok0;
+        active.push(seq);
+    };
+
+    // Admit first job + any jobs already waiting in the channel!
+    admit_job(first_job, model, pool, &mut active);
+    while active.len() < MAX_BATCH {
+        match job_rx.try_recv() {
+            Ok(j) if can_batch(&j) => admit_job(j, model, pool, &mut active),
+            Ok(j) => {
+                deferred_jobs.push_back(j);
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+
+    // Iteration-level continuous batching decode loop!
+    while !active.is_empty() {
+        // Admit any new arrivals before stepping the GPU batch.
+        while active.len() < MAX_BATCH {
+            match job_rx.try_recv() {
+                Ok(j) if can_batch(&j) => admit_job(j, model, pool, &mut active),
+                Ok(j) => {
+                    deferred_jobs.push_back(j);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        if active.is_empty() {
+            break;
+        }
+
+        // Ensure every active sequence has a physical KV block for `seq.pos`.
+        let mut alloc_failed_idx = Vec::new();
+        for (idx, seq) in active.iter_mut().enumerate() {
+            if let Err(e) = pool
+                .allocator
+                .ensure_blocks_for_tokens(&mut seq.block_table, seq.pos + 1)
+            {
+                let _ = seq.job.tx.send(EngineEvent::Error(format!("KV pool error: {e}")));
+                alloc_failed_idx.push(idx);
+            }
+        }
+        for idx in alloc_failed_idx.into_iter().rev() {
+            let seq = active.swap_remove(idx);
+            pool.allocator.release_sequence(&seq.block_table);
+        }
+        if active.is_empty() {
+            break;
+        }
+
+        let token_ids: Vec<u32> = active.iter().map(|s| s.pending_tok).collect();
+        let positions: Vec<usize> = active.iter().map(|s| s.pos).collect();
+        let bt_slices: Vec<&[u32]> = active.iter().map(|s| s.block_table.as_slice()).collect();
+
+        let logits_batch = match model.forward_decode_batch_paged(
+            &token_ids,
+            &positions,
+            &bt_slices,
+            pool,
+        ) {
+            Ok(lb) => lb,
+            Err(e) => {
+                for seq in active.drain(..) {
+                    pool.allocator.release_sequence(&seq.block_table);
+                    let _ = seq
+                        .job
+                        .tx
+                        .send(EngineEvent::Error(format!("batched decode error: {e}")));
+                }
+                break;
+            }
+        };
+
+        let mut finished: Vec<(usize, &'static str)> = Vec::new();
+        for (idx, seq) in active.iter_mut().enumerate() {
+            seq.all_tokens.push(seq.pending_tok);
+            seq.pos += 1;
+
+            let next_opt = sample_next(
+                &logits_batch[idx],
+                seq.job.temperature,
+                seq.job.top_p,
+                &mut seq.rng,
+                &mut seq.json_grammar,
+            );
+            let Some(next_tok) = next_opt else {
+                finished.push((idx, "stop"));
+                continue;
+            };
+            if eos_ids.contains(&next_tok) {
+                finished.push((idx, "stop"));
+                continue;
+            }
+            seq.generated += 1;
+            if let Some(reason) = emit_token_piece(seq, next_tok) {
+                finished.push((idx, reason));
+                continue;
+            }
+            if seq.generated >= seq.job.max_tokens {
+                finished.push((idx, "length"));
+                continue;
+            }
+            if seq.job.tx.is_closed() {
+                finished.push((idx, "stop"));
+                continue;
+            }
+            seq.pending_tok = next_tok;
+        }
+
+        // Remove finished sequences in reverse index order and flush any held stop-window tail.
+        for (idx, reason) in finished.into_iter().rev() {
+            let mut seq = active.swap_remove(idx);
+            if reason != "stop" || find_stop_sequence(&seq.raw_generated, &seq.job.stops).is_none()
+            {
+                if seq.raw_generated.len() > seq.emitted_len {
+                    let tail = seq.raw_generated[seq.emitted_len..].to_owned();
+                    if seq.buffer_output {
+                        seq.buffered.push_str(&tail);
+                    } else {
+                        let _ = seq.job.tx.send(EngineEvent::Delta(tail));
+                    }
+                    seq.emitted_len = seq.raw_generated.len();
+                }
+            }
+            let flush = seq.decoder.flush();
+            if !flush.is_empty() {
+                if seq.buffer_output {
+                    seq.buffered.push_str(&flush);
+                } else {
+                    let _ = seq.job.tx.send(EngineEvent::Delta(flush));
+                }
+            }
+            finish_seq(seq, pool, reason);
+        }
+    }
 }
 
 fn execute_engine_job(
@@ -790,6 +1266,7 @@ fn execute_engine_job(
             model,
             draft: draft_model,
             session,
+            ..
         } => (|| {
             if !job.image_urls.is_empty() {
                 return Err("loaded dense model does not support image_url inputs".into());
@@ -1150,7 +1627,11 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
         }
         let _ = ready_tx.send(Ok((model_type.clone(), summary)));
 
-        while let Some(job) = job_rx.blocking_recv() {
+        let mut deferred_jobs: VecDeque<EngineJob> = VecDeque::new();
+        loop {
+            let Some(job) = deferred_jobs.pop_front().or_else(|| job_rx.blocking_recv()) else {
+                break;
+            };
             let err_tx = job.tx.clone();
 
             // Lazy multi-model routing / hot-swap: if the request explicitly names a different
@@ -1233,16 +1714,41 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
                 *mguard = Some(mem_snap);
             }
 
+            let use_continuous_batch = matches!(
+                active_loaded,
+                LoadedServerModel::Dense { draft: None, .. }
+            ) && !ngram
+                && job.image_urls.is_empty();
+
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                execute_engine_job(
-                    active_loaded,
-                    &tokenizer,
-                    &model_type,
-                    &eos_ids,
-                    ngram,
-                    draft_k,
-                    job,
-                );
+                if use_continuous_batch {
+                    if let LoadedServerModel::Dense {
+                        model, paged_pool, ..
+                    } = active_loaded
+                    {
+                        run_continuous_batch_dense(
+                            model,
+                            paged_pool,
+                            &tokenizer,
+                            &model_type,
+                            &eos_ids,
+                            &active_id,
+                            job,
+                            &mut job_rx,
+                            &mut deferred_jobs,
+                        );
+                    }
+                } else {
+                    execute_engine_job(
+                        active_loaded,
+                        &tokenizer,
+                        &model_type,
+                        &eos_ids,
+                        ngram,
+                        draft_k,
+                        job,
+                    );
+                }
             }));
             if let Err(payload) = res {
                 let msg = if let Some(s) = payload.downcast_ref::<&str>() {

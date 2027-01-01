@@ -1482,3 +1482,255 @@ kernel void sdpa_decode_1pass_qk_norm_rope_d128(
     }
 }
 
+// ============================================================================
+// Paged KV Cache & Continuous Batching Kernels (KV_BLOCK_SIZE = 16)
+// Pool layout: [num_blocks, n_kv_heads, 16, head_dim] (F16)
+// ============================================================================
+
+struct PagedRopeWriteParams {
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint n_tokens;
+    uint has_qk_norm;
+    float eps;
+};
+
+// Grid: (n_heads + n_kv_heads, n_tokens, 1), Threads: (32, 1, 1)
+kernel void paged_rope_qk_and_kv_write(
+    device half* q_io                 [[buffer(0)]],
+    const device half* k_in           [[buffer(1)]],
+    const device half* v_in           [[buffer(2)]],
+    const device float* q_norm_w      [[buffer(3)]],
+    const device float* k_norm_w      [[buffer(4)]],
+    device half* k_pool               [[buffer(5)]],
+    device half* v_pool               [[buffer(6)]],
+    const device float* inv_freq      [[buffer(7)]],
+    const device uint* positions      [[buffer(8)]],
+    const device uint* slot_mapping   [[buffer(9)]],
+    constant PagedRopeWriteParams& p  [[buffer(10)]],
+    uint2 tgid                        [[threadgroup_position_in_grid]],
+    uint lane                         [[thread_index_in_simdgroup]]
+) {
+    uint h = tgid.x;
+    uint t = tgid.y;
+    if (h >= (p.n_heads + p.n_kv_heads) || t >= p.n_tokens) return;
+
+    uint pos = positions[t];
+    uint half_dim = p.head_dim >> 1u;
+
+    if (h < p.n_heads) {
+        uint base = (t * p.n_heads + h) * p.head_dim;
+        float inv_rms = 1.0f;
+        if (p.has_qk_norm != 0u) {
+            float ss = 0.0f;
+            for (uint i = lane; i < half_dim; i += 32u) {
+                float a = float(q_io[base + i]);
+                float b = float(q_io[base + i + half_dim]);
+                ss = fma(a, a, fma(b, b, ss));
+            }
+            inv_rms = rsqrt(simd_sum(ss) / float(p.head_dim) + p.eps);
+        }
+        for (uint i = lane; i < half_dim; i += 32u) {
+            float x0 = float(q_io[base + i]);
+            float x1 = float(q_io[base + i + half_dim]);
+            if (p.has_qk_norm != 0u) {
+                x0 *= inv_rms * q_norm_w[i];
+                x1 *= inv_rms * q_norm_w[i + half_dim];
+            }
+            float ang = float(pos) * inv_freq[i];
+            float c = cos(ang), s = sin(ang);
+            q_io[base + i]            = half(x0 * c - x1 * s);
+            q_io[base + i + half_dim] = half(x1 * c + x0 * s);
+        }
+    } else {
+        uint kh = h - p.n_heads;
+        uint src_base = (t * p.n_kv_heads + kh) * p.head_dim;
+        uint slot = slot_mapping[t];
+        uint blk = slot >> 4u;
+        uint blk_off = slot & 15u;
+        uint dst_base = ((blk * p.n_kv_heads + kh) * 16u + blk_off) * p.head_dim;
+
+        float inv_rms = 1.0f;
+        if (p.has_qk_norm != 0u) {
+            float ss = 0.0f;
+            for (uint i = lane; i < half_dim; i += 32u) {
+                float a = float(k_in[src_base + i]);
+                float b = float(k_in[src_base + i + half_dim]);
+                ss = fma(a, a, fma(b, b, ss));
+            }
+            inv_rms = rsqrt(simd_sum(ss) / float(p.head_dim) + p.eps);
+        }
+        for (uint i = lane; i < half_dim; i += 32u) {
+            float k0 = float(k_in[src_base + i]);
+            float k1 = float(k_in[src_base + i + half_dim]);
+            if (p.has_qk_norm != 0u) {
+                k0 *= inv_rms * k_norm_w[i];
+                k1 *= inv_rms * k_norm_w[i + half_dim];
+            }
+            float ang = float(pos) * inv_freq[i];
+            float c = cos(ang), s = sin(ang);
+            k_pool[dst_base + i]            = half(k0 * c - k1 * s);
+            k_pool[dst_base + i + half_dim] = half(k1 * c + k0 * s);
+            v_pool[dst_base + i]            = v_in[src_base + i];
+            v_pool[dst_base + i + half_dim] = v_in[src_base + i + half_dim];
+        }
+    }
+}
+
+struct PagedSdpaParams {
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint batch_or_seq;
+    uint max_blocks_per_seq;
+    uint start_pos; // used only by prefill
+    float scale;
+};
+
+inline void sdpa_paged_single_query(
+    const device half* q_vec,
+    const device half* k_pool,
+    const device half* v_pool,
+    const device uint* block_table,
+    uint ctx_len,
+    uint kv_h,
+    uint n_kv_heads,
+    uint head_dim,
+    float scale,
+    device half* out_vec,
+    threadgroup float* sm,
+    threadgroup float* sl,
+    threadgroup float4* so0,
+    uint lane,
+    uint sg,
+    uint nsg
+) {
+    uint d4 = head_dim >> 2u;
+    float scale_log2 = scale * 1.4426950408889634f;
+    const device half4* q4 = (const device half4*)q_vec;
+    const device half4* kp4 = (const device half4*)k_pool;
+    const device half4* vp4 = (const device half4*)v_pool;
+
+    float4 qr0 = (lane < d4) ? float4(q4[lane]) * scale_log2 : float4(0.0f);
+    float4 or0 = float4(0.0f);
+    float m_i = -INFINITY, l_i = 0.0f;
+
+    uint block_stride_d4 = n_kv_heads * 16u * d4;
+    uint head_stride_d4 = 16u * d4;
+
+    for (uint pos = sg; pos < ctx_len; pos += nsg) {
+        uint blk = block_table[pos >> 4u];
+        uint slot = pos & 15u;
+        uint off = blk * block_stride_d4 + kv_h * head_stride_d4 + slot * d4;
+        float sc = simd_sum(lane < d4 ? dot(qr0, float4(kp4[off + lane])) : 0.0f);
+        float m_new = max(m_i, sc);
+        float alpha = fast::exp2(m_i - m_new);
+        float beta = fast::exp2(sc - m_new);
+        l_i = fma(l_i, alpha, beta);
+        m_i = m_new;
+        if (lane < d4) {
+            or0 = fma(or0, float4(alpha), float4(beta) * float4(vp4[off + lane]));
+        }
+    }
+
+    if (lane == 0u) {
+        sm[sg] = m_i;
+        sl[sg] = l_i;
+    }
+    if (lane < d4) {
+        so0[sg * 32u + lane] = or0;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        float g_m = -INFINITY;
+        for (uint s = 0u; s < nsg; ++s) g_m = max(g_m, sm[s]);
+        float g_l = 0.0f;
+        float4 acc0 = float4(0.0f);
+        for (uint s = 0u; s < nsg; ++s) {
+            if (sl[s] > 0.0f) {
+                float w = fast::exp2(sm[s] - g_m);
+                g_l = fma(sl[s], w, g_l);
+                if (lane < d4) acc0 = fma(so0[s * 32u + lane], float4(w), acc0);
+            }
+        }
+        float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+        device half4* out4 = (device half4*)out_vec;
+        if (lane < d4) out4[lane] = half4(acc0 * inv_l);
+    }
+}
+
+// Batched Paged Decode SDPA: Grid = (n_heads, B, 1), Threads = (256, 1, 1)
+kernel void sdpa_decode_paged_batch(
+    const device half* q              [[buffer(0)]],
+    const device half* k_pool         [[buffer(1)]],
+    const device half* v_pool         [[buffer(2)]],
+    const device uint* block_tables   [[buffer(3)]],
+    const device uint* context_lens   [[buffer(4)]],
+    device half* out                  [[buffer(5)]],
+    constant PagedSdpaParams& p       [[buffer(6)]],
+    uint2 tgid                        [[threadgroup_position_in_grid]],
+    uint lane                         [[thread_index_in_simdgroup]],
+    uint sg                           [[simdgroup_index_in_threadgroup]],
+    uint nsg                          [[simdgroups_per_threadgroup]]
+) {
+    uint h = tgid.x;
+    uint b = tgid.y;
+    if (h >= p.n_heads || b >= p.batch_or_seq) return;
+    uint kv_h = h / (p.n_heads / p.n_kv_heads);
+    uint ctx_len = context_lens[b];
+
+    threadgroup float sm[8], sl[8];
+    threadgroup float4 so0[8 * 32];
+    sdpa_paged_single_query(
+        q + (b * p.n_heads + h) * p.head_dim,
+        k_pool,
+        v_pool,
+        block_tables + b * p.max_blocks_per_seq,
+        ctx_len,
+        kv_h,
+        p.n_kv_heads,
+        p.head_dim,
+        p.scale,
+        out + (b * p.n_heads + h) * p.head_dim,
+        sm, sl, so0, lane, sg, nsg
+    );
+}
+
+// Paged Causal Prefill SDPA (1 sequence of seq_len tokens): Grid = (n_heads, seq_len, 1), Threads = (256, 1, 1)
+kernel void sdpa_prefill_paged_causal(
+    const device half* q              [[buffer(0)]],
+    const device half* k_pool         [[buffer(1)]],
+    const device half* v_pool         [[buffer(2)]],
+    const device uint* block_table    [[buffer(3)]],
+    device half* out                  [[buffer(4)]],
+    constant PagedSdpaParams& p       [[buffer(5)]],
+    uint2 tgid                        [[threadgroup_position_in_grid]],
+    uint lane                         [[thread_index_in_simdgroup]],
+    uint sg                           [[simdgroup_index_in_threadgroup]],
+    uint nsg                          [[simdgroups_per_threadgroup]]
+) {
+    uint h = tgid.x;
+    uint t = tgid.y;
+    if (h >= p.n_heads || t >= p.batch_or_seq) return;
+    uint kv_h = h / (p.n_heads / p.n_kv_heads);
+    uint ctx_len = p.start_pos + t + 1u;
+
+    threadgroup float sm[8], sl[8];
+    threadgroup float4 so0[8 * 32];
+    sdpa_paged_single_query(
+        q + (t * p.n_heads + h) * p.head_dim,
+        k_pool,
+        v_pool,
+        block_table,
+        ctx_len,
+        kv_h,
+        p.n_kv_heads,
+        p.head_dim,
+        p.scale,
+        out + (t * p.n_heads + h) * p.head_dim,
+        sm, sl, so0, lane, sg, nsg
+    );
+}
+
