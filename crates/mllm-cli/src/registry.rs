@@ -211,7 +211,8 @@ pub fn find_in_hf_cache(repo_id: &str) -> Option<PathBuf> {
     None
 }
 
-/// Resolves a CLI model argument (local directory, alias, or `org/repo`) to a local model directory.
+/// Resolves a CLI model argument (local directory, GGUF file, Ollama/LM Studio name, alias,
+/// or `org/repo`) to a local model path.
 /// When `auto_pull` is true and the model is not cached locally, downloads it from HuggingFace Hub.
 pub fn resolve_model_path(
     spec: &str,
@@ -226,6 +227,11 @@ pub fn resolve_model_path(
                 .is_some_and(|e| e.eq_ignore_ascii_case("gguf")))
     {
         return Ok(as_path);
+    }
+
+    // Check Ollama / LM Studio local GGUF caches first (zero-download reuse!).
+    if let Some(found) = find_in_external_gguf_caches(spec) {
+        return Ok(found);
     }
 
     let repo_id = resolve_repo_id(spec).ok_or_else(|| {
@@ -553,11 +559,10 @@ fn dir_size_bytes(path: &Path) -> u64 {
     if let Ok(entries) = fs::read_dir(path) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.is_file() {
-                if let Ok(m) = fs::metadata(&p) {
+            if p.is_file()
+                && let Ok(m) = fs::metadata(&p) {
                     total += m.len();
                 }
-            }
         }
     }
     total
@@ -618,7 +623,166 @@ pub fn list_local_models() -> Vec<LocalModelInfo> {
         }
     }
 
+    // 3. Ollama local GGUF cache (~/.ollama/models or $OLLAMA_MODELS)
+    if let Some(ollama_root) = ollama_models_root() {
+        for m in discover_ollama_models_in(&ollama_root) {
+            seen.entry(m.repo_id.clone()).or_insert(m);
+        }
+    }
+
+    // 4. LM Studio local GGUF cache (~/.lmstudio/models & ~/.cache/lm-studio/models)
+    for lm_root in lmstudio_models_roots() {
+        for m in discover_lmstudio_models_in(&lm_root) {
+            seen.entry(m.repo_id.clone()).or_insert(m);
+        }
+    }
+
     seen.into_values().collect()
+}
+
+fn ollama_models_root() -> Option<PathBuf> {
+    if let Ok(env_dir) = std::env::var("OLLAMA_MODELS")
+        && !env_dir.trim().is_empty()
+    {
+        return Some(PathBuf::from(env_dir));
+    }
+    let home = std::env::var("HOME").ok()?;
+    let p = PathBuf::from(home).join(".ollama").join("models");
+    p.is_dir().then_some(p)
+}
+
+fn lmstudio_models_roots() -> Vec<PathBuf> {
+    let Ok(home) = std::env::var("HOME") else {
+        return Vec::new();
+    };
+    let h = PathBuf::from(home);
+    [
+        h.join(".lmstudio").join("models"),
+        h.join(".cache").join("lm-studio").join("models"),
+    ]
+    .into_iter()
+    .filter(|p| p.is_dir())
+    .collect()
+}
+
+fn discover_ollama_models_in(ollama_root: &Path) -> Vec<LocalModelInfo> {
+    let mut out = Vec::new();
+    let lib_dir = ollama_root
+        .join("manifests")
+        .join("registry.ollama.ai")
+        .join("library");
+    let blobs_dir = ollama_root.join("blobs");
+    let Ok(models) = fs::read_dir(&lib_dir) else {
+        return out;
+    };
+    for model_entry in models.flatten() {
+        let model_path = model_entry.path();
+        if !model_path.is_dir() {
+            continue;
+        }
+        let model_name = model_entry.file_name().to_string_lossy().to_string();
+        let Ok(tags) = fs::read_dir(&model_path) else {
+            continue;
+        };
+        for tag_entry in tags.flatten() {
+            let tag_path = tag_entry.path();
+            if !tag_path.is_file() {
+                continue;
+            }
+            let tag_name = tag_entry.file_name().to_string_lossy().to_string();
+            let Ok(text) = fs::read_to_string(&tag_path) else {
+                continue;
+            };
+            let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            let Some(layers) = manifest.get("layers").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for layer in layers {
+                let mt = layer.get("mediaType").and_then(|v| v.as_str()).unwrap_or("");
+                if mt == "application/vnd.ollama.image.model"
+                    && let Some(digest) = layer.get("digest").and_then(|v| v.as_str())
+                {
+                    let blob_name = digest.replace(':', "-");
+                    let blob_path = blobs_dir.join(blob_name);
+                    if blob_path.is_file() {
+                        let size = fs::metadata(&blob_path).map_or(0, |m| m.len());
+                        out.push(LocalModelInfo {
+                            repo_id: format!("ollama:{model_name}:{tag_name}"),
+                            aliases: vec![format!("{model_name}:{tag_name}")],
+                            source: "ollama",
+                            path: blob_path,
+                            total_bytes: size,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn scan_gguf_recursive(dir: &Path, depth: usize, out: &mut Vec<LocalModelInfo>) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            scan_gguf_recursive(&p, depth - 1, out);
+        } else if p.is_file()
+            && p.extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+        {
+            let stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("model")
+                .to_string();
+            let size = fs::metadata(&p).map_or(0, |m| m.len());
+            out.push(LocalModelInfo {
+                repo_id: format!("lmstudio:{stem}"),
+                aliases: vec![stem],
+                source: "lmstudio",
+                path: p,
+                total_bytes: size,
+            });
+        }
+    }
+}
+
+fn discover_lmstudio_models_in(lm_root: &Path) -> Vec<LocalModelInfo> {
+    let mut out = Vec::new();
+    scan_gguf_recursive(lm_root, 4, &mut out);
+    out
+}
+
+fn find_in_external_gguf_caches(spec: &str) -> Option<PathBuf> {
+    let needle = spec.trim();
+    if let Some(ollama_root) = ollama_models_root() {
+        for m in discover_ollama_models_in(&ollama_root) {
+            if m.repo_id.eq_ignore_ascii_case(needle)
+                || m.aliases.iter().any(|a| a.eq_ignore_ascii_case(needle))
+            {
+                return Some(m.path);
+            }
+        }
+    }
+    for lm_root in lmstudio_models_roots() {
+        for m in discover_lmstudio_models_in(&lm_root) {
+            if m.repo_id.eq_ignore_ascii_case(needle)
+                || m.aliases.iter().any(|a| a.eq_ignore_ascii_case(needle))
+            {
+                return Some(m.path);
+            }
+        }
+    }
+    None
 }
 
 /// Removes a cached model from `MLLM_HOME/models`.
@@ -692,5 +856,51 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_ollama_and_lmstudio_auto_discovery() {
+        let base = std::env::temp_dir().join(format!("mllm_ext_disc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        // 1. Fake Ollama layout
+        let ollama_root = base.join("ollama");
+        let manifest_dir = ollama_root
+            .join("manifests")
+            .join("registry.ollama.ai")
+            .join("library")
+            .join("qwen3");
+        let blobs_dir = ollama_root.join("blobs");
+        fs::create_dir_all(&manifest_dir).unwrap();
+        fs::create_dir_all(&blobs_dir).unwrap();
+        let blob_path = blobs_dir.join("sha256-deadbeef");
+        fs::write(&blob_path, b"GGUFdummy").unwrap();
+        fs::write(
+            manifest_dir.join("8b"),
+            r#"{"layers":[{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:deadbeef","size":9}]}"#,
+        )
+        .unwrap();
+
+        let ollama_models = discover_ollama_models_in(&ollama_root);
+        assert_eq!(ollama_models.len(), 1);
+        assert_eq!(ollama_models[0].repo_id, "ollama:qwen3:8b");
+        assert_eq!(ollama_models[0].source, "ollama");
+        assert_eq!(ollama_models[0].path, blob_path);
+        assert!(ollama_models[0].aliases.contains(&"qwen3:8b".to_string()));
+
+        // 2. Fake LM Studio layout
+        let lm_root = base.join("lmstudio");
+        let lm_model_dir = lm_root.join("Qwen").join("Qwen3-8B-GGUF");
+        fs::create_dir_all(&lm_model_dir).unwrap();
+        let gguf_path = lm_model_dir.join("Qwen3-8B-Q4_K_M.gguf");
+        fs::write(&gguf_path, b"GGUFdummy2").unwrap();
+
+        let lm_models = discover_lmstudio_models_in(&lm_root);
+        assert_eq!(lm_models.len(), 1);
+        assert_eq!(lm_models[0].repo_id, "lmstudio:Qwen3-8B-Q4_K_M");
+        assert_eq!(lm_models[0].source, "lmstudio");
+        assert_eq!(lm_models[0].path, gguf_path);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -111,7 +111,7 @@ impl<'a> MetalBatch<'a> {
         self.set_buf(selector, 2);
         self.set_buf(inv_freq, 3);
         self.set_bytes(&params, 4);
-        let tg_x = half_rot.min(64).max(1);
+        let tg_x = half_rot.clamp(1, 64);
         self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
             MTLSize {
                 width: half_rot.div_ceil(tg_x),
@@ -171,7 +171,7 @@ impl<'a> MetalBatch<'a> {
         self.set_buf(selector, 5);
         self.set_buf(inv_freq, 6);
         self.set_bytes(&params, 7);
-        let tg_x = head_dim.min(64).max(1);
+        let tg_x = head_dim.clamp(1, 64);
         self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
             MTLSize {
                 width: head_dim.div_ceil(tg_x),

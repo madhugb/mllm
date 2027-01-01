@@ -2973,7 +2973,7 @@ fn test_metal_vs_cpu_gguf_q8_0_q4_k_q6_k_parity() {
                     let ql0 = ql[ql_off + l];
                     let ql1 = ql[ql_off + l + 32];
                     let qhb = qh[qh_off + l];
-                    let q1 = ((ql0 & 0xF) | (((qhb >> 0) & 3) << 4)) as i32 - 32;
+                    let q1 = ((ql0 & 0xF) | ((qhb & 3) << 4)) as i32 - 32;
                     let q2 = ((ql1 & 0xF) | (((qhb >> 2) & 3) << 4)) as i32 - 32;
                     let q3 = ((ql0 >> 4)  | (((qhb >> 4) & 3) << 4)) as i32 - 32;
                     let q4 = ((ql1 >> 4)  | (((qhb >> 6) & 3) << 4)) as i32 - 32;

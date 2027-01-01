@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    name: Clippy & Unit Tests (macOS arm64)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Run Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run unit tests (CPU, model, FFI, CLI)
+        run: |
+          cargo test -p mllm-core --lib -- cpu_ops memory
+          cargo test -p mllm-model --lib
+          cargo test -p mllm-ffi --lib
+          cargo test -p mllm-cli --bin mllm

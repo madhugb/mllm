@@ -213,10 +213,11 @@ impl Tensor {
 
 /// MLX affine-quantized 2D matrix `[out_features, in_features]`.
 /// Packed weights are stored as `U32` with little-endian bit packing:
-///   - `bits = 4`: 8 weights per `u32`, `q = (word >> (i * 4)) & 0xF`
-///   - `bits = 5`: 32 weights per 5 `u32` words (little-endian bitstream)
-///   - `bits = 6`: 16 weights per 3 `u32` words (little-endian bitstream)
-///   - `bits = 8`: 4 weights per `u32`, `q = (word >> (i * 8)) & 0xFF`
+/// - `bits = 4`: 8 weights per `u32`, `q = (word >> (i * 4)) & 0xF`
+/// - `bits = 5`: 32 weights per 5 `u32` words (little-endian bitstream)
+/// - `bits = 6`: 16 weights per 3 `u32` words (little-endian bitstream)
+/// - `bits = 8`: 4 weights per `u32`, `q = (word >> (i * 8)) & 0xFF`
+///
 /// Dequantization: `w = q * scale + bias` per group of `group_size` input elements.
 #[derive(Clone)]
 pub struct QuantizedTensor {

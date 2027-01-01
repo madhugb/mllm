@@ -309,7 +309,7 @@ impl<S: PrefixSnapshot> PrefixCache<S> {
             })
             .collect();
         // Load most-recently-written snapshots first so LRU stays populated with fresh entries.
-        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files.sort_by_key(|b| std::cmp::Reverse(b.0));
 
         let mut loaded = 0usize;
         for (_, path) in files {

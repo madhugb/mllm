@@ -1753,11 +1753,10 @@ impl Qwen35MetalModel {
                 q4s.ensure_qsa_select(&self.ctx, seq_len * n_blocks, seq_len * (block_topk + 1))?;
             }
         }
-        if verify_mode {
-            if let Some(q4s) = self.scratch.q4.as_mut() {
+        if verify_mode
+            && let Some(q4s) = self.scratch.q4.as_mut() {
                 q4s.ensure_verify_scratch(&self.ctx, &self.config, seq_len.max(8))?;
             }
-        }
         // CPU/mmap N-gram PLE lookup (~5 us/tok) before GPU command buffer encoding
         if self.has_ple {
             let q4s = self.scratch.q4.as_mut().expect("q4 scratch missing");
@@ -1831,8 +1830,8 @@ impl Qwen35MetalModel {
         batch.barrier();
 
         // 1b. Optional multimodal vision feature splice at <|image_pad|> positions
-        if let Some((vis_embeds, dst_positions, count)) = vis_splice {
-            if count > 0 {
+        if let Some((vis_embeds, dst_positions, count)) = vis_splice
+            && count > 0 {
                 batch.encode_splice_vision_embeds(
                     &self.scratch.hidden,
                     vis_embeds,
@@ -1842,7 +1841,6 @@ impl Qwen35MetalModel {
                 );
                 batch.barrier();
             }
-        }
 
         let hc = self.config.hc_count.max(1);
         let hc_lowrank = self.config.hc_lowrank;
@@ -3072,13 +3070,12 @@ impl Qwen35MetalModel {
             Ok(Some(batch.commit_pipelined()))
         } else {
             batch.commit_and_wait();
-            if is_qwen4 && self.mtp.is_some() && !verify_mode {
-                if let (Some(q4s), Some(lth)) = (self.scratch.q4.as_ref(), state.last_trunk_hyper.as_mut()) {
+            if is_qwen4 && self.mtp.is_some() && !verify_mode
+                && let (Some(q4s), Some(lth)) = (self.scratch.q4.as_ref(), state.last_trunk_hyper.as_mut()) {
                     let row_bytes = hc * h * 2;
                     lth.copy_from_offset(&q4s.hyper, (seq_len - 1) * row_bytes, row_bytes);
                     state.has_last_trunk_hyper = true;
                 }
-            }
             Ok(None)
         }
     }
@@ -3965,8 +3962,8 @@ impl Qwen35MetalModel {
         let raw_tok = if vis_ref.is_none() {
             self.prefill_chunked(suffix, state, use_mtp, true, greedy)?
         } else {
-            let tok = self.forward_step(suffix, suffix_position_ids, vis_ref, state, greedy)?;
-            tok
+            
+            self.forward_step(suffix, suffix_position_ids, vis_ref, state, greedy)?
         };
         let mut next_tok_opt = if greedy {
             Some(raw_tok)
@@ -4007,8 +4004,8 @@ impl Qwen35MetalModel {
             let row_bytes = hc_dim * 2;
             let vocab = self.config.vocab_size;
 
-            if let Some(first_tok) = next_tok_opt {
-                if generated < max_new_tokens && !eos_ids.contains(&first_tok) {
+            if let Some(first_tok) = next_tok_opt
+                && generated < max_new_tokens && !eos_ids.contains(&first_tok) {
                     let mut keep_going = on_token(first_tok);
                     generated += 1;
 
@@ -4096,8 +4093,8 @@ impl Qwen35MetalModel {
 
                         // Save per-token PLE history snapshots before verify_toks advances ple_prev_tokens
                         let mut saved_ple_prev: Vec<Vec<u32>> = Vec::new();
-                        if self.has_ple {
-                            if let Some(slot) = state.linear_state.iter().flatten().find(|s| s.ple_conv_state.is_some()) {
+                        if self.has_ple
+                            && let Some(slot) = state.linear_state.iter().flatten().find(|s| s.ple_conv_state.is_some()) {
                                 let hist_len = slot.ple_prev_tokens.len();
                                 let mut full_hist = Vec::with_capacity(hist_len + verify_len);
                                 full_hist.extend_from_slice(&slot.ple_prev_tokens);
@@ -4106,7 +4103,6 @@ impl Qwen35MetalModel {
                                     saved_ple_prev.push(full_hist[idx + 1..idx + 1 + hist_len].to_vec());
                                 }
                             }
-                        }
 
                         // 2. Single batched Target Verification pass (`seq_len = k + 1`)
                         let use_gpu_verify_argmax = greedy && (2..=4).contains(&verify_len);
@@ -4292,7 +4288,6 @@ impl Qwen35MetalModel {
                         );
                     }
                 }
-            }
         } else if greedy && !self.has_ple {
             let next_tok = next_tok_opt.unwrap();
             // Zero-bubble double-buffered async GPU pipelined decode!

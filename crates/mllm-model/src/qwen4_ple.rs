@@ -94,7 +94,7 @@ impl NGramPleTable {
         let ngram_size = cfg.ngram_size;
         let heads_per_ngram = cfg.heads_per_ngram;
         let ngram_heads = ngram_size.saturating_sub(1) * heads_per_ngram;
-        if ngram_heads == 0 || cfg.ple_embed_dim % ngram_heads != 0 {
+        if ngram_heads == 0 || !cfg.ple_embed_dim.is_multiple_of(ngram_heads) {
             return Err(ModelError::InvalidConfig(format!(
                 "invalid Qwen4 PLE config: ngram_size={ngram_size}, heads_per_ngram={heads_per_ngram}, ple_embed_dim={}",
                 cfg.ple_embed_dim
@@ -229,11 +229,10 @@ impl NGramPleTable {
                     handles.push(s.spawn(move || lookup_chunk(t_start, dst_chunk)));
                 }
                 for h in handles {
-                    if let Ok(Err(e)) = h.join() {
-                        if first_err.is_none() {
+                    if let Ok(Err(e)) = h.join()
+                        && first_err.is_none() {
                             first_err = Some(e);
                         }
-                    }
                 }
             });
             if let Some(e) = first_err {

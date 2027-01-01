@@ -974,7 +974,7 @@ impl MetalContext {
                             && data_base < mmap.len()
                         {
                             let payload_len = mmap.len() - data_base;
-                            let max_buf = self.device.maxBufferLength() as usize;
+                            let max_buf = self.device.maxBufferLength();
                             if payload_len > 0 && payload_len <= max_buf {
                                 let aligned_key = (mmap.as_ptr() as usize).wrapping_add(1);
                                 let shard_buf = if let Some(existing) = shard_cache.get(&aligned_key) {
@@ -1094,7 +1094,7 @@ impl MetalContext {
         }
         const MADV_SEQUENTIAL: i32 = 2;
 
-        let max_buf = self.device.maxBufferLength() as usize;
+        let max_buf = self.device.maxBufferLength();
         struct CopyJob<'a> {
             aligned_key: usize,
             src: &'a [u8],

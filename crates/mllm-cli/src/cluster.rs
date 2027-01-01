@@ -100,7 +100,7 @@ fn u16_slice_as_bytes(s: &[u16]) -> &[u8] {
 
 fn bytes_to_u16_vec(b: &[u8]) -> Vec<u16> {
     let mut out = Vec::with_capacity(b.len() / 2);
-    for chunk in b.chunks_exact(2) {
+    for chunk in b.as_chunks::<2>().0 {
         out.push(u16::from_le_bytes([chunk[0], chunk[1]]));
     }
     out
@@ -112,7 +112,7 @@ fn f32_slice_as_bytes(s: &[f32]) -> &[u8] {
 
 fn bytes_to_f32_vec(b: &[u8]) -> Vec<f32> {
     let mut out = Vec::with_capacity(b.len() / 4);
-    for chunk in b.chunks_exact(4) {
+    for chunk in b.as_chunks::<4>().0 {
         out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
     }
     out

@@ -424,7 +424,7 @@ pub(crate) fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
 }
 
 fn load_server_model(
-    model_dir: &PathBuf,
+    model_dir: &std::path::Path,
     draft_dir: Option<&PathBuf>,
     ngram: bool,
     draft_k: usize,

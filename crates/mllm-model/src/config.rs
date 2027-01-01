@@ -404,16 +404,14 @@ impl ModelConfig {
             if let Some(mt) = raw.get("model_type").and_then(|v| v.as_str()) {
                 inner.model_type = mt.to_string();
             }
-            if let Some(q) = raw.get("quantization").or_else(|| raw.get("quantization_config")) {
-                if inner.quantization.is_none() {
+            if let Some(q) = raw.get("quantization").or_else(|| raw.get("quantization_config"))
+                && inner.quantization.is_none() {
                     inner.quantization = serde_json::from_value(q.clone()).ok();
                 }
-            }
-            if let Some(eos) = raw.get("eos_token_id") {
-                if let Ok(parsed_eos) = serde_json::from_value::<EosTokenId>(eos.clone()) {
+            if let Some(eos) = raw.get("eos_token_id")
+                && let Ok(parsed_eos) = serde_json::from_value::<EosTokenId>(eos.clone()) {
                     inner.eos_token_id = Some(parsed_eos);
                 }
-            }
             if let Some(tie) = raw.get("tie_word_embeddings").and_then(|v| v.as_bool()) {
                 inner.tie_word_embeddings = tie;
             }
@@ -467,11 +465,10 @@ impl ModelConfig {
         }
 
         let pp_path = model_dir.join("preprocessor_config.json");
-        if pp_path.exists() {
-            if let Ok(pp_text) = fs::read_to_string(&pp_path) {
+        if pp_path.exists()
+            && let Ok(pp_text) = fs::read_to_string(&pp_path) {
                 cfg.preprocessor = serde_json::from_str(&pp_text).ok();
             }
-        }
 
         if cfg.hidden_size == 0 || cfg.num_hidden_layers == 0 || cfg.num_attention_heads == 0 {
             return Err(ModelError::InvalidConfig(
@@ -509,7 +506,7 @@ impl ModelConfig {
         if let Some(lt) = self.layer_types.get(layer_idx) {
             lt == "sliding_attention"
         } else {
-            (layer_idx + 1) % 6 != 0
+            !(layer_idx + 1).is_multiple_of(6)
         }
     }
 
@@ -566,7 +563,7 @@ impl ModelConfig {
         if let Some(lt) = self.layer_types.get(layer_idx) {
             lt == "linear_attention"
         } else if self.is_qwen3_5() || self.is_qwen4() {
-            (layer_idx + 1) % self.full_attention_interval.max(1) != 0
+            !(layer_idx + 1).is_multiple_of(self.full_attention_interval.max(1))
         } else {
             false
         }
@@ -582,11 +579,10 @@ impl ModelConfig {
     }
 
     pub fn mrope_section(&self) -> [usize; 3] {
-        if let Some(rp) = &self.rope_parameters {
-            if rp.mrope_section.len() >= 3 {
+        if let Some(rp) = &self.rope_parameters
+            && rp.mrope_section.len() >= 3 {
                 return [rp.mrope_section[0], rp.mrope_section[1], rp.mrope_section[2]];
             }
-        }
         [11, 11, 10]
     }
 

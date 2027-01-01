@@ -1869,15 +1869,14 @@ impl Gemma4MetalModel {
                 // Fused LM-Head + Argmax wrote winning token directly!
             } else {
                 batch.encode_linear_f32out(&self.scratch.normed, 1, head, None, &self.scratch.logits);
-                if let Some(cap) = self.config.final_logit_softcapping {
-                    if cap > 0.0 && !run_gpu_argmax {
+                if let Some(cap) = self.config.final_logit_softcapping
+                    && cap > 0.0 && !run_gpu_argmax {
                         batch.encode_logit_softcap_f32_inplace(
                             &self.scratch.logits,
                             self.config.vocab_size,
                             cap,
                         );
                     }
-                }
                 if run_gpu_argmax {
                     batch.encode_argmax_at_offset(
                         &self.scratch.logits,

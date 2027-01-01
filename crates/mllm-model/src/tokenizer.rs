@@ -94,7 +94,7 @@ impl BpeTokenizer {
         }
 
         // Longest literals first so e.g. `<|im_start|>` matches before shorter prefixes.
-        added_literals.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        added_literals.sort_by_key(|b| std::cmp::Reverse(b.0.len()));
 
         let mut id_to_token = vec![String::new(); max_id + 1];
         for (tok, &id) in &vocab {
@@ -618,7 +618,7 @@ fn build_gpt2_byte_maps() -> ([char; 256], HashMap<char, u8>) {
 
     let mut byte_to_char = ['\0'; 256];
     let mut char_to_byte = HashMap::with_capacity(256);
-    for (b, c) in bs.into_iter().zip(cs.into_iter()) {
+    for (b, c) in bs.into_iter().zip(cs) {
         let ch = char::from_u32(c).unwrap();
         byte_to_char[b as usize] = ch;
         char_to_byte.insert(ch, b);

@@ -70,6 +70,24 @@ enum CliDevice {
     Metal,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+enum CliKvQuant {
+    F16,
+    Q8,
+    Q4,
+}
+
+#[cfg(target_os = "macos")]
+impl From<CliKvQuant> for mllm_core::metal::KvQuantMode {
+    fn from(v: CliKvQuant) -> Self {
+        match v {
+            CliKvQuant::F16 => Self::F16,
+            CliKvQuant::Q8 => Self::Q8,
+            CliKvQuant::Q4 => Self::Q4,
+        }
+    }
+}
+
 fn default_device() -> CliDevice {
     #[cfg(target_os = "macos")]
     {
@@ -175,9 +193,43 @@ enum Commands {
         #[arg(long, value_delimiter = ',')]
         peers: Vec<String>,
 
+        /// KV cache precision (`f16`, `q8` ~1.88x smaller, `q4` ~3.20x smaller)
+        #[arg(long, value_enum, default_value_t = CliKvQuant::F16)]
+        kv_cache: CliKvQuant,
+
         /// Execution device (defaults to metal on macOS)
         #[arg(long, value_enum, default_value_t = default_device())]
         device: CliDevice,
+    },
+
+    /// Interactive multi-turn terminal chat with live prefix caching (Metal)
+    Chat {
+        /// Local model directory, GGUF file, Ollama/LM Studio name, alias, or HuggingFace `org/repo`
+        model: String,
+
+        /// Optional system prompt
+        #[arg(short, long)]
+        system: Option<String>,
+
+        /// Maximum new tokens per assistant reply
+        #[arg(short = 'n', long, default_value_t = 512)]
+        max_tokens: usize,
+
+        /// Sampling temperature (0.0 = greedy deterministic decoding)
+        #[arg(short, long, default_value_t = 0.7)]
+        temperature: f32,
+
+        /// Top-P nucleus sampling threshold
+        #[arg(long, default_value_t = 0.9)]
+        top_p: f32,
+
+        /// KV cache precision (`f16`, `q8` ~1.88x smaller, `q4` ~3.20x smaller)
+        #[arg(long, value_enum, default_value_t = CliKvQuant::F16)]
+        kv_cache: CliKvQuant,
+
+        /// Maximum conversation context length in tokens
+        #[arg(long, default_value_t = 8192)]
+        max_context: usize,
     },
 
     /// Start a secondary Mac cluster worker node (Bonjour `_mllm-worker._tcp` + TCP pipeline)
@@ -259,6 +311,10 @@ enum Commands {
         /// Number of speculative draft tokens per step
         #[arg(long, default_value_t = 5)]
         draft_k: usize,
+
+        /// KV cache precision (`f16`, `q8` ~1.88x smaller, `q4` ~3.20x smaller)
+        #[arg(long, value_enum, default_value_t = CliKvQuant::F16)]
+        kv_cache: CliKvQuant,
 
         /// Execution device (defaults to metal on macOS)
         #[arg(long, value_enum, default_value_t = default_device())]
@@ -363,6 +419,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             draft_k,
             cluster: use_cluster,
             peers,
+            kv_cache,
             device,
         } => {
             let model_dir = registry::resolve_model_path(&model, true)?;
@@ -674,6 +731,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                             );
                         }
                     } else if let MetalModel::Dense(mut model) = loaded {
+                        model.set_kv_quant(kv_cache.into());
                         let mut draft_model = if let Some(dd) = &draft {
                             Some(MetalTransformerModel::load_from_dir(dd)?)
                         } else {
@@ -832,6 +890,146 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
+        Commands::Chat {
+            model,
+            system,
+            max_tokens,
+            temperature,
+            top_p,
+            kv_cache,
+            max_context,
+        } => {
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (model, system, max_tokens, temperature, top_p, kv_cache, max_context);
+                return Err("`mllm chat` requires macOS Metal".into());
+            }
+            #[cfg(target_os = "macos")]
+            {
+                use std::io::BufRead;
+                let model_dir = registry::resolve_model_path(&model, true)?;
+                let t0 = Instant::now();
+                let tokenizer = BpeTokenizer::from_dir(&model_dir)?;
+                let mut m = MetalTransformerModel::load_from_dir(&model_dir)?;
+                m.set_kv_quant(kv_cache.into());
+                let eos_ids = collect_eos_ids(&m.config, &tokenizer);
+                let mut kv = m.create_kv_cache(max_context)?;
+                let mut history: Vec<(String, String)> = Vec::new();
+                if let Some(sys) = system {
+                    history.push(("system".to_owned(), sys));
+                }
+                let mut cached_tokens: Vec<u32> = Vec::new();
+
+                eprintln!(
+                    "[mllm chat] loaded {} on {} ({:.1} MB weights | KV: {:?} {:.1} MB for {} ctx) in {:.1} ms",
+                    m.config.model_type,
+                    m.device_name(),
+                    m.active_weight_bytes() as f64 / (1024.0 * 1024.0),
+                    kv.kv_quant(),
+                    kv.total_bytes() as f64 / (1024.0 * 1024.0),
+                    max_context,
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+                eprintln!("[mllm chat] commands: /clear, /stats, /quit");
+
+                let stdin = io::stdin();
+                let mut lines = stdin.lock().lines();
+                let mut turn = 0u64;
+                loop {
+                    eprint!("\n> ");
+                    let _ = io::stderr().flush();
+                    let Some(line) = lines.next() else { break };
+                    let input = line?.trim().to_owned();
+                    if input.is_empty() {
+                        continue;
+                    }
+                    match input.as_str() {
+                        "/quit" | "/exit" => break,
+                        "/clear" => {
+                            history.retain(|(r, _)| r == "system");
+                            kv.reset();
+                            cached_tokens.clear();
+                            eprintln!("[mllm chat] conversation cleared.");
+                            continue;
+                        }
+                        "/stats" => {
+                            eprintln!(
+                                "[mllm chat] kv_len={}/{} | kv_mode={:?} ({:.1} MB) | turns={}",
+                                kv.seq_len(),
+                                kv.max_seq_len(),
+                                kv.kv_quant(),
+                                kv.total_bytes() as f64 / (1024.0 * 1024.0),
+                                turn
+                            );
+                            continue;
+                        }
+                        _ => {}
+                    }
+
+                    history.push(("user".to_owned(), input));
+                    let msg_refs: Vec<(&str, &str)> = history
+                        .iter()
+                        .map(|(r, c)| (r.as_str(), c.as_str()))
+                        .collect();
+                    let prompt_str = tokenizer.format_messages(&m.config.model_type, &msg_refs);
+                    let prompt_tokens = tokenizer.encode(&prompt_str);
+                    if prompt_tokens.len() + 4 >= max_context {
+                        eprintln!("[mllm chat] context limit reached ({max_context}); run /clear.");
+                        history.pop();
+                        continue;
+                    }
+
+                    let mut stdout = io::stdout().lock();
+                    let mut decoder = StreamDecoder::new(&tokenizer, true);
+                    let mut reply_text = String::new();
+                    let (info, new_state_tokens) = m.generate_tokens_with_kv_state(
+                        &prompt_tokens,
+                        max_tokens,
+                        temperature,
+                        top_p,
+                        42 + turn,
+                        &eos_ids,
+                        &mut kv,
+                        &cached_tokens,
+                        None,
+                        |tok| {
+                            let piece = decoder.push(tok);
+                            if !piece.is_empty() {
+                                reply_text.push_str(&piece);
+                                let _ = write!(stdout, "{piece}");
+                                let _ = stdout.flush();
+                            }
+                            true
+                        },
+                    )?;
+                    let tail = decoder.flush();
+                    if !tail.is_empty() {
+                        reply_text.push_str(&tail);
+                        let _ = write!(stdout, "{tail}");
+                    }
+                    let _ = writeln!(stdout);
+                    let _ = stdout.flush();
+
+                    cached_tokens = new_state_tokens;
+                    history.push(("assistant".to_owned(), reply_text));
+                    turn += 1;
+                    let hit_pct = if info.prompt_tokens > 0 {
+                        100.0 * (info.cached_tokens as f64) / (info.prompt_tokens as f64)
+                    } else {
+                        0.0
+                    };
+                    eprintln!(
+                        "[turn {turn}] prompt={} (cached {} [{:.1}%]) | gen={} in {:.2}s ({:.1} tok/s)",
+                        info.prompt_tokens,
+                        info.cached_tokens,
+                        hit_pct,
+                        info.completion_tokens,
+                        info.decode_ms / 1000.0,
+                        info.decode_tok_per_sec,
+                    );
+                }
+            }
+        }
         Commands::Worker { port } => {
             #[cfg(not(target_os = "macos"))]
             {
@@ -907,6 +1105,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             draft,
             ngram,
             draft_k,
+            kv_cache,
             device,
         } => {
             let model_dir = registry::resolve_model_path(&model, true)?;
@@ -987,6 +1186,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                             info.effective_bandwidth_gbps
                         );
                     } else if let MetalModel::Dense(mut model) = loaded {
+                        model.set_kv_quant(kv_cache.into());
                         let mut draft_model = if let Some(dd) = &draft {
                             Some(MetalTransformerModel::load_from_dir(dd)?)
                         } else {

@@ -394,15 +394,15 @@ impl GgufStore {
         let bytes = self.tensor_bytes(name)?;
         match info.gguf_type {
             GgufType::F32 => Ok(bytes
-                .chunks_exact(4)
+                .as_chunks::<4>().0.iter()
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect()),
             GgufType::F16 => Ok(bytes
-                .chunks_exact(2)
+                .as_chunks::<2>().0.iter()
                 .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
                 .collect()),
             GgufType::BF16 => Ok(bytes
-                .chunks_exact(2)
+                .as_chunks::<2>().0.iter()
                 .map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32())
                 .collect()),
             other => Err(ModelError::InvalidSafetensors(format!(

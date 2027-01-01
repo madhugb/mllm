@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -35,6 +35,14 @@ objc2-foundation = "0.3.2"
 dispatch2 = "0.3.1"
 mllm-core = { path = "crates/mllm-core" }
 mllm-model = { path = "crates/mllm-model" }
+
+[workspace.lints.clippy]
+too_many_arguments = "allow"
+type_complexity = "allow"
+needless_range_loop = "allow"
+large_enum_variant = "allow"
+not_unsafe_ptr_arg_deref = "allow"
+unnecessary_unwrap = "allow"
 
 [profile.release]
 opt-level = 3

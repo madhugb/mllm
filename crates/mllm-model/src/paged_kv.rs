@@ -154,14 +154,13 @@ impl RadixBlockAllocator {
             )));
         };
 
-        if let Some(old_hash) = self.blocks[bid as usize].prefix_hash.take() {
-            if let Some(cands) = self.radix_map.get_mut(&old_hash) {
+        if let Some(old_hash) = self.blocks[bid as usize].prefix_hash.take()
+            && let Some(cands) = self.radix_map.get_mut(&old_hash) {
                 cands.retain(|&x| x != bid);
                 if cands.is_empty() {
                     self.radix_map.remove(&old_hash);
                 }
             }
-        }
         let meta = &mut self.blocks[bid as usize];
         meta.ref_count = 1;
         meta.last_used_tick = tick;

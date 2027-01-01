@@ -48,7 +48,7 @@ impl<'a> MetalBatch<'a> {
         start_pos: usize,
         seq_len: usize,
     ) {
-        assert!(head_dim % 32 == 0, "kv_quantize_q8 requires head_dim % 32 == 0");
+        assert!(head_dim.is_multiple_of(32), "kv_quantize_q8 requires head_dim % 32 == 0");
         let pipe = self.ctx.lazy_pso("kv_quantize_q8_0");
         let params = KvQuantParams {
             n_kv_heads: n_kv_heads as u32,
@@ -88,7 +88,7 @@ impl<'a> MetalBatch<'a> {
         start_pos: usize,
         seq_len: usize,
     ) {
-        assert!(head_dim % 32 == 0, "kv_dequantize_q8 requires head_dim % 32 == 0");
+        assert!(head_dim.is_multiple_of(32), "kv_dequantize_q8 requires head_dim % 32 == 0");
         let pipe = self.ctx.lazy_pso("kv_dequantize_q8_0");
         let params = KvQuantParams {
             n_kv_heads: n_kv_heads as u32,
@@ -129,7 +129,7 @@ impl<'a> MetalBatch<'a> {
         start_pos: usize,
         seq_len: usize,
     ) {
-        assert!(head_dim % 32 == 0, "kv_quantize_q4 requires head_dim % 32 == 0");
+        assert!(head_dim.is_multiple_of(32), "kv_quantize_q4 requires head_dim % 32 == 0");
         let pipe = self.ctx.lazy_pso("kv_quantize_q4_0");
         let params = KvQuantParams {
             n_kv_heads: n_kv_heads as u32,
@@ -171,7 +171,7 @@ impl<'a> MetalBatch<'a> {
         start_pos: usize,
         seq_len: usize,
     ) {
-        assert!(head_dim % 32 == 0, "kv_dequantize_q4 requires head_dim % 32 == 0");
+        assert!(head_dim.is_multiple_of(32), "kv_dequantize_q4 requires head_dim % 32 == 0");
         let pipe = self.ctx.lazy_pso("kv_dequantize_q4_0");
         let params = KvQuantParams {
             n_kv_heads: n_kv_heads as u32,
@@ -215,7 +215,7 @@ impl<'a> MetalBatch<'a> {
         start_pos: usize,
         max_seq_len: usize,
     ) {
-        assert!(head_dim % 32 == 0 && head_dim <= 512);
+        assert!(head_dim.is_multiple_of(32) && head_dim <= 512);
         let pipe = self.ctx.lazy_pso("sdpa_decode_kv_q8_0");
         let params = SdpaKvQuantParams {
             n_heads: n_heads as u32,
@@ -264,7 +264,7 @@ impl<'a> MetalBatch<'a> {
         start_pos: usize,
         max_seq_len: usize,
     ) {
-        assert!(head_dim % 32 == 0 && head_dim <= 512);
+        assert!(head_dim.is_multiple_of(32) && head_dim <= 512);
         let pipe = self.ctx.lazy_pso("sdpa_decode_kv_q4_0");
         let params = SdpaKvQuantParams {
             n_heads: n_heads as u32,

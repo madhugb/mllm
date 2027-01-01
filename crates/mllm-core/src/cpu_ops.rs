@@ -592,7 +592,7 @@ mod tests {
         let words_per_row = in_features / 8;
         let mut packed = Vec::with_capacity(out_features * words_per_row);
         for row in rows {
-            for chunk in row.chunks_exact(8) {
+            for chunk in row.as_chunks::<8>().0 {
                 let mut w = 0u32;
                 for (i, &q) in chunk.iter().enumerate() {
                     w |= (q & 0xF) << (i * 4);

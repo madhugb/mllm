@@ -14,10 +14,10 @@ pub use buffer::{
 };
 pub use context::{InFlightCmd, MetalContext};
 
-pub(self) const METALLIB_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mllm.metallib"));
+ const METALLIB_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mllm.metallib"));
 
 /// Default Apple Silicon buffer options: unified memory shared between CPU & GPU,
 /// with automatic driver hazard tracking disabled (we place explicit memory barriers).
-pub(self) const SHARED_UNTRACKED: MTLResourceOptions = MTLResourceOptions(
+ const SHARED_UNTRACKED: MTLResourceOptions = MTLResourceOptions(
     MTLResourceOptions::StorageModeShared.0 | MTLResourceOptions::HazardTrackingModeUntracked.0,
 );

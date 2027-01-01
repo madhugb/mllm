@@ -192,7 +192,7 @@ impl<'a> MetalBatch<'a> {
         self.set_buf(cos_tbl, 1);
         self.set_buf(sin_tbl, 2);
         self.set_bytes(&params, 3);
-        let tg_x = half_d.min(64).max(1);
+        let tg_x = half_d.clamp(1, 64);
         self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
             MTLSize {
                 width: half_d.div_ceil(tg_x),

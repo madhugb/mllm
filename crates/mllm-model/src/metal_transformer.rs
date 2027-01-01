@@ -44,17 +44,40 @@ struct MetalLayer {
     packed: Option<PackedLayerDecode>,
 }
 
+enum MetalLayerKvQuant {
+    Q8 {
+        k_q: MetalBuffer,      // i8 [n_kv_heads, max_seq_len, head_dim]
+        k_scales: MetalBuffer, // f16 [n_kv_heads, max_seq_len, head_dim/32]
+        v_q: MetalBuffer,
+        v_scales: MetalBuffer,
+    },
+    Q4 {
+        k_q: MetalBuffer,      // u8 [n_kv_heads, max_seq_len, head_dim/2]
+        k_scales: MetalBuffer, // f16 [n_kv_heads, max_seq_len, head_dim/32]
+        k_biases: MetalBuffer, // f16 [n_kv_heads, max_seq_len, head_dim/32]
+        v_q: MetalBuffer,
+        v_scales: MetalBuffer,
+        v_biases: MetalBuffer,
+    },
+}
+
 struct MetalLayerKv {
-    k: MetalBuffer, // F16 [n_kv_heads, max_seq_len, head_dim]
+    k: MetalBuffer, // F16 [n_kv_heads, max_seq_len, head_dim] (empty dummy when quant != F16)
     v: MetalBuffer, // F16 [n_kv_heads, max_seq_len, head_dim]
+    quant: Option<MetalLayerKvQuant>,
 }
 
 pub struct MetalKvCache {
     layers: Vec<MetalLayerKv>,
+    /// Shared single-layer F16 staging buffers used when `kv_quant != F16`.
+    staging_k: Option<MetalBuffer>,
+    staging_v: Option<MetalBuffer>,
+    kv_quant: mllm_core::metal::KvQuantMode,
     n_kv_heads: usize,
     max_seq_len: usize,
     head_dim: usize,
     seq_len: usize,
+    total_bytes: usize,
 }
 
 impl MetalKvCache {
@@ -65,21 +88,143 @@ impl MetalKvCache {
         max_seq_len: usize,
         head_dim: usize,
     ) -> Result<Self> {
-        let elems_per_layer = n_kv_heads * max_seq_len * head_dim;
-        let mut layers = Vec::with_capacity(n_layers);
-        for _ in 0..n_layers {
-            layers.push(MetalLayerKv {
-                k: ctx.alloc_f16(elems_per_layer)?,
-                v: ctx.alloc_f16(elems_per_layer)?,
-            });
-        }
-        Ok(Self {
-            layers,
+        Self::new_with_quant(
+            ctx,
+            n_layers,
             n_kv_heads,
             max_seq_len,
             head_dim,
-            seq_len: 0,
-        })
+            mllm_core::metal::KvQuantMode::F16,
+        )
+    }
+
+    pub fn new_with_quant(
+        ctx: &MetalContext,
+        n_layers: usize,
+        n_kv_heads: usize,
+        max_seq_len: usize,
+        head_dim: usize,
+        kv_quant: mllm_core::metal::KvQuantMode,
+    ) -> Result<Self> {
+        let effective_quant = if head_dim.is_multiple_of(32) && head_dim <= 512 {
+            kv_quant
+        } else {
+            mllm_core::metal::KvQuantMode::F16
+        };
+        let elems_per_layer = n_kv_heads * max_seq_len * head_dim;
+        let groups_per_layer = n_kv_heads * max_seq_len * (head_dim / 32).max(1);
+        let mut layers = Vec::with_capacity(n_layers);
+        let mut total_bytes = 0usize;
+
+        match effective_quant {
+            mllm_core::metal::KvQuantMode::F16 => {
+                for _ in 0..n_layers {
+                    let k = ctx.alloc_f16(elems_per_layer)?;
+                    let v = ctx.alloc_f16(elems_per_layer)?;
+                    total_bytes += k.byte_len() + v.byte_len();
+                    layers.push(MetalLayerKv { k, v, quant: None });
+                }
+                Ok(Self {
+                    layers,
+                    staging_k: None,
+                    staging_v: None,
+                    kv_quant: effective_quant,
+                    n_kv_heads,
+                    max_seq_len,
+                    head_dim,
+                    seq_len: 0,
+                    total_bytes,
+                })
+            }
+            mllm_core::metal::KvQuantMode::Q8 => {
+                let staging_k = ctx.alloc_f16(elems_per_layer)?;
+                let staging_v = ctx.alloc_f16(elems_per_layer)?;
+                total_bytes += staging_k.byte_len() + staging_v.byte_len();
+                for _ in 0..n_layers {
+                    let k_q = ctx.alloc_bytes(elems_per_layer)?;
+                    let k_scales = ctx.alloc_f16(groups_per_layer)?;
+                    let v_q = ctx.alloc_bytes(elems_per_layer)?;
+                    let v_scales = ctx.alloc_f16(groups_per_layer)?;
+                    total_bytes += k_q.byte_len()
+                        + k_scales.byte_len()
+                        + v_q.byte_len()
+                        + v_scales.byte_len();
+                    layers.push(MetalLayerKv {
+                        k: ctx.alloc_bytes(4)?,
+                        v: ctx.alloc_bytes(4)?,
+                        quant: Some(MetalLayerKvQuant::Q8 {
+                            k_q,
+                            k_scales,
+                            v_q,
+                            v_scales,
+                        }),
+                    });
+                }
+                Ok(Self {
+                    layers,
+                    staging_k: Some(staging_k),
+                    staging_v: Some(staging_v),
+                    kv_quant: effective_quant,
+                    n_kv_heads,
+                    max_seq_len,
+                    head_dim,
+                    seq_len: 0,
+                    total_bytes,
+                })
+            }
+            mllm_core::metal::KvQuantMode::Q4 => {
+                let staging_k = ctx.alloc_f16(elems_per_layer)?;
+                let staging_v = ctx.alloc_f16(elems_per_layer)?;
+                total_bytes += staging_k.byte_len() + staging_v.byte_len();
+                for _ in 0..n_layers {
+                    let k_q = ctx.alloc_bytes(elems_per_layer / 2)?;
+                    let k_scales = ctx.alloc_f16(groups_per_layer)?;
+                    let k_biases = ctx.alloc_f16(groups_per_layer)?;
+                    let v_q = ctx.alloc_bytes(elems_per_layer / 2)?;
+                    let v_scales = ctx.alloc_f16(groups_per_layer)?;
+                    let v_biases = ctx.alloc_f16(groups_per_layer)?;
+                    total_bytes += k_q.byte_len()
+                        + k_scales.byte_len()
+                        + k_biases.byte_len()
+                        + v_q.byte_len()
+                        + v_scales.byte_len()
+                        + v_biases.byte_len();
+                    layers.push(MetalLayerKv {
+                        k: ctx.alloc_bytes(4)?,
+                        v: ctx.alloc_bytes(4)?,
+                        quant: Some(MetalLayerKvQuant::Q4 {
+                            k_q,
+                            k_scales,
+                            k_biases,
+                            v_q,
+                            v_scales,
+                            v_biases,
+                        }),
+                    });
+                }
+                Ok(Self {
+                    layers,
+                    staging_k: Some(staging_k),
+                    staging_v: Some(staging_v),
+                    kv_quant: effective_quant,
+                    n_kv_heads,
+                    max_seq_len,
+                    head_dim,
+                    seq_len: 0,
+                    total_bytes,
+                })
+            }
+        }
+    }
+
+    #[inline]
+    pub fn kv_quant(&self) -> mllm_core::metal::KvQuantMode {
+        self.kv_quant
+    }
+
+    #[inline]
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
     }
 
     #[inline]
@@ -101,13 +246,28 @@ impl MetalKvCache {
         self.seq_len = new_seq_len.min(self.seq_len);
     }
 
-    /// Bytes read from F16 KV cache per decode token at sequence length `pos`.
+    /// Bytes read from KV cache per decode token at sequence length `pos`.
     pub fn bytes_per_decode_step(&self, pos: usize) -> usize {
-        self.layers.len() * 2 * self.n_kv_heads * pos * self.head_dim * 2
+        let f16_bytes = self.layers.len() * 2 * self.n_kv_heads * pos * self.head_dim * 2;
+        match self.kv_quant {
+            mllm_core::metal::KvQuantMode::F16 => f16_bytes,
+            mllm_core::metal::KvQuantMode::Q8 => f16_bytes * 17 / 32,
+            mllm_core::metal::KvQuantMode::Q4 => f16_bytes * 10 / 32,
+        }
     }
 
     /// Captures a compact packed KV snapshot of the current `0..self.seq_len` prefix.
+    /// Returns an empty snapshot when using quantized KV (`Q8`/`Q4`), as quantized
+    /// caches are already compact in-place and reuse live KV prefixes directly.
     pub fn snapshot(&self) -> DenseKvSnapshot {
+        if self.kv_quant != mllm_core::metal::KvQuantMode::F16 {
+            return DenseKvSnapshot {
+                layers: Vec::new(),
+                seq_len: 0,
+                n_kv_heads: self.n_kv_heads,
+                head_dim: self.head_dim,
+            };
+        }
         let len = self.seq_len;
         let mut layers = Vec::with_capacity(self.layers.len());
         for l in &self.layers {
@@ -137,6 +297,10 @@ impl MetalKvCache {
 
     /// Restores the first `copy_len` tokens from `snap` into this live Metal KV cache.
     pub fn restore_prefix(&mut self, snap: &DenseKvSnapshot, copy_len: usize) {
+        if self.kv_quant != mllm_core::metal::KvQuantMode::F16 || snap.layers.is_empty() {
+            self.seq_len = 0;
+            return;
+        }
         let copy_len = copy_len.min(snap.seq_len).min(self.max_seq_len);
         for (dst_layer, (src_k, src_v)) in self.layers.iter_mut().zip(snap.layers.iter()) {
             unpack_kv_f16(
@@ -365,6 +529,7 @@ pub struct MetalTransformerModel {
     inv_freq: MetalBuffer,
     inv_freq_cpu: Vec<f32>,
     active_weight_bytes: usize,
+    kv_quant: mllm_core::metal::KvQuantMode,
     scratch: MetalScratchPad,
 }
 
@@ -508,6 +673,7 @@ impl MetalTransformerModel {
             inv_freq,
             inv_freq_cpu,
             active_weight_bytes,
+            kv_quant: mllm_core::metal::KvQuantMode::F16,
             scratch,
         })
     }
@@ -753,6 +919,7 @@ impl MetalTransformerModel {
             inv_freq,
             inv_freq_cpu,
             active_weight_bytes,
+            kv_quant: mllm_core::metal::KvQuantMode::F16,
             scratch,
         })
     }
@@ -773,13 +940,22 @@ impl MetalTransformerModel {
         self.active_weight_bytes
     }
 
+    pub fn set_kv_quant(&mut self, mode: mllm_core::metal::KvQuantMode) {
+        self.kv_quant = mode;
+    }
+
+    pub fn kv_quant(&self) -> mllm_core::metal::KvQuantMode {
+        self.kv_quant
+    }
+
     pub fn create_kv_cache(&self, max_seq_len: usize) -> Result<MetalKvCache> {
-        MetalKvCache::new(
+        MetalKvCache::new_with_quant(
             &self.ctx,
             self.layers.len(),
             self.config.num_kv_heads(),
             max_seq_len,
             self.config.head_dim(),
+            self.kv_quant,
         )
     }
 
@@ -1030,10 +1206,178 @@ impl MetalTransformerModel {
             }
 
             let kv_layer = &kv_cache.layers[l_idx];
-            // Decode fast path (seq_len == 1, no QK-norm):
-            // - head_dim == 128, gqa <= 8, ctx >= 128: Fused RoPE + KV Write + GQA Split-KV (8x fewer KV reads!)
-            // - head_dim <= 128, ctx <= 1024: Fused RoPE + KV Write + Single-Pass SDPA!
-            if use_turbo_sdpa && !has_qk_norm {
+            if let Some(ref kv_q) = kv_layer.quant {
+                let st_k = kv_cache.staging_k.as_ref().unwrap();
+                let st_v = kv_cache.staging_v.as_ref().unwrap();
+
+                // Write new token(s) into single-layer F16 staging buffer (with QK-norm + RoPE)
+                if fused_qk_norm_rope {
+                    batch.encode_qk_norm_rope_kv_write_d128(
+                        &self.scratch.q,
+                        &self.scratch.k,
+                        &self.scratch.v,
+                        layer.q_norm.as_ref().unwrap(),
+                        layer.k_norm.as_ref().unwrap(),
+                        st_k,
+                        st_v,
+                        &self.inv_freq,
+                        n_heads,
+                        n_kv_heads,
+                        start_pos,
+                        seq_len,
+                        max_seq_len,
+                        eps,
+                    );
+                } else {
+                    batch.encode_rope_qk_and_kv_write(
+                        &self.scratch.q,
+                        &self.scratch.k,
+                        &self.scratch.v,
+                        st_k,
+                        st_v,
+                        &self.inv_freq,
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        start_pos,
+                        seq_len,
+                        max_seq_len,
+                    );
+                }
+                batch.barrier();
+
+                // Quantize newly written [start_pos..start_pos+seq_len] into compressed layer KV
+                match kv_q {
+                    MetalLayerKvQuant::Q8 {
+                        k_q,
+                        k_scales,
+                        v_q,
+                        v_scales,
+                    } => {
+                        batch.encode_kv_quantize_q8(
+                            st_k, k_q, k_scales, n_kv_heads, max_seq_len, head_dim, start_pos, seq_len,
+                        );
+                        batch.encode_kv_quantize_q8(
+                            st_v, v_q, v_scales, n_kv_heads, max_seq_len, head_dim, start_pos, seq_len,
+                        );
+                    }
+                    MetalLayerKvQuant::Q4 {
+                        k_q,
+                        k_scales,
+                        k_biases,
+                        v_q,
+                        v_scales,
+                        v_biases,
+                    } => {
+                        batch.encode_kv_quantize_q4(
+                            st_k, k_q, k_scales, k_biases, n_kv_heads, max_seq_len, head_dim, start_pos, seq_len,
+                        );
+                        batch.encode_kv_quantize_q4(
+                            st_v, v_q, v_scales, v_biases, n_kv_heads, max_seq_len, head_dim, start_pos, seq_len,
+                        );
+                    }
+                }
+                batch.barrier();
+
+                if seq_len == 1 {
+                    // Direct fused quantized-KV decode SDPA (reads 1.88x / 3.20x fewer KV bytes!)
+                    match kv_q {
+                        MetalLayerKvQuant::Q8 {
+                            k_q,
+                            k_scales,
+                            v_q,
+                            v_scales,
+                        } => {
+                            batch.encode_sdpa_decode_kv_q8(
+                                &self.scratch.q,
+                                k_q,
+                                k_scales,
+                                v_q,
+                                v_scales,
+                                &self.scratch.attn_out,
+                                n_heads,
+                                n_kv_heads,
+                                head_dim,
+                                start_pos,
+                                max_seq_len,
+                            );
+                        }
+                        MetalLayerKvQuant::Q4 {
+                            k_q,
+                            k_scales,
+                            k_biases,
+                            v_q,
+                            v_scales,
+                            v_biases,
+                        } => {
+                            batch.encode_sdpa_decode_kv_q4(
+                                &self.scratch.q,
+                                k_q,
+                                k_scales,
+                                k_biases,
+                                v_q,
+                                v_scales,
+                                v_biases,
+                                &self.scratch.attn_out,
+                                n_heads,
+                                n_kv_heads,
+                                head_dim,
+                                start_pos,
+                                max_seq_len,
+                            );
+                        }
+                    }
+                    batch.barrier();
+                } else {
+                    // Prefill chunk: dequantize prior history (0..start_pos) into staging if needed
+                    if start_pos > 0 {
+                        match kv_q {
+                            MetalLayerKvQuant::Q8 {
+                                k_q,
+                                k_scales,
+                                v_q,
+                                v_scales,
+                            } => {
+                                batch.encode_kv_dequantize_q8(
+                                    k_q, k_scales, st_k, n_kv_heads, max_seq_len, head_dim, 0, start_pos,
+                                );
+                                batch.encode_kv_dequantize_q8(
+                                    v_q, v_scales, st_v, n_kv_heads, max_seq_len, head_dim, 0, start_pos,
+                                );
+                            }
+                            MetalLayerKvQuant::Q4 {
+                                k_q,
+                                k_scales,
+                                k_biases,
+                                v_q,
+                                v_scales,
+                                v_biases,
+                            } => {
+                                batch.encode_kv_dequantize_q4(
+                                    k_q, k_scales, k_biases, st_k, n_kv_heads, max_seq_len, head_dim, 0, start_pos,
+                                );
+                                batch.encode_kv_dequantize_q4(
+                                    v_q, v_scales, v_biases, st_v, n_kv_heads, max_seq_len, head_dim, 0, start_pos,
+                                );
+                            }
+                        }
+                        batch.barrier();
+                    }
+                    batch.encode_sdpa_causal(
+                        &self.scratch.q,
+                        st_k,
+                        st_v,
+                        &self.scratch.attn_out,
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        start_pos,
+                        seq_len,
+                        max_seq_len,
+                    );
+                    batch.barrier();
+                }
+            } else if use_turbo_sdpa && !has_qk_norm {
                 batch.encode_sdpa_gqa_turbo_split(
                     &self.scratch.q,
                     &self.scratch.k,
@@ -1079,7 +1423,7 @@ impl MetalTransformerModel {
                 batch.barrier();
             } else if seq_len == 1
                 && !has_qk_norm
-                && start_pos + 1 <= 1024
+                && start_pos < 1024
                 && head_dim <= 128
                 && head_dim.is_multiple_of(4)
             {
@@ -1100,7 +1444,7 @@ impl MetalTransformerModel {
                 batch.barrier();
             } else if seq_len == 1
                 && fused_qk_norm_rope
-                && start_pos + 1 <= 1024
+                && start_pos < 1024
             {
                 batch.encode_sdpa_decode_1pass_qk_norm_rope_d128(
                     &self.scratch.q,
@@ -1713,6 +2057,43 @@ impl MetalTransformerModel {
         )?;
         *working_tokens = final_tokens;
         Ok(info)
+    }
+
+    /// Generates tokens while reusing a caller-owned live [`MetalKvCache`] and its
+    /// corresponding `cached_tokens` history (used by interactive multi-turn `mllm chat`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_tokens_with_kv_state<F>(
+        &mut self,
+        prompt_tokens: &[u32],
+        max_new_tokens: usize,
+        temperature: f32,
+        top_p: f32,
+        seed: u64,
+        eos_ids: &[u32],
+        kv_cache: &mut MetalKvCache,
+        cached_tokens: &[u32],
+        logit_picker: Option<&mut dyn FnMut(&[f32]) -> Option<u32>>,
+        on_token: F,
+    ) -> Result<(TimeInfo, Vec<u32>)>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        let common = common_prefix_len(cached_tokens, prompt_tokens)
+            .min(kv_cache.seq_len())
+            .min(prompt_tokens.len().saturating_sub(1));
+        kv_cache.truncate(common);
+        self.generate_with_kv_cache(
+            prompt_tokens,
+            common,
+            kv_cache,
+            max_new_tokens,
+            temperature,
+            top_p,
+            seed,
+            eos_ids,
+            logit_picker,
+            on_token,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2866,7 +3247,7 @@ impl MetalTransformerModel {
             let fused_qk_norm =
                 head_dim == 128 && layer.q_norm.is_some() && layer.k_norm.is_some();
 
-            if seq_len == 1 && fused_qk_norm && start_pos + 1 <= 1024 {
+            if seq_len == 1 && fused_qk_norm && start_pos < 1024 {
                 batch.encode_sdpa_decode_1pass_qk_norm_rope_d128(
                     &self.scratch.q,
                     &self.scratch.k,
@@ -2886,7 +3267,7 @@ impl MetalTransformerModel {
                 batch.barrier();
             } else if seq_len == 1
                 && !has_qk_norm
-                && start_pos + 1 <= 1024
+                && start_pos < 1024
                 && head_dim <= 128
                 && head_dim.is_multiple_of(4)
             {
