@@ -1,5 +1,7 @@
 #[cfg(target_os = "macos")]
 mod anthropic;
+#[cfg(target_os = "macos")]
+mod embeddings;
 mod registry;
 #[cfg(target_os = "macos")]
 mod responses;

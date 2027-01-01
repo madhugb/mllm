@@ -249,7 +249,7 @@ pub(crate) fn run_continuous_batch_dense<'t>(
     let pool = paged_pool_slot.as_mut().unwrap();
 
     let can_batch = |job: &EngineJob| -> bool {
-        if !job.image_urls.is_empty() {
+        if !job.image_urls.is_empty() || job.embed.is_some() {
             return false;
         }
         if let Some(ref req_m) = job.requested_model

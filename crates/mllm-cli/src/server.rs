@@ -198,6 +198,7 @@ pub(crate) struct EngineJob {
     pub(crate) temperature: f32,
     pub(crate) top_p: f32,
     pub(crate) seed: u64,
+    pub(crate) embed: Option<crate::embeddings::EmbedJob>,
     pub(crate) tx: mpsc::UnboundedSender<EngineEvent>,
 }
 
@@ -1240,6 +1241,34 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
                 *mguard = Some(mem_snap);
             }
 
+            if let Some(embed_job) = job.embed {
+                match active_loaded {
+                    LoadedServerModel::Dense { model, .. } => {
+                        let seqs: Vec<Vec<u32>> = if let Some(texts) = embed_job.texts {
+                            texts.iter().map(|t| tokenizer.encode(t)).collect()
+                        } else {
+                            embed_job.token_batches.unwrap_or_default()
+                        };
+                        let total_tokens: usize = seqs.iter().map(Vec::len).sum();
+                        let pooling = embed_job.pooling.unwrap_or_else(|| {
+                            mllm_model::EmbeddingPooling::default_for(&model.config)
+                        });
+                        let res = model
+                            .embed_batch(&seqs, pooling, embed_job.dimensions)
+                            .map(|vecs| (vecs, total_tokens))
+                            .map_err(|e| e.to_string());
+                        let _ = embed_job.reply_tx.send(res);
+                    }
+                    _ => {
+                        let _ = embed_job.reply_tx.send(Err(
+                            "POST /v1/embeddings currently requires a dense transformer model"
+                                .to_owned(),
+                        ));
+                    }
+                }
+                continue;
+            }
+
             let use_continuous_batch = matches!(
                 active_loaded,
                 LoadedServerModel::Dense { draft: None, .. }
@@ -1319,6 +1348,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
             .route("/health", get(health_handler))
             .route("/v1/models", get(models_handler))
             .route("/v1/chat/completions", post(chat_completions_handler))
+            .route("/v1/embeddings", post(crate::embeddings::embeddings_handler))
             .route("/v1/messages", post(crate::anthropic::messages_handler))
             .route("/v1/responses", post(crate::responses::responses_handler))
             .with_state(state);
@@ -1666,6 +1696,7 @@ pub(crate) fn build_engine_job(
         temperature: req.temperature,
         top_p: req.top_p,
         seed: req.seed,
+        embed: None,
         tx,
     })
 }

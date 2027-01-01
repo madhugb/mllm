@@ -1,3 +1,4 @@
+pub mod arch;
 pub mod config;
 pub mod error;
 pub mod gguf;
@@ -22,6 +23,10 @@ pub mod transformer;
 #[cfg(target_os = "macos")]
 pub mod vision;
 
+pub use arch::{
+    ArchCapabilities, ArchFamily, EmbeddingPooling, describe_architecture,
+    pool_and_normalize_hidden,
+};
 pub use config::ModelConfig;
 pub use error::{ModelError, Result};
 pub use gguf::{GgufStore, GgufTensorInfo, GgufType};
