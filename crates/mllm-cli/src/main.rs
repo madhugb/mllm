@@ -4,6 +4,8 @@ mod registry;
 #[cfg(target_os = "macos")]
 mod responses;
 #[cfg(target_os = "macos")]
+mod scheduler;
+#[cfg(target_os = "macos")]
 mod server;
 
 use std::io::{self, Write};

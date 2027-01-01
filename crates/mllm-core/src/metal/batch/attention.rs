@@ -305,8 +305,9 @@ impl<'a> MetalBatch<'a> {
             scale: 1.0f32 / (128.0f32).sqrt(),
             num_splits: 1,
         };
-        let pipe = self.ctx.lazy_pso("sdpa_decode_1pass_qk_norm_rope_d128");
-        self.encoder.setComputePipelineState(&pipe);
+        self.encoder.setComputePipelineState(
+            &self.ctx.gguf_paged().p_sdpa_decode_1pass_qk_norm_rope_d128,
+        );
         self.set_buf(q_in, 0);
         self.set_buf(k_in, 1);
         self.set_buf(v_in, 2);
@@ -372,8 +373,8 @@ impl<'a> MetalBatch<'a> {
             has_qk_norm: u32::from(has_qk),
             eps,
         };
-        let pipe = self.ctx.lazy_pso("paged_rope_qk_and_kv_write");
-        self.encoder.setComputePipelineState(&pipe);
+        self.encoder
+            .setComputePipelineState(&self.ctx.gguf_paged().p_paged_rope_qk_and_kv_write);
         self.set_buf(q_io, 0);
         self.set_buf(k_in, 1);
         self.set_buf(v_in, 2);
@@ -435,8 +436,8 @@ impl<'a> MetalBatch<'a> {
             start_pos: 0,
             scale: 1.0f32 / (head_dim as f32).sqrt(),
         };
-        let pipe = self.ctx.lazy_pso("sdpa_decode_paged_batch");
-        self.encoder.setComputePipelineState(&pipe);
+        self.encoder
+            .setComputePipelineState(&self.ctx.gguf_paged().p_sdpa_decode_paged_batch);
         self.set_buf(q, 0);
         self.set_buf(k_pool, 1);
         self.set_buf(v_pool, 2);
@@ -493,8 +494,8 @@ impl<'a> MetalBatch<'a> {
             start_pos: start_pos as u32,
             scale: 1.0f32 / (head_dim as f32).sqrt(),
         };
-        let pipe = self.ctx.lazy_pso("sdpa_prefill_paged_causal");
-        self.encoder.setComputePipelineState(&pipe);
+        self.encoder
+            .setComputePipelineState(&self.ctx.gguf_paged().p_sdpa_prefill_paged_causal);
         self.set_buf(q, 0);
         self.set_buf(k_pool, 1);
         self.set_buf(v_pool, 2);

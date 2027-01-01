@@ -436,8 +436,8 @@ impl<'a> MetalBatch<'a> {
             max_seq_len: max_seq_len as u32,
             eps,
         };
-        let pipe = self.ctx.lazy_pso("qk_norm_rope_kv_write_d128");
-        self.encoder.setComputePipelineState(&pipe);
+        self.encoder
+            .setComputePipelineState(&self.ctx.gguf_paged().p_qk_norm_rope_kv_write_d128);
         self.set_buf(q_io, 0);
         self.set_buf(k_in, 1);
         self.set_buf(v_in, 2);

@@ -137,16 +137,50 @@ impl<'a> MetalBatch<'a> {
         }
         let _ = dequant_scratch;
 
-        let pso_name = match (quant_type, out_f32) {
-            (GgmlQuantType::Q8_0, false) => "qmv_gguf_q8_0",
-            (GgmlQuantType::Q8_0, true) => "qmv_gguf_q8_0_f32out",
-            (GgmlQuantType::Q4K, false) => "qmv_gguf_q4_k",
-            (GgmlQuantType::Q4K, true) => "qmv_gguf_q4_k_f32out",
-            (GgmlQuantType::Q6K, false) => "qmv_gguf_q6_k",
-            (GgmlQuantType::Q6K, true) => "qmv_gguf_q6_k_f32out",
+        // Weight-sharing batched GGUF decode (seq_len = 2..=4): reads Q4_K / Q6_K weights ONCE!
+        if (2..=4).contains(&seq_len)
+            && matches!(quant_type, GgmlQuantType::Q4K | GgmlQuantType::Q6K)
+        {
+            let gp = self.ctx.gguf_paged();
+            let pipe = match (quant_type, out_f32) {
+                (GgmlQuantType::Q4K, false) => &gp.p_qmv_gguf_q4_k_batched,
+                (GgmlQuantType::Q4K, true) => &gp.p_qmv_gguf_q4_k_batched_f32out,
+                (GgmlQuantType::Q6K, false) => &gp.p_qmv_gguf_q6_k_batched,
+                (GgmlQuantType::Q6K, true) => &gp.p_qmv_gguf_q6_k_batched_f32out,
+                _ => unreachable!(),
+            };
+            let simds_per_tg = if out_features >= 1024 { 8usize } else { 4usize };
+            self.encoder.setComputePipelineState(pipe);
+            self.set_buf(x, 0);
+            self.set_buf(weight, 1);
+            self.set_buf(bias_buf, 2);
+            self.set_buf(out, 3);
+            self.set_bytes(&params, 4);
+            self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                MTLSize {
+                    width: out_features.div_ceil(simds_per_tg),
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: simds_per_tg * 32,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            return;
+        }
+
+        let gp = self.ctx.gguf_paged();
+        let pipe = match (quant_type, out_f32) {
+            (GgmlQuantType::Q8_0, false) => &gp.p_qmv_gguf_q8_0,
+            (GgmlQuantType::Q8_0, true) => &gp.p_qmv_gguf_q8_0_f32out,
+            (GgmlQuantType::Q4K, false) => &gp.p_qmv_gguf_q4_k,
+            (GgmlQuantType::Q4K, true) => &gp.p_qmv_gguf_q4_k_f32out,
+            (GgmlQuantType::Q6K, false) => &gp.p_qmv_gguf_q6_k,
+            (GgmlQuantType::Q6K, true) => &gp.p_qmv_gguf_q6_k_f32out,
         };
-        let pipe = self.ctx.lazy_pso(pso_name);
-        self.encoder.setComputePipelineState(&pipe);
+        self.encoder.setComputePipelineState(pipe);
         self.set_buf(x, 0);
         self.set_buf(weight, 1);
         self.set_buf(bias_buf, 2);
@@ -238,10 +272,11 @@ impl<'a> MetalBatch<'a> {
             in_features: in_features as u32,
             has_linear_bias: u32::from(bias.is_some()) | 2u32, // bit 1 = in-place residual add
         };
-        let pso_name = match quant_type {
-            GgmlQuantType::Q8_0 => "qmv_gguf_q8_0",
-            GgmlQuantType::Q4K => "qmv_gguf_q4_k",
-            GgmlQuantType::Q6K => "qmv_gguf_q6_k",
+        let gp = self.ctx.gguf_paged();
+        let pipe = match quant_type {
+            GgmlQuantType::Q8_0 => &gp.p_qmv_gguf_q8_0,
+            GgmlQuantType::Q4K => &gp.p_qmv_gguf_q4_k,
+            GgmlQuantType::Q6K => &gp.p_qmv_gguf_q6_k,
         };
         let simds_per_tg = match quant_type {
             GgmlQuantType::Q8_0 => 4usize,
@@ -255,8 +290,7 @@ impl<'a> MetalBatch<'a> {
         };
         let rows_per_tg = simds_per_tg * 2;
         let tg_threads = simds_per_tg * 32;
-        let pipe = self.ctx.lazy_pso(pso_name);
-        self.encoder.setComputePipelineState(&pipe);
+        self.encoder.setComputePipelineState(pipe);
         self.set_buf(x, 0);
         self.set_buf(weight, 1);
         self.set_buf(bias_buf, 2);
@@ -326,8 +360,8 @@ impl<'a> MetalBatch<'a> {
                 | (u32::from(k_bias.is_some()) << 1)
                 | (u32::from(v_bias.is_some()) << 2),
         };
-        let pipe = self.ctx.lazy_pso("qmv_gguf_qkv");
-        self.encoder.setComputePipelineState(&pipe);
+        self.encoder
+            .setComputePipelineState(&self.ctx.gguf_paged().p_qmv_gguf_qkv);
         self.set_buf(x, 0);
         self.set_buf(wq, 1);
         self.set_buf(q_bias.unwrap_or(&self.ctx.dummy_buf), 2);
@@ -365,10 +399,11 @@ impl<'a> MetalBatch<'a> {
         in_features: usize,
         out: &MetalBuffer,
     ) {
-        let pso_name = match quant_type {
-            GgmlQuantType::Q8_0 => "qmv_gguf_q8_0_swiglu",
-            GgmlQuantType::Q4K => "qmv_gguf_q4_k_swiglu",
-            GgmlQuantType::Q6K => "qmv_gguf_q6_k_swiglu",
+        let gp = self.ctx.gguf_paged();
+        let pipe = match quant_type {
+            GgmlQuantType::Q8_0 => &gp.p_qmv_gguf_q8_0_swiglu,
+            GgmlQuantType::Q4K => &gp.p_qmv_gguf_q4_k_swiglu,
+            GgmlQuantType::Q6K => &gp.p_qmv_gguf_q6_k_swiglu,
         };
         let params = GgufLinearParams {
             seq_len: 1,
@@ -376,8 +411,7 @@ impl<'a> MetalBatch<'a> {
             in_features: in_features as u32,
             has_linear_bias: 0,
         };
-        let pipe = self.ctx.lazy_pso(pso_name);
-        self.encoder.setComputePipelineState(&pipe);
+        self.encoder.setComputePipelineState(pipe);
         self.set_buf(x, 0);
         self.set_buf(w_gate, 1);
         self.set_buf(w_up, 2);
@@ -410,10 +444,11 @@ impl<'a> MetalBatch<'a> {
         out_tokens: &MetalBuffer,
         out_byte_offset: usize,
     ) {
-        let pso_name = match quant_type {
-            GgmlQuantType::Q8_0 => "qmv_gguf_q8_0_argmax",
-            GgmlQuantType::Q4K => "qmv_gguf_q4_k_argmax",
-            GgmlQuantType::Q6K => "qmv_gguf_q6_k_argmax",
+        let gp = self.ctx.gguf_paged();
+        let pipe = match quant_type {
+            GgmlQuantType::Q8_0 => &gp.p_qmv_gguf_q8_0_argmax,
+            GgmlQuantType::Q4K => &gp.p_qmv_gguf_q4_k_argmax,
+            GgmlQuantType::Q6K => &gp.p_qmv_gguf_q6_k_argmax,
         };
         let params = GgufLinearParams {
             seq_len: 1,
@@ -422,8 +457,7 @@ impl<'a> MetalBatch<'a> {
             has_linear_bias: 0,
         };
         let num_tgs = 256usize;
-        let pipe = self.ctx.lazy_pso(pso_name);
-        self.encoder.setComputePipelineState(&pipe);
+        self.encoder.setComputePipelineState(pipe);
         self.set_buf(x, 0);
         self.set_buf(weight, 1);
         self.set_buf(partial_vals, 2);

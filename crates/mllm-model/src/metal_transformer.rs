@@ -231,6 +231,11 @@ struct MetalScratchPad {
     argmax_vals: MetalBuffer,
     argmax_idxs: MetalBuffer,
     argmax_out: MetalBuffer,
+    paged_positions: MetalBuffer,
+    paged_slots: MetalBuffer,
+    paged_ctx_lens: MetalBuffer,
+    paged_block_tables: MetalBuffer,
+    paged_bt_cap: usize,
     dequant_scratch: Option<MetalBuffer>,
 }
 
@@ -238,6 +243,7 @@ impl MetalScratchPad {
     fn new(ctx: &MetalContext, cfg: &ModelConfig, seq_cap: usize) -> Result<Self> {
         let cap = seq_cap.max(1);
         let logits_cap = 16usize; // supports speculative verification up to K=15 with zero realloc
+        let paged_bt_cap = 2048usize; // e.g. 8 seqs x 256 blocks (4K ctx each) with zero realloc
         let max_splits = 32usize;
         let h = cfg.hidden_size;
         let q_dim = cfg.num_attention_heads * cfg.head_dim();
@@ -264,8 +270,23 @@ impl MetalScratchPad {
             argmax_vals: ctx.alloc_f32(logits_cap * 256)?,
             argmax_idxs: ctx.alloc_u32(logits_cap * 256)?,
             argmax_out: ctx.alloc_u32(logits_cap)?,
+            paged_positions: ctx.alloc_u32(cap)?,
+            paged_slots: ctx.alloc_u32(cap)?,
+            paged_ctx_lens: ctx.alloc_u32(logits_cap)?,
+            paged_block_tables: ctx.alloc_u32(paged_bt_cap)?,
+            paged_bt_cap,
             dequant_scratch: None,
         })
+    }
+
+    fn ensure_paged_bt_capacity(&mut self, ctx: &MetalContext, elems: usize) -> Result<()> {
+        if elems <= self.paged_bt_cap {
+            return Ok(());
+        }
+        let cap = elems.next_power_of_two();
+        self.paged_block_tables = ctx.alloc_u32(cap)?;
+        self.paged_bt_cap = cap;
+        Ok(())
     }
 
     fn ensure_dequant_scratch(&mut self, ctx: &MetalContext, _cfg: &ModelConfig) -> Result<()> {
@@ -304,6 +325,8 @@ impl MetalScratchPad {
         self.proj_out = ctx.alloc_f16(cap * h)?;
         self.gate = ctx.alloc_f16(cap * ff)?;
         self.up = ctx.alloc_f16(cap * ff)?;
+        self.paged_positions = ctx.alloc_u32(cap)?;
+        self.paged_slots = ctx.alloc_u32(cap)?;
         self.capacity_seq = cap;
         Ok(())
     }
@@ -350,7 +373,7 @@ impl MetalTransformerModel {
         let mut shard_cache: HashMap<usize, MetalBuffer> = HashMap::new();
 
         let embed_tokens = store.bind_metal_weight(&ctx, "token_embd.weight", &mut shard_cache)?;
-        let mut active_weight_bytes = embed_tokens.byte_len();
+        let mut active_weight_bytes = 0usize;
 
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for i in 0..config.num_hidden_layers {
@@ -414,6 +437,7 @@ impl MetalTransformerModel {
             active_weight_bytes += w.byte_len();
             Some(w)
         } else {
+            active_weight_bytes += embed_tokens.byte_len();
             None
         };
 
@@ -1821,96 +1845,65 @@ impl MetalTransformerModel {
         )
     }
 
-    /// Prefills `tokens` of a single sequence starting at `start_pos` into `pool` using `block_table`,
-    /// returning the final token's FP32 logits (`vocab_size`).
-    pub fn forward_prefill_paged(
-        &mut self,
-        tokens: &[u32],
-        start_pos: usize,
-        block_table: &[u32],
+    /// Shared transformer layer loop for both paged prefill (`is_prefill = true`) and
+    /// continuous-batching paged decode (`is_prefill = false`). When `seq_len == 1`, automatically
+    /// uses fused QKV, SwiGLU, and in-place residual-add decode kernels!
+    #[allow(clippy::too_many_arguments)]
+    fn encode_paged_layers(
+        &self,
+        batch: &mllm_core::metal::MetalBatch<'_>,
+        seq_len: usize,
+        is_prefill: bool,
+        prefill_start_pos: usize,
+        max_blocks_per_seq: usize,
         pool: &MetalPagedKvPool,
-    ) -> Result<Vec<f32>> {
-        if tokens.is_empty() {
-            return Err(ModelError::InvalidConfig(
-                "forward_prefill_paged requires at least 1 token".to_owned(),
-            ));
-        }
+        dq_scratch: Option<&MetalBuffer>,
+    ) -> bool {
         let h = self.config.hidden_size;
         let n_heads = self.config.num_attention_heads;
         let n_kv_heads = self.config.num_kv_heads();
         let head_dim = self.config.head_dim();
         let eps = self.config.rms_norm_eps;
-        let vocab = self.config.vocab_size;
-        let bt_buf = self.ctx.from_u32_slice(block_table)?;
 
-        let chunk_size = 512usize;
-        let mut offset = 0usize;
-        while offset < tokens.len() {
-            let end = (offset + chunk_size).min(tokens.len());
-            let chunk = &tokens[offset..end];
-            let seq_len = chunk.len();
-            let chunk_start = start_pos + offset;
-            let is_last = end == tokens.len();
-
-            self.scratch.ensure_capacity(&self.ctx, &self.config, seq_len)?;
-            if is_last {
-                self.scratch.ensure_logits_capacity(&self.ctx, &self.config, 1)?;
-            }
-            if seq_len >= 16 {
-                self.scratch.ensure_dequant_scratch(&self.ctx, &self.config)?;
-            }
-            let dq_scratch = if seq_len >= 16 {
-                self.scratch.dequant_scratch.as_ref()
+        let mut pending_residual = false;
+        for (l_idx, layer) in self.layers.iter().enumerate() {
+            if !pending_residual {
+                batch.encode_rms_norm(
+                    &self.scratch.hidden,
+                    0,
+                    &layer.input_layernorm,
+                    &self.scratch.normed,
+                    seq_len,
+                    h,
+                    eps,
+                );
             } else {
-                None
-            };
-
-            self.scratch.token_ids.as_u32_slice_mut()[..seq_len].copy_from_slice(chunk);
-            let positions: Vec<u32> = (0..seq_len).map(|i| (chunk_start + i) as u32).collect();
-            let slots: Vec<u32> = (0..seq_len)
-                .map(|i| {
-                    let p = chunk_start + i;
-                    block_table[p / KV_BLOCK_SIZE] * (KV_BLOCK_SIZE as u32)
-                        + (p % KV_BLOCK_SIZE) as u32
-                })
-                .collect();
-            let pos_buf = self.ctx.from_u32_slice(&positions)?;
-            let slot_buf = self.ctx.from_u32_slice(&slots)?;
-
-            let batch = self.ctx.begin_batch()?;
-            batch.encode_embedding(
-                &self.embed_tokens,
-                &self.scratch.token_ids,
-                seq_len,
-                &self.scratch.hidden,
-            );
+                batch.encode_rms_norm_residual(
+                    &self.scratch.hidden,
+                    &self.scratch.proj_out,
+                    &layer.input_layernorm,
+                    &self.scratch.normed,
+                    seq_len,
+                    h,
+                    eps,
+                );
+            }
             batch.barrier();
 
-            let mut pending_residual = false;
-            for (l_idx, layer) in self.layers.iter().enumerate() {
-                if !pending_residual {
-                    batch.encode_rms_norm(
-                        &self.scratch.hidden,
-                        0,
-                        &layer.input_layernorm,
-                        &self.scratch.normed,
-                        seq_len,
-                        h,
-                        eps,
-                    );
-                } else {
-                    batch.encode_rms_norm_residual(
-                        &self.scratch.hidden,
-                        &self.scratch.proj_out,
-                        &layer.input_layernorm,
-                        &self.scratch.normed,
-                        seq_len,
-                        h,
-                        eps,
-                    );
-                }
-                batch.barrier();
-
+            if !(seq_len == 1
+                && batch.try_encode_qmv_qkv(
+                    &self.scratch.normed,
+                    &layer.q_proj,
+                    layer.q_bias.as_ref(),
+                    &layer.k_proj,
+                    layer.k_bias.as_ref(),
+                    &layer.v_proj,
+                    layer.v_bias.as_ref(),
+                    &self.scratch.q,
+                    &self.scratch.k,
+                    &self.scratch.v,
+                ))
+            {
                 batch.encode_linear_with_scratch(
                     &self.scratch.normed,
                     seq_len,
@@ -1935,42 +1928,69 @@ impl MetalTransformerModel {
                     &self.scratch.v,
                     dq_scratch,
                 );
-                batch.barrier();
+            }
+            batch.barrier();
 
-                let kv_layer = &pool.layers[l_idx];
-                batch.encode_paged_rope_qk_and_kv_write(
-                    &self.scratch.q,
-                    &self.scratch.k,
-                    &self.scratch.v,
-                    layer.q_norm.as_ref(),
-                    layer.k_norm.as_ref(),
-                    &kv_layer.k,
-                    &kv_layer.v,
-                    &self.inv_freq,
-                    &pos_buf,
-                    &slot_buf,
-                    n_heads,
-                    n_kv_heads,
-                    head_dim,
-                    seq_len,
-                    eps,
-                );
-                batch.barrier();
+            let kv_layer = &pool.layers[l_idx];
+            batch.encode_paged_rope_qk_and_kv_write(
+                &self.scratch.q,
+                &self.scratch.k,
+                &self.scratch.v,
+                layer.q_norm.as_ref(),
+                layer.k_norm.as_ref(),
+                &kv_layer.k,
+                &kv_layer.v,
+                &self.inv_freq,
+                &self.scratch.paged_positions,
+                &self.scratch.paged_slots,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                seq_len,
+                eps,
+            );
+            batch.barrier();
 
+            if is_prefill {
                 batch.encode_sdpa_prefill_paged_causal(
                     &self.scratch.q,
                     &kv_layer.k,
                     &kv_layer.v,
-                    &bt_buf,
+                    &self.scratch.paged_block_tables,
                     &self.scratch.attn_out,
                     n_heads,
                     n_kv_heads,
                     head_dim,
                     seq_len,
-                    chunk_start,
+                    prefill_start_pos,
                 );
-                batch.barrier();
+            } else {
+                batch.encode_sdpa_decode_paged_batch(
+                    &self.scratch.q,
+                    &kv_layer.k,
+                    &kv_layer.v,
+                    &self.scratch.paged_block_tables,
+                    &self.scratch.paged_ctx_lens,
+                    &self.scratch.attn_out,
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    seq_len,
+                    max_blocks_per_seq,
+                );
+            }
+            batch.barrier();
 
+            if seq_len == 1
+                && batch.try_encode_linear_residual_add(
+                    &self.scratch.attn_out,
+                    &layer.o_proj,
+                    layer.o_bias.as_ref(),
+                    &self.scratch.hidden,
+                )
+            {
+                pending_residual = false;
+            } else {
                 batch.encode_linear_with_scratch(
                     &self.scratch.attn_out,
                     seq_len,
@@ -1979,8 +1999,11 @@ impl MetalTransformerModel {
                     &self.scratch.proj_out,
                     dq_scratch,
                 );
-                batch.barrier();
+                pending_residual = true;
+            }
+            batch.barrier();
 
+            if pending_residual {
                 batch.encode_rms_norm_residual(
                     &self.scratch.hidden,
                     &self.scratch.proj_out,
@@ -1990,8 +2013,27 @@ impl MetalTransformerModel {
                     h,
                     eps,
                 );
-                batch.barrier();
+            } else {
+                batch.encode_rms_norm(
+                    &self.scratch.hidden,
+                    0,
+                    &layer.post_attention_layernorm,
+                    &self.scratch.normed,
+                    seq_len,
+                    h,
+                    eps,
+                );
+            }
+            batch.barrier();
 
+            if !(seq_len == 1
+                && batch.try_encode_qmv_swiglu(
+                    &self.scratch.normed,
+                    &layer.gate_proj,
+                    &layer.up_proj,
+                    &self.scratch.gate,
+                ))
+            {
                 batch.encode_linear_with_scratch(
                     &self.scratch.normed,
                     seq_len,
@@ -2015,8 +2057,19 @@ impl MetalTransformerModel {
                     &self.scratch.up,
                     seq_len * self.config.intermediate_size,
                 );
-                batch.barrier();
+            }
+            batch.barrier();
 
+            if seq_len == 1
+                && batch.try_encode_linear_residual_add(
+                    &self.scratch.gate,
+                    &layer.down_proj,
+                    None,
+                    &self.scratch.hidden,
+                )
+            {
+                pending_residual = false;
+            } else {
                 batch.encode_linear_with_scratch(
                     &self.scratch.gate,
                     seq_len,
@@ -2025,9 +2078,91 @@ impl MetalTransformerModel {
                     &self.scratch.proj_out,
                     dq_scratch,
                 );
-                batch.barrier();
                 pending_residual = true;
             }
+            batch.barrier();
+        }
+        pending_residual
+    }
+
+    /// Prefills `tokens` of a single sequence starting at `start_pos` into `pool` using `block_table`,
+    /// returning the final token's FP32 logits (`vocab_size`).
+    pub fn forward_prefill_paged(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        block_table: &[u32],
+        pool: &MetalPagedKvPool,
+    ) -> Result<Vec<f32>> {
+        if tokens.is_empty() {
+            return Err(ModelError::InvalidConfig(
+                "forward_prefill_paged requires at least 1 token".to_owned(),
+            ));
+        }
+        let h = self.config.hidden_size;
+        let eps = self.config.rms_norm_eps;
+        let vocab = self.config.vocab_size;
+
+        self.scratch
+            .ensure_paged_bt_capacity(&self.ctx, block_table.len())?;
+        self.scratch.paged_block_tables.as_u32_slice_mut()[..block_table.len()]
+            .copy_from_slice(block_table);
+
+        let chunk_size = 512usize;
+        let mut offset = 0usize;
+        while offset < tokens.len() {
+            let end = (offset + chunk_size).min(tokens.len());
+            let chunk = &tokens[offset..end];
+            let seq_len = chunk.len();
+            let chunk_start = start_pos + offset;
+            let is_last = end == tokens.len();
+
+            self.scratch
+                .ensure_capacity(&self.ctx, &self.config, seq_len)?;
+            if is_last {
+                self.scratch
+                    .ensure_logits_capacity(&self.ctx, &self.config, 1)?;
+            }
+            if seq_len >= 16 {
+                self.scratch
+                    .ensure_dequant_scratch(&self.ctx, &self.config)?;
+            }
+            let dq_scratch = if seq_len >= 16 {
+                self.scratch.dequant_scratch.as_ref()
+            } else {
+                None
+            };
+
+            self.scratch.token_ids.as_u32_slice_mut()[..seq_len].copy_from_slice(chunk);
+            {
+                let pos_dst = self.scratch.paged_positions.as_u32_slice_mut();
+                let slot_dst = self.scratch.paged_slots.as_u32_slice_mut();
+                for i in 0..seq_len {
+                    let p = chunk_start + i;
+                    pos_dst[i] = p as u32;
+                    slot_dst[i] = block_table[p / KV_BLOCK_SIZE] * (KV_BLOCK_SIZE as u32)
+                        + (p % KV_BLOCK_SIZE) as u32;
+                }
+            }
+
+            let batch = self.ctx.begin_batch()?;
+            batch.encode_embedding(
+                &self.embed_tokens,
+                &self.scratch.token_ids,
+                seq_len,
+                &self.scratch.hidden,
+            );
+            batch.barrier();
+
+            let pending_residual = self.encode_paged_layers(
+                &batch,
+                seq_len,
+                true,
+                chunk_start,
+                0,
+                pool,
+                dq_scratch,
+            );
 
             if is_last {
                 if pending_residual {
@@ -2066,8 +2201,99 @@ impl MetalTransformerModel {
         Ok(self.scratch.logits.as_f32_slice()[..vocab].to_vec())
     }
 
+    /// Fast single-sequence (`B == 1`) greedy paged decode step using fused QKV, SwiGLU,
+    /// in-place residual add, and GPU LM-head argmax (zero 600 KB FP32 logits copy!).
+    pub fn forward_decode_single_paged_argmax(
+        &mut self,
+        token_id: u32,
+        pos: usize,
+        block_table: &[u32],
+        pool: &MetalPagedKvPool,
+    ) -> Result<u32> {
+        let h = self.config.hidden_size;
+        let eps = self.config.rms_norm_eps;
+
+        self.scratch.ensure_capacity(&self.ctx, &self.config, 1)?;
+        self.scratch
+            .ensure_paged_bt_capacity(&self.ctx, block_table.len())?;
+
+        self.scratch.token_ids.as_u32_slice_mut()[0] = token_id;
+        self.scratch.paged_positions.as_u32_slice_mut()[0] = pos as u32;
+        self.scratch.paged_slots.as_u32_slice_mut()[0] =
+            block_table[pos / KV_BLOCK_SIZE] * (KV_BLOCK_SIZE as u32) + (pos % KV_BLOCK_SIZE) as u32;
+        self.scratch.paged_ctx_lens.as_u32_slice_mut()[0] = (pos + 1) as u32;
+        self.scratch.paged_block_tables.as_u32_slice_mut()[..block_table.len()]
+            .copy_from_slice(block_table);
+
+        let batch = self.ctx.begin_serial_batch_with_event(false)?;
+        batch.encode_embedding(
+            &self.embed_tokens,
+            &self.scratch.token_ids,
+            1,
+            &self.scratch.hidden,
+        );
+        batch.barrier();
+
+        let pending_residual =
+            self.encode_paged_layers(&batch, 1, false, 0, block_table.len(), pool, None);
+
+        if pending_residual {
+            batch.encode_rms_norm_residual(
+                &self.scratch.hidden,
+                &self.scratch.proj_out,
+                &self.final_norm,
+                &self.scratch.normed,
+                1,
+                h,
+                eps,
+            );
+        } else {
+            batch.encode_rms_norm(
+                &self.scratch.hidden,
+                0,
+                &self.final_norm,
+                &self.scratch.normed,
+                1,
+                h,
+                eps,
+            );
+        }
+        batch.barrier();
+
+        let lm_weight = self.lm_head.as_ref().unwrap_or(&self.embed_tokens);
+        if !batch.try_encode_qmv_lm_head_argmax(
+            &self.scratch.normed,
+            lm_weight,
+            &self.scratch.argmax_vals,
+            &self.scratch.argmax_idxs,
+            &self.scratch.argmax_out,
+            0,
+        ) {
+            batch.encode_linear_f32out(
+                &self.scratch.normed,
+                1,
+                lm_weight,
+                None,
+                &self.scratch.logits,
+            );
+            batch.barrier();
+            batch.encode_argmax_at_offset(
+                &self.scratch.logits,
+                &self.scratch.argmax_vals,
+                &self.scratch.argmax_idxs,
+                &self.scratch.argmax_out,
+                0,
+                1,
+                self.config.vocab_size,
+            );
+        }
+        batch.commit_and_wait();
+        Ok(self.scratch.argmax_out.as_u32_slice()[0])
+    }
+
     /// Runs 1 continuous-batching decode step across `B = token_ids.len()` active sequences
-    /// in a single Metal command buffer, reading model weights ONCE across all `B` sequences.
+    /// in a single Metal command buffer, reading model weights ONCE across all `B` sequences
+    /// with zero per-step Metal buffer allocations.
     pub fn forward_decode_batch_paged(
         &mut self,
         token_ids: &[u32],
@@ -2086,40 +2312,39 @@ impl MetalTransformerModel {
         }
 
         let h = self.config.hidden_size;
-        let n_heads = self.config.num_attention_heads;
-        let n_kv_heads = self.config.num_kv_heads();
-        let head_dim = self.config.head_dim();
         let eps = self.config.rms_norm_eps;
         let vocab = self.config.vocab_size;
+        let max_blocks = block_tables.iter().map(|bt| bt.len()).max().unwrap_or(1).max(1);
 
         self.scratch
             .ensure_capacity(&self.ctx, &self.config, batch_size)?;
         self.scratch
             .ensure_logits_capacity(&self.ctx, &self.config, batch_size)?;
-        self.scratch.token_ids.as_u32_slice_mut()[..batch_size].copy_from_slice(token_ids);
+        self.scratch
+            .ensure_paged_bt_capacity(&self.ctx, batch_size * max_blocks)?;
 
-        let max_blocks = block_tables.iter().map(|bt| bt.len()).max().unwrap_or(1).max(1);
-        let mut flat_bt = vec![0u32; batch_size * max_blocks];
-        let mut pos_u32 = Vec::with_capacity(batch_size);
-        let mut ctx_lens = Vec::with_capacity(batch_size);
-        let mut slots = Vec::with_capacity(batch_size);
-        for i in 0..batch_size {
-            let p = positions[i];
-            pos_u32.push(p as u32);
-            ctx_lens.push((p + 1) as u32);
-            let bt = block_tables[i];
-            flat_bt[i * max_blocks..i * max_blocks + bt.len()].copy_from_slice(bt);
-            slots.push(
-                bt[p / KV_BLOCK_SIZE] * (KV_BLOCK_SIZE as u32) + (p % KV_BLOCK_SIZE) as u32,
-            );
+        self.scratch.token_ids.as_u32_slice_mut()[..batch_size].copy_from_slice(token_ids);
+        {
+            let pos_dst = self.scratch.paged_positions.as_u32_slice_mut();
+            let slot_dst = self.scratch.paged_slots.as_u32_slice_mut();
+            let ctx_dst = self.scratch.paged_ctx_lens.as_u32_slice_mut();
+            let bt_dst = self.scratch.paged_block_tables.as_u32_slice_mut();
+            for i in 0..batch_size {
+                let p = positions[i];
+                pos_dst[i] = p as u32;
+                ctx_dst[i] = (p + 1) as u32;
+                let bt = block_tables[i];
+                bt_dst[i * max_blocks..i * max_blocks + bt.len()].copy_from_slice(bt);
+                slot_dst[i] =
+                    bt[p / KV_BLOCK_SIZE] * (KV_BLOCK_SIZE as u32) + (p % KV_BLOCK_SIZE) as u32;
+            }
         }
 
-        let pos_buf = self.ctx.from_u32_slice(&pos_u32)?;
-        let slot_buf = self.ctx.from_u32_slice(&slots)?;
-        let bt_buf = self.ctx.from_u32_slice(&flat_bt)?;
-        let ctx_buf = self.ctx.from_u32_slice(&ctx_lens)?;
-
-        let batch = self.ctx.begin_batch()?;
+        let batch = if batch_size == 1 {
+            self.ctx.begin_serial_batch_with_event(false)?
+        } else {
+            self.ctx.begin_batch()?
+        };
         batch.encode_embedding(
             &self.embed_tokens,
             &self.scratch.token_ids,
@@ -2128,149 +2353,8 @@ impl MetalTransformerModel {
         );
         batch.barrier();
 
-        let mut pending_residual = false;
-        for (l_idx, layer) in self.layers.iter().enumerate() {
-            if !pending_residual {
-                batch.encode_rms_norm(
-                    &self.scratch.hidden,
-                    0,
-                    &layer.input_layernorm,
-                    &self.scratch.normed,
-                    batch_size,
-                    h,
-                    eps,
-                );
-            } else {
-                batch.encode_rms_norm_residual(
-                    &self.scratch.hidden,
-                    &self.scratch.proj_out,
-                    &layer.input_layernorm,
-                    &self.scratch.normed,
-                    batch_size,
-                    h,
-                    eps,
-                );
-            }
-            batch.barrier();
-
-            batch.encode_linear_with_scratch(
-                &self.scratch.normed,
-                batch_size,
-                &layer.q_proj,
-                layer.q_bias.as_ref(),
-                &self.scratch.q,
-                None,
-            );
-            batch.encode_linear_with_scratch(
-                &self.scratch.normed,
-                batch_size,
-                &layer.k_proj,
-                layer.k_bias.as_ref(),
-                &self.scratch.k,
-                None,
-            );
-            batch.encode_linear_with_scratch(
-                &self.scratch.normed,
-                batch_size,
-                &layer.v_proj,
-                layer.v_bias.as_ref(),
-                &self.scratch.v,
-                None,
-            );
-            batch.barrier();
-
-            let kv_layer = &pool.layers[l_idx];
-            batch.encode_paged_rope_qk_and_kv_write(
-                &self.scratch.q,
-                &self.scratch.k,
-                &self.scratch.v,
-                layer.q_norm.as_ref(),
-                layer.k_norm.as_ref(),
-                &kv_layer.k,
-                &kv_layer.v,
-                &self.inv_freq,
-                &pos_buf,
-                &slot_buf,
-                n_heads,
-                n_kv_heads,
-                head_dim,
-                batch_size,
-                eps,
-            );
-            batch.barrier();
-
-            batch.encode_sdpa_decode_paged_batch(
-                &self.scratch.q,
-                &kv_layer.k,
-                &kv_layer.v,
-                &bt_buf,
-                &ctx_buf,
-                &self.scratch.attn_out,
-                n_heads,
-                n_kv_heads,
-                head_dim,
-                batch_size,
-                max_blocks,
-            );
-            batch.barrier();
-
-            batch.encode_linear_with_scratch(
-                &self.scratch.attn_out,
-                batch_size,
-                &layer.o_proj,
-                layer.o_bias.as_ref(),
-                &self.scratch.proj_out,
-                None,
-            );
-            batch.barrier();
-
-            batch.encode_rms_norm_residual(
-                &self.scratch.hidden,
-                &self.scratch.proj_out,
-                &layer.post_attention_layernorm,
-                &self.scratch.normed,
-                batch_size,
-                h,
-                eps,
-            );
-            batch.barrier();
-
-            batch.encode_linear_with_scratch(
-                &self.scratch.normed,
-                batch_size,
-                &layer.gate_proj,
-                None,
-                &self.scratch.gate,
-                None,
-            );
-            batch.encode_linear_with_scratch(
-                &self.scratch.normed,
-                batch_size,
-                &layer.up_proj,
-                None,
-                &self.scratch.up,
-                None,
-            );
-            batch.barrier();
-
-            batch.encode_swiglu_inplace(
-                &self.scratch.gate,
-                &self.scratch.up,
-                batch_size * self.config.intermediate_size,
-            );
-            batch.barrier();
-
-            batch.encode_linear_with_scratch(
-                &self.scratch.gate,
-                batch_size,
-                &layer.down_proj,
-                None,
-                &self.scratch.proj_out,
-                None,
-            );
-            batch.barrier();
-            pending_residual = true;
-        }
+        let pending_residual =
+            self.encode_paged_layers(&batch, batch_size, false, 0, max_blocks, pool, None);
 
         if pending_residual {
             batch.encode_rms_norm_residual(

@@ -22,7 +22,7 @@ use crate::tensor::{Storage, Tensor, WeightMatrix};
 
 use super::batch::MetalBatch;
 use super::buffer::{MetalBuffer, MetalStackedMoeWeights, MetalWeightMatrix};
-use super::pipelines::{Gemma4Psos, Packed3BPsos, Qwen35Pipelines};
+use super::pipelines::{Gemma4Psos, GgufPagedPsos, Packed3BPsos, Qwen35Pipelines};
 use super::{METALLIB_BYTES, SHARED_UNTRACKED};
 
 pub struct MetalContext {
@@ -78,6 +78,7 @@ pub struct MetalContext {
     pub(super) q35: OnceCell<Qwen35Pipelines>,
     pub(super) packed3b: OnceCell<Packed3BPsos>,
     pub(super) gemma4: OnceCell<Gemma4Psos>,
+    pub(super) gguf_paged: OnceCell<GgufPagedPsos>,
 }
 
 pub(super) fn check_cmd_buf_status(cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>) {
@@ -568,12 +569,70 @@ impl MetalContext {
             q35: OnceCell::new(),
             packed3b: OnceCell::new(),
             gemma4: OnceCell::new(),
+            gguf_paged: OnceCell::new(),
             device,
             library,
             queue,
             event,
             event_val: Cell::new(0),
             dummy_buf,
+        })
+    }
+
+    #[inline]
+    pub(super) fn gguf_paged(&self) -> &GgufPagedPsos {
+        self.gguf_paged.get_or_init(|| {
+            let names = [
+                "qmv_gguf_q8_0",
+                "qmv_gguf_q8_0_f32out",
+                "qmv_gguf_q4_k",
+                "qmv_gguf_q4_k_f32out",
+                "qmv_gguf_q6_k",
+                "qmv_gguf_q6_k_f32out",
+                "qmv_gguf_q4_k_batched",
+                "qmv_gguf_q4_k_batched_f32out",
+                "qmv_gguf_q6_k_batched",
+                "qmv_gguf_q6_k_batched_f32out",
+                "qmv_gguf_qkv",
+                "qmv_gguf_q8_0_swiglu",
+                "qmv_gguf_q4_k_swiglu",
+                "qmv_gguf_q6_k_swiglu",
+                "qmv_gguf_q8_0_argmax",
+                "qmv_gguf_q4_k_argmax",
+                "qmv_gguf_q6_k_argmax",
+                "qk_norm_rope_kv_write_d128",
+                "sdpa_decode_1pass_qk_norm_rope_d128",
+                "paged_rope_qk_and_kv_write",
+                "sdpa_decode_paged_batch",
+                "sdpa_prefill_paged_causal",
+            ];
+            let mut map = Self::compile_pipeline_batch(&self.device, &self.library, &names)
+                .expect("failed to compile gguf_paged Metal pipelines");
+            let mut take = |n: &str| map.remove(n).unwrap();
+            GgufPagedPsos {
+                p_qmv_gguf_q8_0: take("qmv_gguf_q8_0"),
+                p_qmv_gguf_q8_0_f32out: take("qmv_gguf_q8_0_f32out"),
+                p_qmv_gguf_q4_k: take("qmv_gguf_q4_k"),
+                p_qmv_gguf_q4_k_f32out: take("qmv_gguf_q4_k_f32out"),
+                p_qmv_gguf_q6_k: take("qmv_gguf_q6_k"),
+                p_qmv_gguf_q6_k_f32out: take("qmv_gguf_q6_k_f32out"),
+                p_qmv_gguf_q4_k_batched: take("qmv_gguf_q4_k_batched"),
+                p_qmv_gguf_q4_k_batched_f32out: take("qmv_gguf_q4_k_batched_f32out"),
+                p_qmv_gguf_q6_k_batched: take("qmv_gguf_q6_k_batched"),
+                p_qmv_gguf_q6_k_batched_f32out: take("qmv_gguf_q6_k_batched_f32out"),
+                p_qmv_gguf_qkv: take("qmv_gguf_qkv"),
+                p_qmv_gguf_q8_0_swiglu: take("qmv_gguf_q8_0_swiglu"),
+                p_qmv_gguf_q4_k_swiglu: take("qmv_gguf_q4_k_swiglu"),
+                p_qmv_gguf_q6_k_swiglu: take("qmv_gguf_q6_k_swiglu"),
+                p_qmv_gguf_q8_0_argmax: take("qmv_gguf_q8_0_argmax"),
+                p_qmv_gguf_q4_k_argmax: take("qmv_gguf_q4_k_argmax"),
+                p_qmv_gguf_q6_k_argmax: take("qmv_gguf_q6_k_argmax"),
+                p_qk_norm_rope_kv_write_d128: take("qk_norm_rope_kv_write_d128"),
+                p_sdpa_decode_1pass_qk_norm_rope_d128: take("sdpa_decode_1pass_qk_norm_rope_d128"),
+                p_paged_rope_qk_and_kv_write: take("paged_rope_qk_and_kv_write"),
+                p_sdpa_decode_paged_batch: take("sdpa_decode_paged_batch"),
+                p_sdpa_prefill_paged_causal: take("sdpa_prefill_paged_causal"),
+            }
         })
     }
 

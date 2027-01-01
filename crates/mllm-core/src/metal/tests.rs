@@ -3144,6 +3144,29 @@ fn test_metal_vs_cpu_gguf_q8_0_q4_k_q6_k_parity() {
             "GGUF {label} argmax mismatch"
         );
     }
+
+    // 5e. Weight-sharing batched GGUF decode (seq_len = 4) for Q4_K and Q6_K
+    let x4_f32: Vec<f32> = (0..4 * in_f)
+        .map(|i| f16::from_f32(((i as f32) * 0.071).sin() * 0.45).to_f32())
+        .collect();
+    let x4_buf = ctx.from_f16_of_f32_slice(&x4_f32).unwrap();
+    for (label, w_mat, ref_w) in [
+        ("Q4_K batched(4)", &w_q4k, &ref_w_q4k),
+        ("Q6_K batched(4)", &w_q6k, &ref_w_q6k),
+    ] {
+        let out4 = ctx.alloc_f32(4 * out_f).unwrap();
+        let batch = ctx.begin_batch().unwrap();
+        batch.encode_linear_f32out(&x4_buf, 4, w_mat, None, &out4);
+        batch.commit_and_wait();
+        let mut max_err = 0.0f32;
+        for t in 0..4 {
+            for r in 0..out_f {
+                let acc: f32 = (0..in_f).map(|k| x4_f32[t * in_f + k] * ref_w[r * in_f + k]).sum();
+                max_err = max_err.max((out4.as_f32_slice()[t * out_f + r] - acc).abs());
+            }
+        }
+        assert!(max_err < 1e-3, "GGUF {label} parity failed: {max_err}");
+    }
 }
 
 #[test]

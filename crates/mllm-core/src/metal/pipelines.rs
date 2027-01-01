@@ -112,3 +112,29 @@ pub(super) struct Gemma4Psos {
     pub(super) p_gemma4_vision_pool_std_norm: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
 }
 
+/// Lazily compiled hot-path GGUF decode, QK-norm, and Paged KV batching pipelines.
+pub(super) struct GgufPagedPsos {
+    pub(super) p_qmv_gguf_q8_0: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub(super) p_qmv_gguf_q8_0_f32out: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub(super) p_qmv_gguf_q4_k: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub(super) p_qmv_gguf_q4_k_f32out: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub(super) p_qmv_gguf_q6_k: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub(super) p_qmv_gguf_q6_k_f32out: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub(super) p_qmv_gguf_q4_k_batched: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub(super) p_qmv_gguf_q4_k_batched_f32out: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub(super) p_qmv_gguf_q6_k_batched: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub(super) p_qmv_gguf_q6_k_batched_f32out: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub(super) p_qmv_gguf_qkv: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub(super) p_qmv_gguf_q8_0_swiglu: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub(super) p_qmv_gguf_q4_k_swiglu: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub(super) p_qmv_gguf_q6_k_swiglu: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub(super) p_qmv_gguf_q8_0_argmax: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub(super) p_qmv_gguf_q4_k_argmax: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub(super) p_qmv_gguf_q6_k_argmax: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub(super) p_qk_norm_rope_kv_write_d128: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub(super) p_sdpa_decode_1pass_qk_norm_rope_d128: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub(super) p_paged_rope_qk_and_kv_write: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub(super) p_sdpa_decode_paged_batch: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub(super) p_sdpa_prefill_paged_causal: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+}
+
